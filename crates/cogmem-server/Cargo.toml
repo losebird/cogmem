@@ -1,0 +1,27 @@
+[package]
+name = "cogmem-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CogMem 守护进程：axum REST/SSE + rmcp MCP Server + rust-embed 控制台 UI"
+
+[[bin]]
+name = "cogmem"
+path = "src/main.rs"
+
+[dependencies]
+cogmem-core = { path = "../cogmem-core" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true }
+rmcp = { workspace = true }
+rust-embed = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+opentelemetry = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }

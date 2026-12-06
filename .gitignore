@@ -1,0 +1,7 @@
+/target
+**/target
+*.pdb
+*.ilk
+.env
+*.local.json
+~/.cogmem/

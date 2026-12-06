@@ -1,0 +1,19 @@
+[package]
+name = "cogmem-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CogMem CLI：start, status, search, fs, ontology, redact, rebuild, export"
+
+[[bin]]
+name = "cogmem-cli"
+path = "src/main.rs"
+
+[dependencies]
+cogmem-core = { path = "../cogmem-core" }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

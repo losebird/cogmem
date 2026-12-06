@@ -1,0 +1,31 @@
+[package]
+name = "cogmem-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CogMem 纯核心引擎：记忆、本体、认知（无 HTTP/CLI 依赖，可作为库嵌入）"
+
+[dependencies]
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+rusqlite = { workspace = true }
+hawdb = { workspace = true }
+datalogic-rs = { workspace = true }
+jsonschema = { workspace = true }
+rig-core = { workspace = true }
+fastembed = { workspace = true }
+calamine = { workspace = true }
+pulldown-cmark = { workspace = true }
+zip = { workspace = true }
+quick-xml = { workspace = true }
+keyring = { workspace = true }
+aes-gcm = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+ulid = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }

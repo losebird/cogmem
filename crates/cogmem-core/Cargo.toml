@@ -13,7 +13,9 @@ hawdb = { workspace = true }
 datalogic-rs = { workspace = true }
 jsonschema = { workspace = true }
 rig-core = { workspace = true }
-fastembed = { workspace = true }
+# fastembed/ort 无 x86_64-pc-windows-gnu 预编译产物（ONNX Runtime 官方仅支持 MSVC），
+# 故设为可选 feature `local-embed`；windows-gnu 上按 SPEC 铁律 8 走 BM25/API 降级路径。
+fastembed = { workspace = true, optional = true }
 calamine = { workspace = true }
 pulldown-cmark = { workspace = true }
 zip = { workspace = true }
@@ -29,3 +31,9 @@ ulid = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
+
+[features]
+default = []
+# 本地向量嵌入（fastembed/ONNX Runtime）。仅在有预编译产物的目标上启用
+# （MSVC / Linux / macOS）；x86_64-pc-windows-gnu 无产物，保持关闭走 BM25 降级。
+local-embed = ["dep:fastembed"]

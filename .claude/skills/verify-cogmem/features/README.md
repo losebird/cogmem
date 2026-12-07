@@ -45,7 +45,7 @@
 
 | ID | 功能 | 文件 | 实测状态 |
 |---|---|---|---|
-| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性未测） |
+| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性） |
 | ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（ONT-5 仅空路径） |
 | PRE | 行动预检与 Impasse 仲裁 | [precheck-impasse.md](precheck-impasse.md) | 已跑通（PRE-1~7） |
 | CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级） |
@@ -55,5 +55,9 @@
 `.verify-evidence/2026-12-07-observe-ryow.md` 与
 `.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。
 
-**仍未覆盖的**（别当成已验证）：MEM-6 持久性（重开实例后仍可检索）、ONT-5 非空提案、
-UI 带令牌的数据渲染。各功能文件的 Gotchas 里标了对应条目。
+**仍未覆盖的**（别当成已验证）：ONT-5 非空提案推导、UI 带令牌的数据渲染、
+CLI-5 llm-setup。各功能文件的 Gotchas 里标了对应条目。
+
+**清理纪律（血泪）**：绝不用 `taskkill //IM cogmem.exe` 按进程名清理。宿主会话挂载的
+`cogmem.exe --mcp` 就是这么被误杀的——它不监听端口、不写 `runtime.json`，按名字清理
+会连带打死宿主正在用的 MCP 会话。只杀本次启动、记在 `runtime.json` 里的 pid。

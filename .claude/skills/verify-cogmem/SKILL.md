@@ -143,8 +143,10 @@ taskkill //PID $PID //F     # Git Bash 下 // 转义
 rm -rf "$VHOME"
 ```
 
-**绝不**用 `taskkill -im cogmem.exe` 之类按进程名杀——那会连带打死用户正在跑的
-真实实例，丢失其生产记忆上下文。
+**绝不**用 `taskkill //IM cogmem.exe` 之类按进程名杀。这条不是假想风险：本技能编写过程中
+就用它误杀过宿主会话挂载的 `cogmem.exe --mcp`（不监听端口、不写 `runtime.json`，
+因此按 pid 清理的规则对它无效），当场打断了宿主正在使用的 MCP 工具。
+按名字清理还会打死用户真实实例，丢失其生产记忆上下文。
 
 清理删除实例与 scratch 状态，**不删证据**。`.verify-evidence/` 下的文件必须存活。
 清理后 `ls .verify-evidence/` 确认一下。

@@ -15,7 +15,8 @@
   报错/纠偏 → `learn_semantic`；数值微调（≤10%）默认不学成规则。
 - `MEM-4` 写前脱敏：命中密钥形态的内容时 `redacted: true` + `redaction_hits`。
 - `MEM-5` 静音：`POST /v1/memories/{id}/mute` 后该记忆从检索消失，可逆。
-- `MEM-6` 持久性：重开实例后仍可检索（证明落盘，不只是进程内缓存）。**未实测**。
+- `MEM-6` 持久性：重开实例后仍可检索（证明落盘，不只是进程内缓存）。已实测，
+  **硬杀进程后仍成立**。
 
 ## How to get to it (user POV)
 
@@ -60,13 +61,23 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
   （如 `actual_outcome` 与 `expected_outcome` 相矛盾，或 `event_type: "tool_result"`
   配错误信息），不要靠调 `surprise_score` 凑数字。
 
-- **确认落盘（MEM-6，未实测）** — 跑完 Cleanup 后用同一 `--home` 重开，再 search 一次：
+- **确认落盘（MEM-6）** — 杀掉实例后用**同一 `--home`** 重开，再 search 一次：
 
   ```bash
+  PID=$(sed -n 's/.*"pid": \([0-9]*\).*/\1/p' "$VHOME/runtime.json")
+  taskkill //PID $PID //F          # 只杀本次启动的 pid
+  rm -f "$VHOME/runtime.json" "$VHOME/daemon.pid"
   ./target/release/cogmem.exe --home "$VHOME" --port 0 &
   ```
 
-  可观察结果：同一 `q` 仍命中同一 `ref_id`。这条不做，前几条只证明了进程内可见。
+  可观察结果（实测）：同一 `q` 仍命中**同一 `ref_id`**
+  （`evt_01M98G4N22KP3SPFSYH71KW71V`，`trust_tier: verified_memory`）。
+  这条不做，前几条只证明了进程内可见。
+
+  **连硬杀都成立**：实测在 `-wal` 尚有 111272 字节未 checkpoint 时 `taskkill /F`，
+  重开后数据完整。原因是 `synchronous = NORMAL` 的丢数据风险针对**机器掉电/OS 崩溃**，
+  不是进程被杀——进程死掉后页缓存仍由 OS 持有并落盘，SQLite 打开时从 WAL 恢复。
+  所以这条断言可以放心用进程重启来证明；但**别**把它外推到"掉电也安全"。
 
 - **权限降级（可选，MEM-1 的边界）** — 用 `read_only` 令牌打 observe：
   可观察结果 `403`（`$VHOME/tokens.json` 的 `read_only_token`）。无令牌则 `401`。

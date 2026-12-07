@@ -13,6 +13,9 @@ path = "src/main.rs"
 clap = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+
+[dev-dependencies]
+ulid = { workspace = true }
 # Phase 2+ 按需启用：
 # cogmem-core = { path = "../cogmem-core" }  # search/fs/redact 子命令直连引擎
 # tokio = { workspace = true }

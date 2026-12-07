@@ -23,6 +23,7 @@ clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+rust-embed = { workspace = true } # Phase 4: /ui 控制台静态资产焊入二进制
 # Phase 2+ 按需启用（SPEC §1.1 锁死栈）：
 # rmcp = { workspace = true }        # Phase 2: MCP Server (stdio + /mcp)
 # rust-embed = { workspace = true }  # Phase 4: /ui 控制台

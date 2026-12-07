@@ -15,6 +15,10 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/v1/health" {
         return None;
     }
+    // /ui 仅编译期焊入的静态资产（无任何真相数据）；数据一律走 /v1 鉴权 API
+    if path == "/ui" || path.starts_with("/ui/") {
+        return None;
+    }
     // redact 全家桶仅 admin（外部 Agent 无权调用 /redact，SPEC §4.1）
     if path.starts_with("/v1/redact/") || path == "/v1/rebuild" {
         return Some(Scope::Admin);
@@ -54,6 +58,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         | ("GET", "/v1/fs/grep")
         | ("GET", "/v1/metrics")
         | ("GET", "/v1/projection/status")
+        | ("GET", "/v1/cognition/causal-trace")
         | ("GET", "/v1/ontology/inspect")
         | ("POST", "/v1/cognition/context-pack")
         | ("POST", "/v1/ontology/affordances") => Some(Scope::ReadOnly),

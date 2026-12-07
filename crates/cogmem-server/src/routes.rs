@@ -57,6 +57,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/proposals", get(list_proposals))
         .route("/v1/proposals/{id}/approve", post(approve_proposal))
         .route("/v1/sleep/run", post(sleep_run))
+        // Phase 4：因果血缘切片 + 内置控制台（/ui 仅静态资产，数据仍走鉴权 API）
+        .route("/v1/cognition/causal-trace", get(cognition_causal_trace))
+        .route("/ui", get(crate::ui::index))
+        .route("/ui/{*path}", get(crate::ui::serve))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -276,6 +280,7 @@ async fn cognition_precheck(
 ) -> Response {
     let engine = state.engine.clone();
     // precheck 可能持久化 Impasse → 必须经写者 Actor（单写者铁律）
+    let t0 = std::time::Instant::now();
     let fut = tokio::task::spawn_blocking(move || {
         engine
             .writer()
@@ -284,7 +289,20 @@ async fn cognition_precheck(
                 serde_json::to_value(resp).map_err(Into::into)
             })
     });
-    json_task_result(fut).await
+    match fut.await {
+        Ok(Ok(v)) => {
+            let m = &state.metrics;
+            m.precheck_total.fetch_add(1, Ordering::Relaxed);
+            m.precheck_latency_ms.record(t0.elapsed().as_millis() as u64);
+            // breakdown = 熔断进 Impasse（impasse_rate 分子）
+            if v.get("mode").and_then(|m| m.as_str()) == Some("breakdown") {
+                m.impasse_total.fetch_add(1, Ordering::Relaxed);
+            }
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -396,10 +414,15 @@ async fn observe(State(state): State<AppState>, Json(req): Json<ObserveRequest>)
     let engine = state.engine.clone();
     match tokio::task::spawn_blocking(move || engine.writer().observe(req)).await {
         Ok(Ok(result)) => {
-            state
-                .metrics
-                .observe_total
-                .fetch_add(1, Ordering::Relaxed);
+            let m = &state.metrics;
+            m.observe_total.fetch_add(1, Ordering::Relaxed);
+            // 双门控决策计数（surprise_pass_rate 口径见 state::Metrics）
+            match result.gate.decision {
+                "learn_semantic" => m.gate_learn.fetch_add(1, Ordering::Relaxed),
+                "duplicate_count" => m.gate_duplicate.fetch_add(1, Ordering::Relaxed),
+                "novelty_trace" => m.gate_novelty.fetch_add(1, Ordering::Relaxed),
+                _ => m.gate_skip.fetch_add(1, Ordering::Relaxed),
+            };
             (StatusCode::OK, Json(serde_json::to_value(&result).unwrap())).into_response()
         }
         Ok(Err(e)) => err(e),
@@ -541,6 +564,7 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let query = q.q;
     let limit = q.limit;
+    let t0 = std::time::Instant::now();
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
         backup::search(&conn, &ws, &query, limit)
@@ -548,6 +572,10 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     match fut.await {
         Ok(Ok(hits)) => {
             state.metrics.searches.fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .search_latency_ms
+                .record(t0.elapsed().as_millis() as u64);
             (StatusCode::OK, Json(json!({ "hits": hits }))).into_response()
         }
         Ok(Err(e)) => err(e),
@@ -741,16 +769,36 @@ async fn projection_status(State(state): State<AppState>) -> Response {
 
 async fn metrics(State(state): State<AppState>) -> Response {
     let m = &state.metrics;
+    let observe_total = m.observe_total.load(Ordering::Relaxed) as f64;
+    let precheck_total = m.precheck_total.load(Ordering::Relaxed);
+    let gate_passed = m.gate_learn.load(Ordering::Relaxed)
+        + m.gate_duplicate.load(Ordering::Relaxed)
+        + m.gate_novelty.load(Ordering::Relaxed);
     (
         StatusCode::OK,
         Json(json!({
-            "observe_total": m.observe_total.load(Ordering::Relaxed),
+            "observe_total": observe_total as u64,
             "working_memory_puts": m.working_memory_puts.load(Ordering::Relaxed),
             "redact_commits": m.redact_commits.load(Ordering::Relaxed),
             "searches": m.searches.load(Ordering::Relaxed),
             "requests_rejected_401": m.requests_rejected_401.load(Ordering::Relaxed),
             "requests_rejected_403": m.requests_rejected_403.load(Ordering::Relaxed),
             "uptime_secs": state.started_at.elapsed().as_secs(),
+            // SPEC §4.2 指标五件套（口径见 state::Metrics 文档）
+            "precheck_total": precheck_total,
+            "precheck_p95_ms": m.precheck_latency_ms.p95_ms(),
+            "search_fast_p95_ms": m.search_latency_ms.p95_ms(),
+            "surprise_pass_rate": if observe_total > 0.0 { gate_passed as f64 / observe_total } else { 0.0 },
+            "impasse_rate": if precheck_total > 0 {
+                m.impasse_total.load(Ordering::Relaxed) as f64 / precheck_total as f64
+            } else { 0.0 },
+            "daily_token_spent": m.llm_tokens_spent.load(Ordering::Relaxed),
+            "gate_decisions": {
+                "learn_semantic": m.gate_learn.load(Ordering::Relaxed),
+                "duplicate_count": m.gate_duplicate.load(Ordering::Relaxed),
+                "novelty_trace": m.gate_novelty.load(Ordering::Relaxed),
+                "skip_known": m.gate_skip.load(Ordering::Relaxed),
+            },
         })),
     )
         .into_response()
@@ -803,6 +851,30 @@ async fn list_proposals(
     });
     match fut.await {
         Ok(Ok(rows)) => (StatusCode::OK, Json(serde_json::to_value(&rows).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct TraceQuery {
+    workspace_id: Option<String>,
+    event_id: String,
+}
+
+/// `GET /v1/cognition/causal-trace` — 多步污点/依赖血缘切片（read_only）。
+async fn cognition_causal_trace(
+    State(state): State<AppState>,
+    Query(q): Query<TraceQuery>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        cogmem_core::cognition::causal_trace::slice(&conn, &ws, &q.event_id)
+    });
+    match fut.await {
+        Ok(Ok(s)) => (StatusCode::OK, Json(serde_json::to_value(&s).unwrap())).into_response(),
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }

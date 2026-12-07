@@ -1631,4 +1631,44 @@ fn golden_ninety_day_company_redline_and_skill_recall() {
 
     drop(engine);
     std::fs::remove_dir_all(&dir).ok();
+}/// 门禁：多步污点注入轨迹被 causal_trace 精确定位（SPEC §6 Phase 4）。
+#[test]
+fn golden_causal_trace_taint_injection_localization() {
+    let (engine, dir) = temp_engine("causal");
+    let ws = "ws-golden";
+
+    // 三步污点注入链：turn → tool_call → tool_result（报错触发学习）
+    let r1 = engine
+        .writer()
+        .observe(observe_req("st-taint", "turn", serde_json::json!({"step": 1})))
+        .unwrap();
+    let mut req2 = observe_req("st-taint", "tool_call", serde_json::json!({"step": 2}));
+    req2.causal_parents = vec![r1.id.clone()];
+    let r2 = engine.writer().observe(req2).unwrap();
+    let mut req3 = observe_req("st-taint", "tool_result", serde_json::json!({"step": 3}));
+    req3.causal_parents = vec![r2.id.clone()];
+    req3.actual_outcome = "injection detected: taint propagation error".into();
+    let r3 = engine.writer().observe(req3).unwrap();
+    assert_eq!(r3.gate.decision, "learn_semantic");
+    let unit = r3.gate.semantic_unit_id.clone().unwrap();
+
+    let conn = engine.read_conn().unwrap();
+    // 从污染终点回溯：完整三步链精确定位 + 派生记忆在切片内
+    let slice = cogmem_core::cognition::causal_trace::slice(&conn, ws, &r3.id).unwrap();
+    assert_eq!(slice.events.len(), 3, "多步污点注入轨迹必须完整回溯");
+    assert_eq!(slice.events[0].id, r1.id);
+    assert_eq!(slice.events[2].id, r3.id);
+    assert!(
+        slice.derived.iter().any(|d| d.id == unit),
+        "派生记忆必须在下游切片内: {:?}",
+        slice.derived
+    );
+
+    // 精确性：从中间事件切片不含下游 e3
+    let s2 = cogmem_core::cognition::causal_trace::slice(&conn, ws, &r2.id).unwrap();
+    assert_eq!(s2.events.len(), 2);
+    assert!(!s2.events.iter().any(|e| e.id == r3.id));
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
 }

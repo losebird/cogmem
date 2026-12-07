@@ -126,7 +126,50 @@ fn subtle_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// 延迟采样窗口：最近 N 次样本的精确分位数（本机守护进程规模下
+/// 有界窗口足够；p95 = 窗口内排序后 ceil(0.95n) 位）。
+#[derive(Debug, Default)]
+pub struct LatencyWindow {
+    samples: std::sync::Mutex<std::collections::VecDeque<u64>>,
+}
+
+impl LatencyWindow {
+    const CAP: usize = 4096;
+
+    pub fn record(&self, ms: u64) {
+        let mut s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        s.push_back(ms);
+        if s.len() > Self::CAP {
+            s.pop_front();
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.samples.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// p95（毫秒）；窗口为空 → None。
+    pub fn p95_ms(&self) -> Option<u64> {
+        let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        if s.is_empty() {
+            return None;
+        }
+        let mut v: Vec<u64> = s.iter().copied().collect();
+        v.sort_unstable();
+        let idx = (((v.len() as f64) * 0.95).ceil() as usize).saturating_sub(1).min(v.len() - 1);
+        Some(v[idx])
+    }
+}
+
 /// 运行指标（GET /v1/metrics，SPEC §4.2）。经 `Arc` 共享，自身不 Clone。
+///
+/// 指标口径（Phase 4「指标准确」验收）：
+/// - `surprise_pass_rate` = 通过双门控进入沉淀/固化管道的事件占比
+///   （learn_semantic + duplicate_count + novelty_trace）/ observe_total；
+/// - `impasse_rate` = precheck 进入 breakdown（Impasse）的占比；
+/// - `precheck_p95_ms` / `search_fast_p95_ms` = 端到端延迟窗口 p95；
+/// - `daily_token_spent` = Zero-LLM 模式恒 0（无任何模型 token 消耗），
+///   接入 LLM Critic 后由调用方累加。
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub observe_total: AtomicU64,
@@ -135,6 +178,16 @@ pub struct Metrics {
     pub searches: AtomicU64,
     pub requests_rejected_401: AtomicU64,
     pub requests_rejected_403: AtomicU64,
+    // Phase 4：SPEC §4.2 指标五件套
+    pub precheck_total: AtomicU64,
+    pub impasse_total: AtomicU64,
+    pub gate_learn: AtomicU64,
+    pub gate_duplicate: AtomicU64,
+    pub gate_novelty: AtomicU64,
+    pub gate_skip: AtomicU64,
+    pub llm_tokens_spent: AtomicU64,
+    pub precheck_latency_ms: LatencyWindow,
+    pub search_latency_ms: LatencyWindow,
 }
 
 #[derive(Clone)]

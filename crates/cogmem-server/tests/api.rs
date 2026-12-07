@@ -758,4 +758,144 @@ async fn phase3_proposal_approve_and_sleep_run_scopes() {
     assert!(reports.is_array());
     assert_eq!(reports[0]["workspace_id"], "ws-prop");
     std::fs::remove_dir_all(&env.dir).ok();
+}// ── Phase 4：causal-trace 端点 / metrics 准确性 / /ui 控制台 ──────────
+
+#[tokio::test]
+async fn phase4_causal_trace_endpoint_and_scope() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // 三步链（agent 档 observe）
+    let r1 = app.clone().oneshot(req(
+        "POST", "/v1/observe", Some(agent), None,
+        Some(json!({"workspace_id": "ws-tr", "stream_id": "s1", "caller_id": "t",
+                    "event_type": "turn", "input_json": {"step": 1}})),
+    )).await.unwrap();
+    let id1 = body_json(r1).await["id"].as_str().unwrap().to_string();
+    let r2 = app.clone().oneshot(req(
+        "POST", "/v1/observe", Some(agent), None,
+        Some(json!({"workspace_id": "ws-tr", "stream_id": "s1", "caller_id": "t",
+                    "event_type": "tool_call", "input_json": {"step": 2},
+                    "causal_parents": [id1]})),
+    )).await.unwrap();
+    let id2 = body_json(r2).await["id"].as_str().unwrap().to_string();
+    let r3 = app.clone().oneshot(req(
+        "POST", "/v1/observe", Some(agent), None,
+        Some(json!({"workspace_id": "ws-tr", "stream_id": "s1", "caller_id": "t",
+                    "event_type": "tool_result", "input_json": {"step": 3},
+                    "causal_parents": [id2], "actual_outcome": "failed: taint error"})),
+    )).await.unwrap();
+    let id3 = body_json(r3).await["id"].as_str().unwrap().to_string();
+
+    // read_only 档可切片：三步链 + 派生记忆
+    let resp = app.clone().oneshot(req(
+        "GET",
+        &format!("/v1/cognition/causal-trace?workspace_id=ws-tr&event_id={id3}"),
+        Some(ro), None, None,
+    )).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["events"].as_array().unwrap().len(), 3);
+    assert!(!v["derived"].as_array().unwrap().is_empty());
+
+    // 不存在的事件 → 404
+    let resp = app.oneshot(req(
+        "GET",
+        "/v1/cognition/causal-trace?workspace_id=ws-tr&event_id=evt_nope",
+        Some(ro), None, None,
+    )).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn phase4_metrics_are_accurate() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // 已知操作序列：2 次 observe（1 skip + 1 learn）、1 次必 breakdown 的 precheck、1 次 search
+    let skip = app.clone().oneshot(req(
+        "POST", "/v1/observe", Some(agent), None,
+        Some(json!({"workspace_id": "ws-m", "stream_id": "s1", "caller_id": "t",
+                    "event_type": "tool_result", "actual_outcome": "导出成功"})),
+    )).await.unwrap();
+    assert_eq!(body_json(skip).await["gate"]["decision"], "skip_known");
+
+    let learn = app.clone().oneshot(req(
+        "POST", "/v1/observe", Some(agent), None,
+        Some(json!({"workspace_id": "ws-m", "stream_id": "s1", "caller_id": "t",
+                    "event_type": "tool_result", "actual_outcome": "同步失败：超时"})),
+    )).await.unwrap();
+    assert_eq!(body_json(learn).await["gate"]["decision"], "learn_semantic");
+
+    // 种子动作（必填 special_approval_no）→ 空参 precheck 必 breakdown（Impasse）
+    let sync = app.clone().oneshot(req(
+        "POST", "/v1/ontology/sync", Some(admin), None,
+        Some(json!({
+            "workspace_id": "ws-m", "system_id": "oa",
+            "objects": [{"name": "order", "primary_key": "id", "fields": []}],
+            "links": [],
+            "actions": [{"object": "order", "name": "approve", "risk_level": "high",
+                         "input_schema": {"required": ["special_approval_no"]}}]
+        })),
+    )).await.unwrap();
+    assert_eq!(sync.status(), StatusCode::OK);
+    let action_id: String = {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT id FROM world_actions WHERE workspace_id='ws-m' AND action_name='approve'",
+            [], |r| r.get::<_, String>(0)).unwrap()
+    };
+
+    let pre = app.clone().oneshot(req(
+        "POST", "/v1/cognition/precheck", Some(agent), None,
+        Some(json!({"workspace_id": "ws-m", "caller_id": "t", "session_id": "s1",
+                    "object_id": "obj_x", "action_id": action_id, "params": {},
+                    "risk_level": "high"})),
+    )).await.unwrap();
+    let pre_v = body_json(pre).await;
+    assert_eq!(pre_v["mode"], "breakdown");
+
+    let srch = app.clone().oneshot(req(
+        "GET", "/v1/search?q=PDF&workspace_id=ws-m", Some(ro), None, None,
+    )).await.unwrap();
+    assert_eq!(srch.status(), StatusCode::OK);
+
+    // 指标准确性：计数与比率必须与已知操作序列精确一致
+    let mresp = app.oneshot(req("GET", "/v1/metrics", Some(ro), None, None)).await.unwrap();
+    let m = body_json(mresp).await;
+    assert_eq!(m["observe_total"], 2);
+    assert_eq!(m["gate_decisions"]["skip_known"], 1);
+    assert_eq!(m["gate_decisions"]["learn_semantic"], 1);
+    assert_eq!(m["surprise_pass_rate"], 0.5); // 1/2 精确
+    assert_eq!(m["precheck_total"], 1);
+    assert_eq!(m["impasse_rate"], 1.0); // 唯一一次 precheck 进了 Impasse
+    assert!(m["precheck_p95_ms"].is_number());
+    assert!(m["search_fast_p95_ms"].is_number());
+    assert_eq!(m["searches"], 1);
+    assert_eq!(m["daily_token_spent"], 0); // Zero-LLM 恒 0
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn phase4_ui_is_served_from_binary() {
+    let env = test_env();
+    let app = router(env.state.clone());
+
+    // /ui 无需 token（仅静态资产），返回焊入的控制台页面
+    let resp = app.clone().oneshot(req("GET", "/ui", None, None, None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&bytes);
+    assert!(html.contains("CogMem 控制台"));
+
+    // 未知资产 → 404；/ui 不泄露数据（无 API 字段）
+    let resp = app.oneshot(req("GET", "/ui/nope.js", None, None, None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(&env.dir).ok();
 }

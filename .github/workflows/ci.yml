@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: 测试 + 自检 + KPI（ubuntu）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test --workspace
+        run: cargo test --workspace
+      - name: Release 构建 + 体积 KPI（SPEC：<50MB）
+        run: |
+          cargo build --release -p cogmem-server -p cogmem-cli
+          size=$(stat -c%s target/release/cogmem)
+          echo "cogmem release size: $size bytes"
+          [ "$size" -lt 52428800 ] || { echo "KPI FAIL: >= 50MB"; exit 1; }
+      - name: MCP 一致性自检（stdio + HTTP /mcp）
+        run: |
+          export COGMEM_HOME="$RUNNER_TEMP/cogmem-home"
+          mkdir -p "$COGMEM_HOME"
+          ./target/release/cogmem --port 0 >"$RUNNER_TEMP/cogmem.log" 2>&1 &
+          daemon=$!
+          for i in $(seq 1 60); do
+            [ -f "$COGMEM_HOME/runtime.json" ] && break
+            sleep 1
+          done
+          [ -f "$COGMEM_HOME/runtime.json" ] || { cat "$RUNNER_TEMP/cogmem.log"; exit 1; }
+          python3 adapters/selftest_mcp.py --binary ./target/release/cogmem --home "$COGMEM_HOME"
+          kill $daemon 2>/dev/null || true
+
+  otlp-feature:
+    name: otlp feature 编译+测试（ubuntu）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p cogmem-server --features otlp
+
+  macos-build:
+    name: macOS arm64 构建（SPEC §6 交叉打包目标）
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p cogmem-server
+      - name: 体积 KPI
+        run: |
+          size=$(stat -f%z target/release/cogmem)
+          echo "cogmem (macos arm64) size: $size bytes"
+          [ "$size" -lt 52428800 ] || { echo "KPI FAIL: >= 50MB"; exit 1; }
+
+  ui-kit:
+    name: ui-kit 前端构建（packages/ui-kit）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/ui-kit/package-lock.json
+      - name: npm ci && vite build（产物焊入 cogmem-server/ui）
+        working-directory: packages/ui-kit
+        run: |
+          npm ci
+          npm run build
+          grep -q "CogMem 控制台" ../../crates/cogmem-server/ui/index.html

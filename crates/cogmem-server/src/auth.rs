@@ -34,6 +34,10 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path.starts_with("/v1/proposals/") && path.ends_with("/approve") {
         return Some(Scope::Admin);
     }
+    // 批审中心：批量裁决仅 admin（摘要只读）
+    if path == "/v1/digest/batch" {
+        return Some(Scope::Admin);
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -52,6 +56,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         // 只读查询
         ("GET", "/v1/working-memory")
         | ("GET", "/v1/proposals")
+        | ("GET", "/v1/digest")
         | ("GET", "/v1/search")
         | ("GET", "/v1/fs/ls")
         | ("GET", "/v1/fs/cat")

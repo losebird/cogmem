@@ -61,6 +61,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cognition/causal-trace", get(cognition_causal_trace))
         .route("/ui", get(crate::ui::index))
         .route("/ui/{*path}", get(crate::ui::serve))
+        // 批审中心后端（issue #6）：审阅摘要 + 批量裁决
+        .route("/v1/digest", get(digest))
+        .route("/v1/digest/batch", post(digest_batch))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -919,4 +922,41 @@ async fn sleep_run(State(state): State<AppState>, Json(body): Json<Option<Worksp
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }
+}
+
+// ── 批审中心后端（issue #6） ───────────────────────────────────────────
+
+/// `GET /v1/digest` — 审阅摘要（read_only）。
+async fn digest(State(state): State<AppState>, Query(q): Query<ProposalsQuery>) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        proposal::digest(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// `POST /v1/digest/batch` — 批量裁决（admin；idempotency_key 重放返回既有结果）。
+async fn digest_batch(
+    State(state): State<AppState>,
+    Json(req): Json<proposal::BatchRequest>,
+) -> Response {
+    let ws = req
+        .workspace_id
+        .clone()
+        .unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let mut req = req;
+            req.workspace_id = Some(ws.clone());
+            proposal::batch_review(conn, &ws, &req)
+        })
+    });
+    json_task_result(fut).await
 }

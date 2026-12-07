@@ -116,6 +116,16 @@ CREATE TABLE IF NOT EXISTS procedural_skills (
   updated_at TEXT NOT NULL
 );
 
+-- 批审中心批量操作台账（幂等键去重：同 key 重放返回既有结果）
+CREATE TABLE IF NOT EXISTS batch_runs (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  result_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  UNIQUE(workspace_id, idempotency_key)
+);
+
 -- 工具链成功台账（Phase 3 双门控）： novelty 工具链计数，
 -- 3 次成功后由夜间 sleep_worker 经 Dry-run 沙箱回放晋升 Skill。
 CREATE TABLE IF NOT EXISTS tool_chain_runs (

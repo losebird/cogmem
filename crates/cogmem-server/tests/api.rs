@@ -898,4 +898,92 @@ async fn phase4_ui_is_served_from_binary() {
     let resp = app.oneshot(req("GET", "/ui/nope.js", None, None, None)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     std::fs::remove_dir_all(&env.dir).ok();
+}// ── 批审中心后端（issue #6）：digest / batch 幂等 ─────────────────────
+
+#[tokio::test]
+async fn digest_and_batch_scopes_and_idempotency() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // 种子对象（admin 同步）
+    let sync = app.clone().oneshot(req(
+        "POST", "/v1/ontology/sync", Some(admin), None,
+        Some(json!({"workspace_id": "ws-b", "system_id": "crm",
+                    "objects": [{"name": "customer", "primary_key": "id", "fields": []}],
+                    "links": [], "actions": []})),
+    )).await.unwrap();
+    assert_eq!(sync.status(), StatusCode::OK);
+    let object_id: String = {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT id FROM world_objects WHERE workspace_id='ws-b' AND name='customer'",
+            [], |r| r.get::<_, String>(0)).unwrap()
+    };
+
+    // agent 提案两条 alias
+    let mut ids = Vec::new();
+    for alias in ["鹅厂", "腾讯"] {
+        let r = app.clone().oneshot(req(
+            "POST", "/v1/ontology/propose", Some(agent), None,
+            Some(json!({"workspace_id": "ws-b", "kind": "alias",
+                        "payload": {"object_id": object_id, "alias": alias},
+                        "reason": "宿主纠偏"})),
+        )).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        ids.push(body_json(r).await["proposal_id"].as_str().unwrap().to_string());
+    }
+
+    // digest：read_only 可见待审队列
+    let d = app.clone().oneshot(req(
+        "GET", "/v1/digest?workspace_id=ws-b", Some(ro), None, None,
+    )).await.unwrap();
+    assert_eq!(d.status(), StatusCode::OK);
+    let dv = body_json(d).await;
+    assert_eq!(dv["pending_proposals"].as_array().unwrap().len(), 2);
+
+    // batch：agent → 403
+    let batch_body = json!({
+        "workspace_id": "ws-b", "idempotency_key": "k-1",
+        "decisions": [
+            {"proposal_id": ids[0], "action": "approve"},
+            {"proposal_id": ids[1], "action": "reject"}
+        ]
+    });
+    let r403 = app.clone().oneshot(req(
+        "POST", "/v1/digest/batch", Some(agent), None, Some(batch_body.clone()),
+    )).await.unwrap();
+    assert_eq!(r403.status(), StatusCode::FORBIDDEN);
+
+    // admin 批量裁决 → ok=2
+    let ok = app.clone().oneshot(req(
+        "POST", "/v1/digest/batch", Some(admin), None, Some(batch_body.clone()),
+    )).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ov = body_json(ok).await;
+    assert_eq!(ov["replayed"], false);
+    assert_eq!(ov["ok"], 2);
+    assert_eq!(ov["failed"], 0);
+
+    // 同 key 重放 → replayed=true 且结果一致（幂等）
+    let replay = app.clone().oneshot(req(
+        "POST", "/v1/digest/batch", Some(admin), None, Some(batch_body),
+    )).await.unwrap();
+    let rv = body_json(replay).await;
+    assert_eq!(rv["replayed"], true);
+    assert_eq!(rv["ok"], 2);
+
+    // 批准生效验证：alias 已落档、被驳回的不落档
+    let aliases: String = {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT aliases_json FROM world_objects WHERE workspace_id='ws-b' AND name='customer'",
+            [], |r| r.get::<_, String>(0))
+            .unwrap()
+    };
+    assert!(aliases.contains("鹅厂"), "approved alias must land: {aliases}");
+    assert!(!aliases.contains("腾讯"), "rejected alias must not land");
+    std::fs::remove_dir_all(&env.dir).ok();
 }

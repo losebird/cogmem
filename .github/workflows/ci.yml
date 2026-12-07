@@ -14,7 +14,7 @@ jobs:
     name: 测试 + 自检 + KPI（ubuntu）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo test --workspace
@@ -43,7 +43,7 @@ jobs:
     name: otlp feature 编译+测试（ubuntu）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p cogmem-server --features otlp
@@ -52,7 +52,7 @@ jobs:
     name: macOS arm64 构建（SPEC §6 交叉打包目标）
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p cogmem-server
@@ -66,8 +66,8 @@ jobs:
     name: ui-kit 前端构建（packages/ui-kit）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

@@ -3,9 +3,12 @@
 //! CogMem 纯核心引擎（无 HTTP/CLI 依赖，可作为库嵌入）。
 //! 模块划分遵循 `UNIVERSAL-COGNITIVE-MEMORY-SPEC.md` §1.2 与 §3。
 
+pub mod error;
+pub mod store;
+
+// Phase 2+ 模块（当前为桩，随路线图逐步实现）：
 pub mod cognition;
 pub mod config;
 pub mod embed;
 pub mod memory;
 pub mod ontology;
-pub mod store;

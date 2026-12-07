@@ -12,16 +12,22 @@ path = "src/main.rs"
 [dependencies]
 cogmem-core = { path = "../cogmem-core" }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
-axum = { workspace = true }
-tower-http = { workspace = true }
-rmcp = { workspace = true }
-rust-embed = { workspace = true }
-clap = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-opentelemetry = { workspace = true }
+axum = { version = "0.8", features = ["macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+ulid = { workspace = true }
+sha2 = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+# Phase 2+ 按需启用（SPEC §1.1 锁死栈）：
+# rmcp = { workspace = true }        # Phase 2: MCP Server (stdio + /mcp)
+# rust-embed = { workspace = true }  # Phase 4: /ui 控制台
+# opentelemetry = { workspace = true } # Phase 4: 追踪
+# tower-http = { workspace = true }  # Phase 2: CORS/trace 中间件
+
+[dev-dependencies]
+tower = "0.5"
+http-body-util = "0.1"

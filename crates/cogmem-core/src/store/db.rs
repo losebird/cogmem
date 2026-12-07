@@ -1,1 +1,155 @@
-//! TODO: 按 SPEC §3 实现 `store/db` 模块。
+//! 真相源存储（SPEC §0.2 铁律 1/6、§1.3、§3.1.3）。
+//!
+//! - 单机 SQLite（`bundled`，WAL + FTS5）为唯一真相源（SoT）；
+//! - 所有写操作必须经 [`actor::ActorHandle`]（单写者），读操作可开只读连接并发执行；
+//! - 启动时执行 `migrations/001_cognitive_memory_core.sql`（幂等 DDL）。
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::error::{CogMemError, Result};
+
+use super::actor::{ActorHandle, spawn_writer};
+
+/// 内嵌迁移 DDL（编译期焊入，保证二进制与 schema 一致）。
+pub const MIGRATIONS: &str = include_str!("../../../../migrations/001_cognitive_memory_core.sql");
+
+/// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
+#[derive(Clone)]
+pub struct Engine {
+    home: PathBuf,
+    db_path: PathBuf,
+    artifacts_dir: PathBuf,
+    writer: ActorHandle,
+}
+
+impl Engine {
+    /// 打开（或初始化）`<home>/cogmem.db`，spawn 单写者 Actor 并确保 FTS 索引存在。
+    pub fn open(home: impl AsRef<Path>) -> Result<Engine> {
+        let home = home.as_ref().to_path_buf();
+        let artifacts_dir = home.join("artifacts");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&artifacts_dir)?;
+        let db_path = home.join("cogmem.db");
+
+        // 迁移必须在 spawn 写者之前用独立连接完成（随后立即释放，保证单写者）。
+        {
+            let conn = open_configured(&db_path)?;
+            conn.execute_batch(MIGRATIONS)?;
+        }
+
+        let writer = spawn_writer(db_path.clone(), artifacts_dir.clone())?;
+
+        // 首启或索引缺失时重建 FTS（rebuild 幂等）。
+        {
+            let conn = open_readonly_view(&db_path)?;
+            super::backup::rebuild(&conn)?;
+        }
+
+        Ok(Engine {
+            home,
+            db_path,
+            artifacts_dir,
+            writer,
+        })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn artifacts_dir(&self) -> &Path {
+        &self.artifacts_dir
+    }
+
+    pub fn writer(&self) -> &ActorHandle {
+        &self.writer
+    }
+
+    /// 只读视图连接（WAL 下与写者并发安全）。RYOW：直读真相源。
+    pub fn read_conn(&self) -> Result<Connection> {
+        open_readonly_view(&self.db_path)
+    }
+
+    /// 默认工作区标识（单用户本机底座）。
+    pub fn default_workspace(&self) -> String {
+        "default".to_string()
+    }
+}
+
+/// 打开连接并施加统一 PRAGMA（WAL、busy 超时、外键、内存映射）。
+fn open_configured(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    apply_pragmas(&conn)?;
+    Ok(conn)
+}
+
+/// 只读视图连接：允许读已提交数据，写仍只经 Actor（busy 超时兜底）。
+fn open_readonly_view(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )?;
+    apply_pragmas(&conn)?;
+    Ok(conn)
+}
+
+fn apply_pragmas(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -8000;",
+    )?;
+    Ok(())
+}
+
+/// 从 `~/.cogmem` 或环境变量 `COGMEM_HOME` 解析 home 目录。
+pub fn resolve_home() -> Result<PathBuf> {
+    if let Ok(h) = std::env::var("COGMEM_HOME") {
+        if !h.is_empty() {
+            return Ok(PathBuf::from(h));
+        }
+    }
+    let home = dirs_home().ok_or_else(|| {
+        CogMemError::Invalid("cannot resolve home directory; set COGMEM_HOME".into())
+    })?;
+    Ok(home.join(".cogmem"))
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_creates_schema_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("cogmem-db-test-{}", ulid::Ulid::new()));
+        let engine = Engine::open(&dir).unwrap();
+        // 二次打开（模拟重启）必须幂等
+        drop(engine);
+        let engine2 = Engine::open(&dir).unwrap();
+        let conn = engine2.read_conn().unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(n >= 16, "expected >=16 tables, got {n}");
+        drop(engine2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

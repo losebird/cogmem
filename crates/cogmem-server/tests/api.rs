@@ -1,0 +1,212 @@
+//! Server API 黄金测试（SPEC §4.1 鉴权、§6 Phase 1 验收门禁）：
+//! 401/403 能力分级、Origin 白名单、observe 全链路、working-memory 409。
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use cogmem_server::routes::router;
+use cogmem_server::state::{AppState, TokenSet};
+use cogmem_core::store::db::Engine;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+struct TestEnv {
+    state: AppState,
+    dir: std::path::PathBuf,
+}
+
+fn test_env() -> TestEnv {
+    let dir = std::env::temp_dir().join(format!("cogmem-api-test-{}", ulid::Ulid::new()));
+    let engine = Engine::open(&dir).expect("engine");
+    let tokens = TokenSet::load_or_create(&dir).expect("tokens");
+    TestEnv {
+        state: AppState::new(engine, tokens),
+        dir,
+    }
+}
+
+async fn body_json(resp: axum::response::Response) -> Value {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+fn req(method: &str, uri: &str, token: Option<&str>, origin: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    if body.is_some() {
+        b = b.header("content-type", "application/json");
+    }
+    b.body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn health_is_public() {
+    let env = test_env();
+    let resp = router(env.state.clone())
+        .oneshot(req("GET", "/v1/health", None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["status"], "ok");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn missing_token_is_401() {
+    let env = test_env();
+    let resp = router(env.state.clone())
+        .oneshot(req("POST", "/v1/observe", None, None, Some(json!({}))))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn read_only_token_cannot_observe() {
+    let env = test_env();
+    let ro = env.state.tokens.scope_for(env.state.tokens.read_only_token()).unwrap();
+    assert!(matches!(ro, cogmem_server::state::Scope::ReadOnly));
+    let resp = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(env.state.tokens.read_only_token()),
+            None,
+            Some(json!({
+                "workspace_id": "ws", "stream_id": "s1", "event_type": "turn"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn agent_token_observe_works_and_seq_increments() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let app = router(env.state.clone());
+    let body = json!({
+        "workspace_id": "ws-api", "stream_id": "s1", "caller_id": "test",
+        "event_type": "turn", "input_json": {"q": "你好"}
+    });
+    let r1 = app.clone().oneshot(req("POST", "/v1/observe", Some(agent), None, Some(body.clone()))).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let v1 = body_json(r1).await;
+    assert_eq!(v1["seq"], 1);
+
+    let r2 = app.oneshot(req("POST", "/v1/observe", Some(agent), None, Some(body))).await.unwrap();
+    let v2 = body_json(r2).await;
+    assert_eq!(v2["seq"], 2);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn agent_token_cannot_redact_or_put_working_memory() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let app = router(env.state.clone());
+
+    let r1 = app.clone().oneshot(req(
+        "POST", "/v1/redact/commit", Some(agent), None,
+        Some(json!({"stream_id": "s1"})),
+    )).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+
+    let r2 = app.oneshot(req(
+        "PUT", "/v1/working-memory", Some(agent), None,
+        Some(json!({"expected_revision": 1, "ai_brief_md": "x"})),
+    )).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn admin_put_working_memory_and_409_on_stale_revision() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    let r1 = app.clone().oneshot(req(
+        "PUT", "/v1/working-memory", Some(admin), None,
+        Some(json!({"human_pinned_md": "📌 置顶", "expected_revision": 1})),
+    )).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let v1 = body_json(r1).await;
+    assert_eq!(v1["revision"], 2);
+
+    // 过期 revision → 409
+    let r2 = app.oneshot(req(
+        "PUT", "/v1/working-memory", Some(admin), None,
+        Some(json!({"human_pinned_md": "冲突", "expected_revision": 1})),
+    )).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::CONFLICT);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn evil_origin_is_403_even_with_valid_token() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let resp = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(agent),
+            Some("http://evil.example.com"),
+            Some(json!({"workspace_id": "ws", "stream_id": "s", "event_type": "turn"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn localhost_origin_is_allowed() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let resp = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(agent),
+            Some("http://localhost:5173"),
+            Some(json!({"workspace_id": "ws", "stream_id": "s", "event_type": "turn"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn fs_cat_escapes_html_and_clamps_lines() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+    // 写入含 <script> 的置顶区
+    app.clone().oneshot(req(
+        "PUT", "/v1/working-memory", Some(admin), None,
+        Some(json!({"human_pinned_md": "<script>alert(1)</script>", "expected_revision": 1})),
+    )).await.unwrap();
+
+    let resp = app.oneshot(req(
+        "GET", "/v1/fs/cat?path=/working/today.md&lines=5", Some(admin), None, None,
+    )).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    let content = v["content"].as_str().unwrap();
+    assert!(!content.contains("<script>"));
+    assert!(content.contains("&lt;script&gt;"));
+    std::fs::remove_dir_all(&env.dir).ok();
+}

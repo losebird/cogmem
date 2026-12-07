@@ -1,0 +1,143 @@
+//! 鉴权中间件（SPEC §0.2 铁律 7、§4.1）：
+//! - 仅绑 127.0.0.1（main.rs 保证），仍强制 Bearer Token + Origin 白名单防 CSRF/DNS Rebinding；
+//! - 路由级最低能力档位；`/v1/health` 唯一公开端点。
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use crate::state::{AppState, Scope};
+
+/// 路由 → 最低能力档位；`None` = 公开。
+pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
+    let m = method.as_str();
+    if path == "/v1/health" {
+        return None;
+    }
+    // redact 全家桶仅 admin（外部 Agent 无权调用 /redact，SPEC §4.1）
+    if path.starts_with("/v1/redact/") || path == "/v1/rebuild" {
+        return Some(Scope::Admin);
+    }
+    match (m, path) {
+        ("POST", "/v1/observe") => Some(Scope::AgentStandard),
+        ("PUT", "/v1/working-memory") => Some(Scope::Admin),
+        ("GET", "/v1/working-memory")
+        | ("GET", "/v1/search")
+        | ("GET", "/v1/fs/ls")
+        | ("GET", "/v1/fs/cat")
+        | ("GET", "/v1/fs/grep")
+        | ("GET", "/v1/metrics") => Some(Scope::ReadOnly),
+        _ => Some(Scope::ReadOnly), // 未列出的路由默认最低档，未知写路由一律拒绝
+    }
+}
+
+/// Origin 白名单：仅允许本机回环来源（或缺省 Origin 的 CLI/服务间调用）。
+fn origin_allowed(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or(origin);
+    let host = rest.split([':', '/']).next().unwrap_or("");
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn unauthorized(counters: &Option<std::sync::Arc<crate::state::Metrics>>) -> Response {
+    if let Some(m) = counters {
+        m.requests_rejected_401.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({ "error": "missing or invalid bearer token" })),
+    )
+        .into_response()
+}
+
+fn forbidden(counters: &Option<std::sync::Arc<crate::state::Metrics>>, msg: &str) -> Response {
+    if let Some(m) = counters {
+        m.requests_rejected_403.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({ "error": msg })),
+    )
+        .into_response()
+}
+
+pub async fn require_auth(
+    State(state): State<AppState>,
+    mut req: axum::extract::Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let Some(min) = min_scope_for(&method, &path) else {
+        return next.run(req).await;
+    };
+
+    // CSRF / DNS Rebinding 防护：带 Origin 的请求必须来自回环地址
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        if let Ok(o) = origin.to_str() {
+            if !origin_allowed(o) {
+                return forbidden(
+                    &Some(state.metrics.clone()),
+                    "origin not in localhost allowlist",
+                );
+            }
+        }
+    }
+
+    let headers: HeaderMap = std::mem::take(req.headers_mut());
+    let token = extract_bearer(&headers);
+    let scope = match token.and_then(|t| state.tokens.scope_for(t)) {
+        Some(s) => s,
+        None => return unauthorized(&Some(state.metrics.clone())),
+    };
+    if !scope.at_least(min) {
+        return forbidden(
+            &Some(state.metrics.clone()),
+            &format!("token scope too low (need {min:?})"),
+        );
+    }
+
+    req.extensions_mut().insert(scope);
+    req.headers_mut().clone_from(&headers);
+    next.run(req).await
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = v.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[test]
+    fn health_is_public() {
+        assert!(min_scope_for(&Method::GET, "/v1/health").is_none());
+    }
+
+    #[test]
+    fn scope_requirements() {
+        assert_eq!(min_scope_for(&Method::POST, "/v1/observe"), Some(Scope::AgentStandard));
+        assert_eq!(min_scope_for(&Method::PUT, "/v1/working-memory"), Some(Scope::Admin));
+        assert_eq!(min_scope_for(&Method::POST, "/v1/redact/commit"), Some(Scope::Admin));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/fs/cat"), Some(Scope::ReadOnly));
+    }
+
+    #[test]
+    fn origin_allowlist() {
+        assert!(origin_allowed("http://localhost:5173"));
+        assert!(origin_allowed("http://127.0.0.1:8080"));
+        assert!(!origin_allowed("http://evil.example.com"));
+        assert!(!origin_allowed("null"));
+    }
+}

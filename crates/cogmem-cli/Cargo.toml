@@ -10,10 +10,11 @@ name = "cogmem-cli"
 path = "src/main.rs"
 
 [dependencies]
-cogmem-core = { path = "../cogmem-core" }
-tokio = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+# Phase 2+ 按需启用：
+# cogmem-core = { path = "../cogmem-core" }  # search/fs/redact 子命令直连引擎
+# tokio = { workspace = true }
+# tracing = { workspace = true }
+# tracing-subscriber = { workspace = true }

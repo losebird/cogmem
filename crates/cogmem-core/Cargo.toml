@@ -12,7 +12,7 @@ rusqlite = { workspace = true }
 hawdb = { workspace = true }
 datalogic-rs = { workspace = true }
 jsonschema = { workspace = true }
-rig-core = { workspace = true }
+rig-core = { workspace = true, features = ["reqwest"] } # issue #4: DeepSeek 方言 HTTP 传输
 # fastembed/ort 无 x86_64-pc-windows-gnu 预编译产物（ONNX Runtime 官方仅支持 MSVC），
 # 故设为可选 feature `local-embed`；windows-gnu 上按 SPEC 铁律 8 走 BM25/API 降级路径。
 fastembed = { workspace = true, optional = true }

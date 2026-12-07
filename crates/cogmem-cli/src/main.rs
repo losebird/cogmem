@@ -45,6 +45,18 @@ enum Cmd {
         #[arg(long, default_value = "default")]
         workspace: String,
     },
+    /// 写入 LLM 凭据（DeepSeek 双路由）：key 从 stdin 读入，绝不回显、绝不入日志
+    LlmSetup {
+        /// reflex 轻量模型（Critic/重排等高频任务）
+        #[arg(long, default_value = "deepseek-flash")]
+        reflex_model: String,
+        /// synthesis 强模型（合成类任务）
+        #[arg(long, default_value = "deepseek-v4-pro")]
+        synthesis_model: String,
+        /// 开启 ContextPack LLM 重排（增加秒级延迟，默认关）
+        #[arg(long)]
+        rerank: bool,
+    },
 }
 
 fn resolve_home(override_home: Option<PathBuf>) -> Result<PathBuf> {
@@ -263,6 +275,45 @@ fn main() -> Result<()> {
             timeout_ms,
             workspace,
         } => run_recall(&home, timeout_ms, &workspace),
+        Cmd::LlmSetup {
+            reflex_model,
+            synthesis_model,
+            rerank,
+        } => {
+            use std::io::{BufRead, Write as _};
+            print!("DeepSeek API key（不回显；写入 0600 credentials.json）: ");
+            std::io::stdout().flush().ok();
+            let mut key = String::new();
+            std::io::stdin().lock().read_line(&mut key)?;
+            let key = key.trim().to_string();
+            if key.is_empty() {
+                anyhow::bail!("API key 为空，未写入");
+            }
+            // 与 cogmem-core Credentials 同构（CLI 保持轻依赖，不链核心引擎）
+            let doc = serde_json::json!({
+                "provider": "deepseek",
+                "api_key": key,
+                "reflex_model": reflex_model,
+                "synthesis_model": synthesis_model,
+                "rerank": rerank,
+            });
+            let path = home.join("credentials.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            println!(
+                "已写入 {}（provider=deepseek reflex={} synthesis={} rerank={}）",
+                path.display(),
+                reflex_model,
+                synthesis_model,
+                rerank
+            );
+            println!("重启 cogmem 守护进程后生效；key 不进日志、不进 /v1/export。");
+            Ok(())
+        }
     }
 }
 

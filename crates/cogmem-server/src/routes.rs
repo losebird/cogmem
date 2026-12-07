@@ -310,6 +310,13 @@ async fn cognition_precheck(
     // 事件发布键（req 稍后 move 进阻塞任务，先取出）
     let (ev_ws, ev_caller, ev_session) =
         (req.workspace_id.clone(), req.caller_id.clone(), req.session_id.clone());
+    // LLM Critic 注记所需的请求侧快照（req 稍后 move 进阻塞任务）
+    let (ev_risk, ev_object, ev_action, ev_params) = (
+        req.risk_level.clone(),
+        req.object_id.clone(),
+        req.action_id.clone(),
+        req.params.clone(),
+    );
     let mut g = crate::telemetry::start("cogmem.precheck");
     g.attr("workspace_id", ev_ws.clone());
     g.attr("caller_id", ev_caller.clone());
@@ -324,7 +331,7 @@ async fn cognition_precheck(
             })
     });
     match fut.await {
-        Ok(Ok(v)) => {
+        Ok(Ok(mut v)) => {
             let m = &state.metrics;
             m.precheck_total.fetch_add(1, Ordering::Relaxed);
             m.precheck_latency_ms.record(t0.elapsed().as_millis() as u64);
@@ -351,6 +358,42 @@ async fn cognition_precheck(
                     intervention_id: iid.to_string(),
                     action: "created".into(),
                 });
+            }
+            // LLM Critic（issue #4）：非低风险且已配置凭据 → reflex 模型复核注记。
+            // 只增不改：确定性裁决仍是权威；失败/超时 fail-soft（铁律 8）。
+            if ev_risk != "low" {
+                if let Some(llm) = &state.llm {
+                    let ctx = json!({
+                        "request": {
+                            "risk_level": ev_risk,
+                            "object_id": ev_object,
+                            "action_id": ev_action,
+                            "params": ev_params,
+                        },
+                        "result": v.clone(),
+                    });
+                    let outcome = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        cogmem_core::cognition::llm::critique(llm, &ctx),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(Ok(o)) => {
+                            state.metrics.llm_tokens_spent.fetch_add(
+                                o.total_tokens,
+                                Ordering::Relaxed,
+                            );
+                            v["critic"] = o.block;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "llm critic failed");
+                            v["critic"] = json!({"invoked": false, "error": e.to_string()});
+                        }
+                        Err(_) => {
+                            v["critic"] = json!({"invoked": false, "error": "timeout"});
+                        }
+                    }
+                }
             }
             (StatusCode::OK, Json(v)).into_response()
         }
@@ -434,13 +477,57 @@ async fn cognition_context_pack(
     Json(intent): Json<cogmem_core::cognition::context_assembler::Intent>,
 ) -> Response {
     let engine = state.engine.clone();
+    // LLM 重排所需的查询词快照（intent 稍后 move 进阻塞任务）
+    let query = intent.query.clone();
     let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
         let conn = engine.read_conn()?;
         let pack = cogmem_core::cognition::context_assembler::assemble(&conn, &intent)?;
         Ok(serde_json::to_value(pack)?)
     });
     match fut.await {
-        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Ok(mut v)) => {
+            // ContextPack LLM 重排（issue #4）：credentials.rerank 显式开启才执行；
+            // 校验排列后重排 memories，任何失败 fail-soft 保持原序
+            if let Some(llm) = &state.llm {
+                if llm.rerank {
+                    if let Some(mems) = v
+                        .get_mut("memories")
+                        .and_then(|m| m.as_array_mut())
+                        .filter(|m| !m.is_empty())
+                    {
+                        let q = query.clone().unwrap_or_default();
+                        if !q.is_empty() {
+                            let snapshot = mems.clone();
+                            let outcome = tokio::time::timeout(
+                                std::time::Duration::from_secs(8),
+                                cogmem_core::cognition::llm::rerank_memories(llm, &q, &snapshot),
+                            )
+                            .await;
+                            match outcome {
+                                Ok(Ok(o)) => {
+                                    state.metrics.llm_tokens_spent.fetch_add(
+                                        o.total_tokens,
+                                        Ordering::Relaxed,
+                                    );
+                                    let orig = std::mem::take(mems);
+                                    *mems = o
+                                        .order
+                                        .iter()
+                                        .filter_map(|i| orig.get(*i).cloned())
+                                        .collect();
+                                    v["reranked"] = json!(true);
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::debug!(error = %e, "llm rerank failed")
+                                }
+                                Err(_) => tracing::debug!("llm rerank timeout"),
+                            }
+                        }
+                    }
+                }
+            }
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }
@@ -472,6 +559,16 @@ fn err(e: CogMemError) -> Response {
 // ── health ─────────────────────────────────────────────────────────────
 
 async fn health(State(state): State<AppState>) -> Response {
+    // LLM 降级状态（SPEC §5.1 CognitiveSettings）：只暴露模型名，绝不暴露 key
+    let llm = match &state.llm {
+        Some(r) => json!({
+            "configured": true,
+            "reflex_model": r.reflex_model,
+            "synthesis_model": r.synthesis_model,
+            "rerank": r.rerank,
+        }),
+        None => json!({"configured": false}),
+    };
     (
         StatusCode::OK,
         Json(json!({
@@ -479,6 +576,7 @@ async fn health(State(state): State<AppState>) -> Response {
             "version": state.version,
             "uptime_secs": state.started_at.elapsed().as_secs(),
             "zero_llm": true,
+            "llm": llm,
         })),
     )
         .into_response()

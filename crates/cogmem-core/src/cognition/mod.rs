@@ -3,3 +3,4 @@
 pub mod arbiter;
 pub mod causal_trace;
 pub mod context_assembler;
+pub mod llm;

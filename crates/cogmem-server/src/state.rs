@@ -201,10 +201,29 @@ pub struct AppState {
     pub sleep_gate: Arc<cogmem_core::memory::sleep_worker::SleepGate>,
     /// 进程内事件总线（SPEC §4.2 SSE + since 回放）。
     pub events: Arc<crate::events::EventBus>,
+    /// LLM 双模型路由（issue #4）：凭据存在时构造；None = Zero-LLM 降级。
+    pub llm: Option<Arc<cogmem_core::config::model_router::LlmRouter>>,
 }
 
 impl AppState {
     pub fn new(engine: Engine, tokens: TokenSet) -> Self {
+        // LLM 凭据（0600 credentials.json）存在且合法时构造路由器；
+        // 构造纯本地不触网，失败静默降级 Zero-LLM（铁律 8）
+        let llm = cogmem_core::config::credentials::Credentials::load(engine.home())
+            .and_then(|c| {
+                cogmem_core::config::model_router::LlmRouter::from_credentials(&c)
+                    .map_err(|e| tracing::warn!(error = %e, "llm credentials invalid; zero-llm mode"))
+                    .ok()
+            })
+            .inspect(|r| {
+                tracing::info!(
+                    reflex = %r.reflex_model,
+                    synthesis = %r.synthesis_model,
+                    rerank = r.rerank,
+                    "llm router configured"
+                )
+            })
+            .map(Arc::new);
         Self {
             engine,
             tokens,
@@ -215,6 +234,7 @@ impl AppState {
                 cogmem_core::memory::sleep_worker::SleepGate::new(),
             ),
             events: Arc::new(crate::events::EventBus::default()),
+            llm,
         }
     }
 

@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::ontology::entity_resolver;
-use crate::store::backup;
-use crate::store::vfs::READ_BUDGET_BYTES;
+use crate::store::{bridges, vfs::READ_BUDGET_BYTES};
 
 /// 上下文组装意图。
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -53,6 +52,9 @@ pub struct MemoryHit {
     pub match_reason: String,
     /// 真相源信任档：自有记忆 verified_memory / 摄取语料 untrusted_corpus
     pub trust_tier: String,
+    /// 经 memory_bridges 跨区桥接命中的来源工作区（自有命中为 null）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_bridge: Option<String>,
 }
 
 /// 实体锚点（跨系统 xref 摘要）。
@@ -110,10 +112,15 @@ pub fn assemble(conn: &Connection, intent: &Intent) -> Result<ContextPack> {
         .filter_map(|r| r.ok())
         .collect::<Vec<_>>();
 
-    // ── 2) 记忆混合检索（BM25；过滤 muted/superseded 由 search 内部保证） ──
+    // ── 2) 记忆混合检索（BM25 + 显式桥接；过滤 muted/superseded 由 search 内部保证） ──
     let mut memories = Vec::new();
     if let Some(q) = intent.query.as_deref().filter(|q| !q.trim().is_empty()) {
-        let hits = backup::search(conn, &intent.workspace_id, q, Some(MAX_MEMORIES))?;
+        let hits = bridges::search_bridged(
+            conn,
+            &intent.workspace_id,
+            q,
+            Some(MAX_MEMORIES),
+        )?;
         for h in hits {
             memories.push(MemoryHit {
                 id: h.ref_id,
@@ -122,6 +129,7 @@ pub fn assemble(conn: &Connection, intent: &Intent) -> Result<ContextPack> {
                 match_reason: format!("bm25:{q}"),
                 // 信任档透出真相源标注（ingest 语料 = untrusted_corpus，防指令注入）
                 trust_tier: h.trust_tier,
+                via_bridge: h.via_bridge,
             });
         }
     }

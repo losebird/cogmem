@@ -9,7 +9,7 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Json;
 use cogmem_core::error::CogMemError;
 use cogmem_core::ontology::proposal;
@@ -70,6 +70,9 @@ pub fn router(state: AppState) -> Router {
         // SSE 事件流（issue #2）：实时流 + 游标轮询
         .route("/v1/events", get(events_sse))
         .route("/v1/events/poll", get(events_poll))
+        // 跨区记忆桥接（issue #7）：读列出 / 写治理
+        .route("/v1/bridges", get(list_bridges).post(create_bridge))
+        .route("/v1/bridges", delete(delete_bridge))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -635,7 +638,8 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     let t0 = std::time::Instant::now();
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
-        backup::search(&conn, &ws, &query, limit)
+        // 桥接感知检索：显式 memory_bridges 的跨区命中带 via_bridge 归因
+        cogmem_core::store::bridges::search_bridged(&conn, &ws, &query, limit)
     });
     match fut.await {
         Ok(Ok(hits)) => {
@@ -1206,4 +1210,72 @@ async fn events_sse(State(state): State<AppState>, Query(q): Query<EventsQuery>)
         axum::body::Body::from_stream(stream),
     )
         .into_response()
+}
+
+// ── 跨区记忆桥接（issue #7，SPEC §4.2 /v1/bridges） ────────────────────
+
+#[derive(Deserialize)]
+struct BridgeQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BridgeBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    target_workspace_id: String,
+    /// beliefs_only（默认，仅语义信念）| all（语义+情景）
+    #[serde(default)]
+    scope_filter: Option<String>,
+}
+
+/// `GET /v1/bridges` — 出向桥接列表（read_only）。
+async fn list_bridges(State(state): State<AppState>, Query(q): Query<BridgeQuery>) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        cogmem_core::store::bridges::list(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(rows)) => (StatusCode::OK, Json(serde_json::to_value(&rows).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// `POST /v1/bridges` — 建立桥接（admin；幂等）。
+async fn create_bridge(State(state): State<AppState>, Json(body): Json<BridgeBody>) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let target = body.target_workspace_id;
+    let scope = body.scope_filter;
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine
+            .writer()
+            .write_json(move |conn| -> Result<serde_json::Value, CogMemError> {
+                let bridge =
+                    cogmem_core::store::bridges::create(conn, &ws, &target, scope.as_deref())?;
+                serde_json::to_value(bridge).map_err(Into::into)
+            })
+    });
+    json_task_result(fut).await
+}
+
+/// `DELETE /v1/bridges?workspace_id=&target_workspace_id=` — 拆除桥接（admin）。
+async fn delete_bridge(
+    State(state): State<AppState>,
+    Query(q): Query<BridgeBody>,
+) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let target = q.target_workspace_id.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let removed = cogmem_core::store::bridges::delete(conn, &ws, &target)?;
+            Ok(json!({ "removed": removed }))
+        })
+    });
+    json_task_result(fut).await
 }

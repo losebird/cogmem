@@ -38,6 +38,10 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/v1/digest/batch" {
         return Some(Scope::Admin);
     }
+    // 跨区桥接：建/拆仅 admin（治理动作），列表只读
+    if path == "/v1/bridges" && m != "GET" {
+        return Some(Scope::Admin);
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -61,6 +65,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         ("GET", "/v1/working-memory")
         | ("GET", "/v1/proposals")
         | ("GET", "/v1/digest")
+        | ("GET", "/v1/bridges")
         | ("GET", "/v1/search")
         | ("GET", "/v1/fs/ls")
         | ("GET", "/v1/fs/cat")

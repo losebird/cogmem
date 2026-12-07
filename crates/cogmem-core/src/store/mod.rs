@@ -4,6 +4,7 @@
 
 pub mod actor;
 pub mod backup;
+pub mod bridges;
 pub mod db;
 pub mod okf;
 pub mod projection;

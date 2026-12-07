@@ -25,6 +25,9 @@ pub struct SearchHit {
     /// 语义记忆的真实信任档（ingest 语料 = untrusted_corpus；
     /// trace 与自有记忆 = verified_memory）。防指令注入的透出面。
     pub trust_tier: String,
+    /// 经 memory_bridges 跨区桥接命中的来源工作区（自有命中为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_bridge: Option<String>,
 }
 
 const FTS_DDL: &str = "
@@ -127,6 +130,7 @@ pub fn search(
                 snippet: r.get(3)?,
                 rank: r.get(4)?,
                 trust_tier: r.get(5)?,
+                via_bridge: None,
             })
         })?
         .filter_map(|r| r.ok())

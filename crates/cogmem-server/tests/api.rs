@@ -1171,4 +1171,72 @@ async fn phase5_events_poll_and_sse_stream() {
     assert!(saw_digest, "digest_ready must arrive on live stream");
 
     std::fs::remove_dir_all(&env.dir).ok();
+}// ── 跨区桥接（issue #7）：CRUD 能力档 + 检索集成 ───────────────────────
+
+#[tokio::test]
+async fn phase6_bridge_crud_scopes_and_search_integration() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // B 区落一条可检索记忆（报错事件 → 双门控学习）
+    let obs = app.clone().oneshot(req(
+        "POST", "/v1/observe", Some(agent), None,
+        Some(json!({"workspace_id": "wsB", "stream_id": "s1", "caller_id": "t",
+                    "event_type": "tool_result",
+                    "actual_outcome": "sync failed: bridge alpha knowledge"})),
+    )).await.unwrap();
+    assert_eq!(body_json(obs).await["gate"]["decision"], "learn_semantic");
+
+    // agent 建桥 → 403；admin → 200（幂等）
+    let body = json!({"workspace_id": "wsA", "target_workspace_id": "wsB"});
+    let r403 = app.clone().oneshot(req(
+        "POST", "/v1/bridges", Some(agent), None, Some(body.clone()),
+    )).await.unwrap();
+    assert_eq!(r403.status(), StatusCode::FORBIDDEN);
+    let ok = app.clone().oneshot(req(
+        "POST", "/v1/bridges", Some(admin), None, Some(body.clone()),
+    )).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ok2 = app.clone().oneshot(req(
+        "POST", "/v1/bridges", Some(admin), None, Some(body.clone()),
+    )).await.unwrap();
+    assert_eq!(body_json(ok2).await["id"], body_json(ok).await["id"], "create must be idempotent");
+
+    // read_only 可列桥接
+    let list = app.clone().oneshot(req(
+        "GET", "/v1/bridges?workspace_id=wsA", Some(ro), None, None,
+    )).await.unwrap();
+    let lv = body_json(list).await;
+    assert_eq!(lv.as_array().unwrap().len(), 1);
+    assert_eq!(lv[0]["target_workspace_id"], "wsB");
+
+    // A 区检索命中 B 区记忆且带 via_bridge 归因
+    let srch = app.clone().oneshot(req(
+        "GET", "/v1/search?q=alpha&workspace_id=wsA", Some(ro), None, None,
+    )).await.unwrap();
+    let sv = body_json(srch).await;
+    let hits = sv["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "bridged hit expected: {sv}");
+    assert_eq!(hits[0]["via_bridge"], "wsB");
+    assert_eq!(hits[0]["workspace_id"], "wsB");
+
+    // agent 拆桥 → 403；admin → removed
+    let del403 = app.clone().oneshot(req(
+        "DELETE", "/v1/bridges?workspace_id=wsA&target_workspace_id=wsB", Some(agent), None, None,
+    )).await.unwrap();
+    assert_eq!(del403.status(), StatusCode::FORBIDDEN);
+    let del = app.clone().oneshot(req(
+        "DELETE", "/v1/bridges?workspace_id=wsA&target_workspace_id=wsB", Some(admin), None, None,
+    )).await.unwrap();
+    assert_eq!(body_json(del).await["removed"], true);
+
+    // 拆桥后 A 区检索不到
+    let srch2 = app.oneshot(req(
+        "GET", "/v1/search?q=alpha&workspace_id=wsA", Some(ro), None, None,
+    )).await.unwrap();
+    assert!(body_json(srch2).await["hits"].as_array().unwrap().is_empty());
+    std::fs::remove_dir_all(&env.dir).ok();
 }

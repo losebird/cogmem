@@ -1671,4 +1671,82 @@ fn golden_causal_trace_taint_injection_localization() {
 
     drop(engine);
     std::fs::remove_dir_all(&dir).ok();
+}/// 门禁：显式跨区桥接 — A 区只读看到 B 区信念（带 via_bridge 归因），
+/// 情景流水账不出区；拆桥即不可见（SPEC §4.2 /v1/bridges、issue #7）。
+#[test]
+fn golden_memory_bridge_cross_workspace() {
+    let (engine, dir) = temp_engine("bridge");
+    let (ws_a, ws_b) = ("ws-bridge-a", "ws-bridge-b");
+
+    // B 区种子：一条语义信念 + 一条情景流水账
+    engine
+        .writer()
+        .write_json(move |conn| {
+            conn.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state,
+                  created_at, updated_at, last_accessed_at)
+                 VALUES ('su_bridge_b', ?1, 'learning', '跨区 桥接 知识', 'x', 'o://b', 'active', 't', 't', 't')",
+                [ws_b],
+            )?;
+            conn.execute(
+                "INSERT INTO event_traces
+                 (id, stream_id, seq, workspace_id, event_type, actor, input_json, origin_uri, created_at)
+                 VALUES ('evt_bridge_b', 'sb', 1, ?1, 'turn', 'b', '{\"q\":\"跨区 桥接 流水账\"}', 'o://b', 't')",
+                [ws_b],
+            )?;
+            Ok(serde_json::json!({"seeded": 2}))
+        })
+        .unwrap();
+    engine.writer().rebuild().unwrap(); // 全量重建 FTS（含 B 区）
+
+    // 无桥：A 区检索不到 B 区内容
+    let pack = {
+        let conn = engine.read_conn().unwrap();
+        assemble(
+            &conn,
+            &Intent { workspace_id: ws_a.into(), query: Some("跨区".into()), ..Default::default() },
+        )
+        .unwrap()
+    };
+    assert!(pack.memories.is_empty(), "no bridge → no cross-zone hits");
+
+    // 建桥（beliefs_only）→ 语义过桥带归因，trace 不出区
+    engine
+        .writer()
+        .write_json(move |conn| {
+            cogmem_core::store::bridges::create(conn, ws_a, ws_b, Some("beliefs_only"))?;
+            Ok(serde_json::json!({"ok": true}))
+        })
+        .unwrap();
+    let pack = {
+        let conn = engine.read_conn().unwrap();
+        assemble(
+            &conn,
+            &Intent { workspace_id: ws_a.into(), query: Some("跨区".into()), ..Default::default() },
+        )
+        .unwrap()
+    };
+    assert_eq!(pack.memories.len(), 1, "beliefs_only 只带语义: {:?}", pack.memories);
+    assert_eq!(pack.memories[0].id, "su_bridge_b");
+    assert_eq!(pack.memories[0].via_bridge.as_deref(), Some(ws_b));
+
+    // 拆桥 → 不可见
+    engine
+        .writer()
+        .write_json(move |conn| {
+            cogmem_core::store::bridges::delete(conn, ws_a, ws_b)?;
+            Ok(serde_json::json!({"ok": true}))
+        })
+        .unwrap();
+    let conn = engine.read_conn().unwrap();
+    let pack = assemble(
+        &conn,
+        &Intent { workspace_id: ws_a.into(), query: Some("跨区".into()), ..Default::default() },
+    )
+    .unwrap();
+    assert!(pack.memories.is_empty(), "bridge removed → hits gone");
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
 }

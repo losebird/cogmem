@@ -1151,4 +1151,484 @@ fn golden_context_pack_injection_and_attribution() {
     let _ = obs;
     drop(engine);
     std::fs::remove_dir_all(&dir).ok();
+}// ════════════════════════════════════════════════════════════════════
+// Phase 3 验收门禁（SPEC §6）：双门控 / RYOW 批准即生效 / Dry-run 晋升 /
+// 零新增重复记忆 / 静音 / 90 天召回 / 知识结晶与级联擦除
+// ════════════════════════════════════════════════════════════════════
+
+use cogmem_core::ontology::proposal::approve_proposal;
+use cogmem_core::store::actor::redact_preview;
+use cogmem_core::store::backup::search;
+
+/// 门禁 1：批准一条 Policy 后 50ms 内检索立刻生效（RYOW）。
+#[test]
+fn golden_policy_approval_ryow_within_50ms() {
+    let (engine, dir) = temp_engine("ryow-policy");
+    let ws = "ws-golden";
+
+    // agent 通道提案（compile_checked 已在提案阶段校验）
+    let proposal_id: String = engine
+        .writer()
+        .write_json(move |conn| {
+            let input = PolicyInput {
+                scope_tier: "company".into(),
+                effect: "deny".into(),
+                title: "紧急备件特批红线".into(),
+                rule_text: "缺特批单号禁止过审".into(),
+                rule_expr_json: None,
+                target_object_id: None,
+                target_action_id: None,
+                doc_uri: "doc://采购制度#12".into(),
+                effective_from: None,
+                effective_to: None,
+            };
+            let id = propose_policy(conn, ws, &input, "夜间蒸馏提案")?;
+            Ok(serde_json::json!({ "id": id }))
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 批准（admin 通道）→ 返回即检索生效
+    let t0 = std::time::Instant::now();
+    let report = engine
+        .writer()
+        .write_json(move |conn| {
+            let rep = approve_proposal(conn, ws, &proposal_id)?;
+            serde_json::to_value(rep).map_err(Into::into)
+        })
+        .unwrap();
+    assert_eq!(report["applied"], serde_json::json!(true));
+
+    let conn = engine.read_conn().unwrap();
+    let pack = assemble(
+        &conn,
+        &Intent {
+            workspace_id: ws.into(),
+            query: Some("特批".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        pack.policies
+            .iter()
+            .any(|p| p.title == "紧急备件特批红线" && p.locked),
+        "approved policy must be injected immediately"
+    );
+    assert!(
+        elapsed.as_millis() < 50,
+        "RYOW gate: policy searchable within 50ms after approval, took {}ms",
+        elapsed.as_millis()
+    );
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 2：新 4 步工具链 3 次成功 → 夜间录像 Dry-run 回放晋升 verified；
+/// 缺省参数请求被 skill_match 拒绝（SPEC §6 Phase 3）。
+#[test]
+fn golden_toolchain_three_successes_dryrun_promotion() {
+    let (engine, dir) = temp_engine("toolchain");
+    let ws = "ws-golden";
+
+    // 本体种子：order 对象 + submit 动作（必填 amount）
+    let (object_id, action_id) = {
+        let mut conn = engine.read_conn().unwrap();
+        sync_schema(
+            &mut conn,
+            ws,
+            &SchemaSyncInput {
+                system_id: "erp".into(),
+                account_fingerprint: String::new(),
+                objects: vec![ObjectSchema {
+                    name: "order".into(),
+                    display_name: "单据".into(),
+                    primary_key: "id".into(),
+                    aliases: vec![],
+                    fields: vec![],
+                }],
+                links: vec![],
+                actions: vec![ActionSchema {
+                    object: "order".into(),
+                    name: "submit".into(),
+                    risk_level: "low".into(),
+                    requires_confirmation: false,
+                    input_schema: serde_json::json!({"required": ["amount"]}),
+                    rule_fields: vec![],
+                    preconditions: vec![],
+                    hateoas_hint: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+        let conn = engine.read_conn().unwrap();
+        (
+            obj_id(&conn, "erp", "order"),
+            conn.query_row(
+                "SELECT id FROM world_actions WHERE workspace_id=?1 AND action_name='submit'",
+                [ws],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+        )
+    };
+
+    // 3 次成功执行（首次 novelty）
+    for i in 0..3 {
+        let mut req = observe_req("stream-chain", "tool_result", serde_json::json!({
+            "query": "提交紧急备件单",
+            "object_id": object_id,
+            "action_id": action_id,
+            "amount": 1200
+        }));
+        req.novelty_flag = i == 0;
+        req.tool_chain_sig = "sig-4step".into();
+        req.actual_outcome = "单据创建成功".into();
+        let r = engine.writer().observe(req).unwrap();
+        if i == 0 {
+            assert_eq!(r.gate.decision, "novelty_trace", "首次新链路保留轨迹");
+        } else {
+            assert_eq!(r.gate.decision, "skip_known");
+        }
+        assert_eq!(r.gate.chain_success_count, i + 1);
+    }
+
+    // 夜间巩固：Dry-run 沙箱回放 → 晋升 verified + eval_runs 证据
+    let reports = engine.writer().consolidate(Some(ws)).unwrap();
+    assert_eq!(reports[0].skills_promoted.len(), 1, "reports: {reports:?}");
+    assert!(reports[0].skills_failed_dry_run.is_empty());
+    assert_eq!(reports[0].eval_runs_written, 1);
+    {
+        let conn = engine.read_conn().unwrap();
+        let (state, passed): (String, i64) = conn
+            .query_row(
+                "SELECT s.state, e.passed FROM procedural_skills s JOIN eval_runs e ON e.target_id = s.id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "verified");
+        assert_eq!(passed, 1);
+    }
+
+    // skill_match：参数齐备 → ready_to_hand（Ready-to-hand 上手态）
+    let conn = engine.read_conn().unwrap();
+    let ok = skill_match(
+        &conn,
+        &SkillMatchRequest {
+            workspace_id: ws.into(),
+            query: "提交紧急备件单".into(),
+            object_id: Some(object_id.clone()),
+            action_id: Some(action_id.clone()),
+            params: serde_json::json!({"amount": 1200}),
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.mode, "ready_to_hand", "gates: {:?}", ok.gates);
+
+    // 缺省参数请求被拒绝（不得裸放行）
+    let missing = skill_match(
+        &conn,
+        &SkillMatchRequest {
+            workspace_id: ws.into(),
+            query: "提交紧急备件单".into(),
+            object_id: Some(object_id),
+            action_id: Some(action_id),
+            params: serde_json::json!({}),
+        },
+    )
+    .unwrap();
+    assert_eq!(missing.mode, "breakdown");
+    assert!(!missing.gates.params);
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 3：重复已知操作零新增记忆；重复内容只递增计数。
+#[test]
+fn golden_repeated_known_ops_zero_new_memory() {
+    let (engine, dir) = temp_engine("repeat");
+    let ws = "ws-golden";
+
+    for i in 0..5 {
+        let mut req = observe_req("stream-routine", "tool_result", serde_json::json!({"i": i}));
+        req.tool_chain_sig = "sig-routine".into();
+        req.actual_outcome = "导出成功".into();
+        let r = engine.writer().observe(req).unwrap();
+        assert_eq!(r.gate.decision, "skip_known", "常规重复第 {i} 次");
+    }
+    {
+        let conn = engine.read_conn().unwrap();
+        let units: i64 = conn
+            .query_row("SELECT COUNT(*) FROM semantic_units", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(units, 0, "重复已知操作必须零新增记忆");
+        let sc: i64 = conn
+            .query_row(
+                "SELECT success_count FROM tool_chain_runs WHERE tool_chain_sig='sig-routine'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sc, 5, "只递增计数");
+    }
+
+    // 高价值纠偏学一次；同内容重复 → duplicate_count 只递增 access_count
+    let mut f1 = observe_req("stream-pref", "human_edit", serde_json::json!({"note": "报表格式"}));
+    f1.actual_outcome = "客户偏好：报表一律 PDF 格式".into();
+    f1.surprise_score = 0.9;
+    let r1 = engine.writer().observe(f1).unwrap();
+    assert_eq!(r1.gate.decision, "learn_semantic");
+
+    let mut f2 = observe_req("stream-pref", "human_edit", serde_json::json!({"note": "报表格式"}));
+    f2.actual_outcome = "客户偏好：报表一律 PDF 格式".into();
+    f2.surprise_score = 0.9;
+    let r2 = engine.writer().observe(f2).unwrap();
+    assert_eq!(r2.gate.decision, "duplicate_count");
+    {
+        let conn = engine.read_conn().unwrap();
+        let (units, ac): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(access_count) FROM semantic_units",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(units, 1);
+        assert_eq!(ac, 1);
+    }
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 4：纠偏蒸馏 RYOW 可检索；实质变化 EVOLVES 取代旧规（新旧不打架）；
+/// 数值微调默认不学；ContextChips 静音即刻退出/恢复召回；级联擦除覆盖衍生记忆。
+#[test]
+fn golden_surprise_evolves_mute_and_cascade() {
+    let (engine, dir) = temp_engine("evolve");
+    let ws = "ws-golden";
+
+    // 纠偏 1 → 学习并可检索（RYOW）
+    let mut c1 = observe_req("st-evolve", "human_edit", serde_json::json!({"field": "amount_cap"}));
+    c1.actual_outcome = "特批金额上限 1000 元".into();
+    let r1 = engine.writer().observe(c1).unwrap();
+    assert_eq!(r1.gate.decision, "learn_semantic");
+    let unit1 = r1.gate.semantic_unit_id.clone().unwrap();
+    {
+        let conn = engine.read_conn().unwrap();
+        let hits = search(&conn, ws, "特批金额上限", None).unwrap();
+        assert!(hits.iter().any(|h| h.ref_id == unit1), "RYOW: 纠偏落档即刻可检索");
+    }
+
+    // 纠偏 2（实质变化 +400%）→ 新记忆 supersede 旧规，FTS 只剩新版
+    let mut c2 = observe_req("st-evolve", "human_edit", serde_json::json!({"field": "amount_cap"}));
+    c2.actual_outcome = "特批金额上限 5000 元".into();
+    let r2 = engine.writer().observe(c2).unwrap();
+    assert_eq!(r2.gate.decision, "learn_semantic");
+    assert_eq!(r2.gate.superseded_ids, vec![unit1.clone()], "EVOLVES 取代旧规");
+    {
+        let conn = engine.read_conn().unwrap();
+        let hits = search(&conn, ws, "特批金额上限", None).unwrap();
+        assert!(
+            !hits.iter().any(|h| h.ref_id == unit1),
+            "旧规必须立即退出检索（新旧不打架）"
+        );
+        let state: String = conn
+            .query_row(
+                "SELECT lifecycle_state FROM semantic_units WHERE id = ?1",
+                [&unit1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "superseded");
+    }
+
+    // 数值微调（+4% ≤10%）默认不学成规则
+    let mut c3 = observe_req("st-evolve", "human_edit", serde_json::json!({"field": "amount_cap"}));
+    c3.actual_outcome = "特批金额上限 5200 元".into();
+    let r3 = engine.writer().observe(c3).unwrap();
+    assert_eq!(r3.gate.decision, "skip_known");
+
+    // 静音 → 即刻退出检索；取消静音 → 恢复（可逆治理）
+    let unit2 = r2.gate.semantic_unit_id.clone().unwrap();
+    engine.writer().mute_memory(ws, &unit2, true).unwrap();
+    {
+        let conn = engine.read_conn().unwrap();
+        let hits = search(&conn, ws, "特批金额上限", None).unwrap();
+        assert!(!hits.iter().any(|h| h.ref_id == unit2), "静音后不得再召回");
+    }
+    engine.writer().mute_memory(ws, &unit2, false).unwrap();
+    {
+        let conn = engine.read_conn().unwrap();
+        let hits = search(&conn, ws, "特批金额上限", None).unwrap();
+        assert!(hits.iter().any(|h| h.ref_id == unit2), "取消静音恢复召回");
+    }
+
+    // 级联擦除：st-evolve 流 3 条轨迹（含微调那条）全部 Tombstone，
+    // 两条衍生记忆清除
+    {
+        let conn = engine.read_conn().unwrap();
+        let preview = redact_preview(&conn, ws, "st-evolve").unwrap();
+        assert_eq!(preview.events, 3);
+        assert_eq!(preview.derived_semantic_units, 2);
+    }
+    let rep = engine.writer().redact_commit(ws, "st-evolve").unwrap();
+    assert_eq!(rep.events_tombstoned, 3);
+    assert_eq!(rep.semantic_removed, 2);
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 5：3+ 独立来源同主题 → 知识结晶（幂等），且被级联擦除覆盖。
+#[test]
+fn golden_crystallization_and_redact_cascade() {
+    let (engine, dir) = temp_engine("crystal");
+    let ws = "ws-golden";
+
+    // 来源 1：observe 纠偏（origin=eval://golden）
+    let mut c1 = observe_req("st-cry", "human_edit", serde_json::json!({"topic": "报销"}));
+    c1.actual_outcome = "报销单必须附发票影像".into();
+    let r1 = engine.writer().observe(c1).unwrap();
+    assert_eq!(r1.gate.decision, "learn_semantic");
+
+    // 来源 2/3：不同 origin 的同主题记忆（模拟多源反复印证）
+    engine
+        .writer()
+        .write_json(move |conn| {
+            for (id, gist, origin) in [
+                ("su_src_b", "报销单必须附发票影像材料", "doc://手册B#7"),
+                ("su_src_c", "报销单须附发票影像方可提交", "doc://手册C#2"),
+            ] {
+                conn.execute(
+                    "INSERT INTO semantic_units
+                     (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state,
+                      created_at, updated_at, last_accessed_at)
+                     VALUES (?1, ?2, 'learning', ?3, 'x', ?4, 'active', 't', 't', 't')",
+                    rusqlite::params![id, ws, gist, origin],
+                )?;
+            }
+            Ok(serde_json::json!({"seeded": 2}))
+        })
+        .unwrap();
+
+    // 夜间巩固 → 结晶 1 篇，RYOW 可检索；再扫幂等
+    let reports = engine.writer().consolidate(Some(ws)).unwrap();
+    assert_eq!(reports[0].crystals_created, 1, "reports: {reports:?}");
+    {
+        let conn = engine.read_conn().unwrap();
+        let hits = search(&conn, ws, "知识结晶", None).unwrap();
+        assert!(!hits.is_empty(), "结晶即刻可检索");
+    }
+    let reports2 = engine.writer().consolidate(Some(ws)).unwrap();
+    assert_eq!(reports2[0].crystals_created, 0, "结晶幂等");
+
+    // 级联擦除：来源 1 被擦 → 结晶随之清除（隐私优先）
+    {
+        let conn = engine.read_conn().unwrap();
+        let preview = redact_preview(&conn, ws, "st-cry").unwrap();
+        assert_eq!(preview.derived_semantic_units, 1);
+        assert_eq!(preview.derived_crystals, 1);
+    }
+    let rep = engine.writer().redact_commit(ws, "st-cry").unwrap();
+    assert_eq!(rep.semantic_removed, 1);
+    assert_eq!(rep.crystals_removed, 1);
+    {
+        let conn = engine.read_conn().unwrap();
+        let crystals: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM semantic_units WHERE unit_type='crystal'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(crystals, 0);
+    }
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 6：90 天后 Company 红线与 verified Skill 100% 召回；
+/// 语义记忆不随时间遗忘。
+#[test]
+fn golden_ninety_day_company_redline_and_skill_recall() {
+    let (engine, dir) = temp_engine("recall90");
+    let ws = "ws-golden";
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(91))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    engine
+        .writer()
+        .write_json(move |conn| {
+            conn.execute(
+                "INSERT INTO world_policies
+                 (id, workspace_id, scope_tier, effect, title, rule_text, doc_uri, lifecycle_state, updated_at)
+                 VALUES ('pol_old90', ?1, 'company', 'deny', '90天前红线', '禁止跳过特批', 'doc://制度#1', 'active', ?2)",
+                rusqlite::params![ws, old_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO procedural_skills
+                 (id, workspace_id, name, trigger_description, skill_markdown, recipe_kind,
+                  bound_deps_json, state, success_count, version, updated_at)
+                 VALUES ('sk_old90', ?1, '发送日报', '发送日报给主管', '# 发送日报', 'deterministic_steps',
+                         '[]', 'verified', 5, 1, ?2)",
+                rusqlite::params![ws, old_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state,
+                  created_at, updated_at, last_accessed_at)
+                 VALUES ('su_old90', ?1, 'fact', '旧记忆不随时间遗忘', 'x', 'o://90', 'active', ?2, ?2, ?2)",
+                rusqlite::params![ws, old_ts],
+            )?;
+            Ok(serde_json::json!({"seeded": 3}))
+        })
+        .unwrap();
+    engine.writer().rebuild().unwrap();
+
+    // Company 红线 100% 注入且锁定
+    let conn = engine.read_conn().unwrap();
+    let pack = assemble(
+        &conn,
+        &Intent {
+            workspace_id: ws.into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        pack.policies
+            .iter()
+            .any(|p| p.policy_id == "pol_old90" && p.locked && p.scope_tier == "company"),
+        "90 天后 Company 红线必须仍 100% 召回"
+    );
+    assert!(pack.fence.trusted_policy_locked);
+
+    // verified Skill 100% 召回（无时间衰减）
+    let ok = skill_match(
+        &conn,
+        &SkillMatchRequest {
+            workspace_id: ws.into(),
+            query: "发送日报给主管".into(),
+            object_id: None,
+            action_id: None,
+            params: serde_json::json!({}),
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.mode, "ready_to_hand", "gates: {:?}", ok.gates);
+
+    // 语义层不随时间遗忘（FTS5 unicode61 不做 CJK 分词 → 用完整词元查询）
+    let hits = search(&conn, ws, "旧记忆不随时间遗忘", None).unwrap();
+    assert!(hits.iter().any(|h| h.ref_id == "su_old90"));
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
 }

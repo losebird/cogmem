@@ -26,6 +26,9 @@ use super::projection::{
 };
 use super::redact::{self, OFFLOAD_THRESHOLD, redact_text};
 use super::working_memory::{WorkingMemory, WorkingMemoryPutReq, put as wm_put};
+use crate::memory::retrieval::{MuteReport, mute_semantic, unmute_semantic};
+use crate::memory::sleep_worker::{CycleReport, distinct_workspaces, run_cycle};
+use crate::memory::surprise_gate::{self, GateInput, GateOutcome};
 
 /// observe 入参（API `POST /v1/observe` 的 body）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +70,8 @@ pub struct ObserveResult {
     pub redaction_hits: Vec<String>,
     /// actual_outcome 是否因 >8KB 被卸载
     pub offloaded: bool,
+    /// `Surprise + Novelty` 双门控决策（Phase 3）
+    pub gate: GateOutcome,
 }
 
 /// 级联擦除预览（redact/preview）。
@@ -123,6 +128,18 @@ enum WriteCmd {
     ProjectionStatus {
         resp: Sender<Result<ProjectionStatus>>,
     },
+    /// 记忆静音/取消静音（ContextChips「不再召回」；RYOW：同步刷 FTS 投影）。
+    MemoryMute {
+        workspace_id: String,
+        memory_id: String,
+        mute: bool,
+        resp: Sender<Result<MuteReport>>,
+    },
+    /// 睡眠巩固周期（结晶 + Skill 晋升 + AI 晨报；RYOW Outbox）。
+    Consolidate {
+        workspace_id: Option<String>,
+        resp: Sender<Result<Vec<CycleReport>>>,
+    },
     /// 通用串行写命令（Phase 2 本体/认知写路径）：闭包在写者线程内
     /// 独占执行，保证单写者铁律。返回 JSON 值以跨线程传输。
     Closure {
@@ -178,6 +195,24 @@ impl ActorHandle {
 
     pub fn projection_status(&self) -> Result<ProjectionStatus> {
         self.call(|resp| WriteCmd::ProjectionStatus { resp })
+    }
+
+    /// 静音/恢复召回一条语义记忆（RYOW：投影同步退出/回归检索）。
+    pub fn mute_memory(&self, workspace_id: &str, memory_id: &str, mute: bool) -> Result<MuteReport> {
+        self.call(|resp| WriteCmd::MemoryMute {
+            workspace_id: workspace_id.to_string(),
+            memory_id: memory_id.to_string(),
+            mute,
+            resp,
+        })
+    }
+
+    /// 执行睡眠巩固周期（`None` = 全部工作区）。
+    pub fn consolidate(&self, workspace_id: Option<&str>) -> Result<Vec<CycleReport>> {
+        self.call(|resp| WriteCmd::Consolidate {
+            workspace_id: workspace_id.map(str::to_string),
+            resp,
+        })
     }
 
     /// 通用串行写：闭包在写者线程独占执行（单写者铁律），结果为 JSON 值。
@@ -310,6 +345,21 @@ fn actor_loop(
                     projections.iter().map(|b| b.as_ref()).collect();
                 let _ = resp.send(Ok(projection::status_of(&refs)));
             }
+            WriteCmd::MemoryMute {
+                workspace_id,
+                memory_id,
+                mute,
+                resp,
+            } => {
+                let r = handle_mute(&mut conn, &workspace_id, &memory_id, mute, &mut outbox);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::Consolidate { workspace_id, resp } => {
+                let r = handle_consolidate(&mut conn, workspace_id.as_deref(), &mut outbox);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
             WriteCmd::Closure { f, resp } => {
                 let _ = resp.send(f(&mut conn));
             }
@@ -347,7 +397,7 @@ fn open_writer_conn(db_path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn now_rfc3339() -> String {
+pub fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -404,7 +454,7 @@ fn handle_observe(
         input_red
     };
 
-    let tx = conn.transaction()?;
+    let mut tx = conn.transaction()?;
     let seq: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq), 0) + 1 FROM event_traces WHERE stream_id = ?1",
         params![req.stream_id],
@@ -439,6 +489,27 @@ fn handle_observe(
             now,
         ],
     )?;
+
+    // Phase 3 双门控：与 trace 同事务评估/落档（RYOW：commit 后即刻可检索）
+    let gate = surprise_gate::apply_gate(
+        &mut tx,
+        &GateInput {
+            workspace_id: &req.workspace_id,
+            trace_id: &id,
+            event_type: &req.event_type,
+            tool_chain_sig: &req.tool_chain_sig,
+            input_stored: &input_stored,
+            expected_stored: &expected_red,
+            actual_stored: &actual_stored,
+            artifact_offloaded: offloaded,
+            caller_surprise: req.surprise_score,
+            novelty_flag: req.novelty_flag,
+            origin_uri: &req.origin_uri,
+            now: &now,
+        },
+        outbox,
+    )?;
+
     tx.commit()?;
 
     outbox.push(ProjectionEvent::TraceUpsert {
@@ -458,7 +529,59 @@ fn handle_observe(
         redacted: !hits.is_empty(),
         redaction_hits: hits,
         offloaded,
+        gate,
     })
+}
+
+/// 静音/恢复召回（ContextChips「不再召回」）：RYOW 同步刷 FTS 投影。
+fn handle_mute(
+    conn: &mut Connection,
+    workspace_id: &str,
+    memory_id: &str,
+    mute: bool,
+    outbox: &mut Vec<ProjectionEvent>,
+) -> Result<MuteReport> {
+    if mute {
+        let report = mute_semantic(conn, workspace_id, memory_id)?;
+        outbox.push(ProjectionEvent::SemanticRemove {
+            workspace_id: workspace_id.to_string(),
+            id: memory_id.to_string(),
+        });
+        return Ok(report);
+    }
+    // 取消静音：读回内容重新投入检索（RYOW）
+    let report = unmute_semantic(conn, workspace_id, memory_id)?;
+    if let Ok((gist, delta, labels)) = conn.query_row(
+        "SELECT gist, delta, labels_json FROM semantic_units WHERE workspace_id = ?1 AND id = ?2",
+        params![workspace_id, memory_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    ) {
+        outbox.push(ProjectionEvent::SemanticUpsert {
+            workspace_id: workspace_id.to_string(),
+            id: memory_id.to_string(),
+            gist,
+            delta,
+            labels_json: labels,
+        });
+    }
+    Ok(report)
+}
+
+/// 睡眠巩固：指定工作区或全部；每区一个 CycleReport。
+fn handle_consolidate(
+    conn: &mut Connection,
+    workspace_id: Option<&str>,
+    outbox: &mut Vec<ProjectionEvent>,
+) -> Result<Vec<CycleReport>> {
+    let workspaces: Vec<String> = match workspace_id {
+        Some(ws) => vec![ws.to_string()],
+        None => distinct_workspaces(conn)?,
+    };
+    let mut reports = Vec::with_capacity(workspaces.len());
+    for ws in &workspaces {
+        reports.push(run_cycle(conn, ws, outbox)?);
+    }
+    Ok(reports)
 }
 
 /// 级联擦除预览（只读，走 read_conn 由上层调用）。
@@ -474,19 +597,35 @@ pub fn redact_preview(
         |r| r.get(0),
     )?;
 
-    let (derived, crystals): (i64, i64) = conn.query_row(
-        "SELECT
-           COUNT(DISTINCT e.to_id),
-           COUNT(DISTINCT CASE WHEN s.unit_type = 'crystal' THEN s.id END)
+    let derived: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT e.to_id)
          FROM cognitive_edges e
-         LEFT JOIN semantic_units s ON s.id = e.to_id AND s.workspace_id = e.workspace_id
          WHERE e.workspace_id = ?1
            AND e.edge_family = 'lineage'
            AND e.from_id IN (
              SELECT id FROM event_traces WHERE workspace_id = ?1 AND stream_id = ?2
            )",
         params![workspace_id, stream_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
+    )?;
+
+    // 结晶经由两级血缘受级联影响：trace --lineage--> unit --crystallized_from--> crystal
+    let crystals: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT e2.to_id)
+         FROM cognitive_edges e2
+         JOIN semantic_units s ON s.id = e2.to_id AND s.workspace_id = e2.workspace_id
+         WHERE e2.workspace_id = ?1
+           AND e2.edge_family = 'crystal'
+           AND s.unit_type = 'crystal'
+           AND e2.from_id IN (
+             SELECT e.to_id FROM cognitive_edges e
+             WHERE e.workspace_id = ?1 AND e.edge_family = 'lineage'
+               AND e.from_id IN (
+                 SELECT id FROM event_traces WHERE workspace_id = ?1 AND stream_id = ?2
+               )
+           )",
+        params![workspace_id, stream_id],
+        |r| r.get(0),
     )?;
 
     let artifact_files: i64 = conn.query_row(
@@ -512,8 +651,6 @@ fn handle_redact_commit(
     artifacts_dir: &std::path::Path,
     outbox: &mut Vec<ProjectionEvent>,
 ) -> Result<RedactCommitReport> {
-    let preview = redact_preview(conn, workspace_id, stream_id)?;
-
     // 0) 先收集 artifact 哈希与受影响 ID（UPDATE 会清空字段，必须在 Tombstone 前）
     let artifact_shas: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -541,6 +678,26 @@ fn handle_redact_commit(
                AND e.from_id IN (
                  SELECT id FROM event_traces
                  WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type != 'tombstone'
+               )",
+        )?;
+        stmt.query_map(params![workspace_id, stream_id], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect()
+    };
+    // 受级联影响的结晶（隐私优先：任一来源被擦除 → 结晶整体移除）。
+    // 必须在 Tombstone 之前收集（UPDATE 会改写 event_type）。
+    let crystal_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT e2.to_id FROM cognitive_edges e2
+             JOIN semantic_units s ON s.id = e2.to_id AND s.workspace_id = e2.workspace_id
+             WHERE e2.workspace_id = ?1 AND e2.edge_family = 'crystal' AND s.unit_type = 'crystal'
+               AND e2.from_id IN (
+                 SELECT e.to_id FROM cognitive_edges e
+                 WHERE e.workspace_id = ?1 AND e.edge_family = 'lineage'
+                   AND e.from_id IN (
+                     SELECT id FROM event_traces
+                     WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type != 'tombstone'
+                   )
                )",
         )?;
         stmt.query_map(params![workspace_id, stream_id], |r| r.get(0))?
@@ -582,6 +739,18 @@ fn handle_redact_commit(
         params![workspace_id, stream_id],
     )?;
 
+    // 级联移除受影响结晶（单元 + crystallized_from 边）
+    for cid in &crystal_ids {
+        tx.execute(
+            "DELETE FROM semantic_units WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id, cid],
+        )?;
+        tx.execute(
+            "DELETE FROM cognitive_edges WHERE workspace_id = ?1 AND (from_id = ?2 OR to_id = ?2)",
+            params![workspace_id, cid],
+        )?;
+    }
+
     tx.commit()?;
 
     // 3) 删除已卸载的 artifact 文件（best-effort）
@@ -605,11 +774,17 @@ fn handle_redact_commit(
             id: id.clone(),
         });
     }
+    for id in &crystal_ids {
+        outbox.push(ProjectionEvent::SemanticRemove {
+            workspace_id: workspace_id.to_string(),
+            id: id.clone(),
+        });
+    }
 
     Ok(RedactCommitReport {
         events_tombstoned: tombstoned as i64,
         semantic_removed: removed_semantic as i64,
-        crystals_removed: preview.derived_crystals,
+        crystals_removed: crystal_ids.len() as i64,
         artifacts_deleted,
     })
 }

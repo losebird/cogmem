@@ -569,6 +569,11 @@ fn deps_valid(conn: &Connection, workspace_id: &str, bound_deps_json: &str) -> b
     true
 }
 
+/// `Option<String>` 中把空串（列 DEFAULT ''）视为未绑定。
+fn ne(s: &Option<String>) -> Option<&str> {
+    s.as_deref().filter(|v| !v.is_empty())
+}
+
 struct SkillRow {
     id: String,
     name: String,
@@ -640,12 +645,12 @@ pub fn skill_match(
         ));
     }
 
-    // 门槛 2：对象/动作精确命中
-    let gate_target = match (&skill.target_object_id, &req.object_id) {
+    // 门槛 2：对象/动作精确命中（列 DEFAULT '' 视为未绑定）
+    let gate_target = match (ne(&skill.target_object_id), ne(&req.object_id)) {
         (Some(t), Some(r)) => t == r,
         (Some(_), None) => false, // 技能绑定对象但请求未指明 → 不算精确命中
         (None, _) => true,
-    } && match (&skill.target_action_id, &req.action_id) {
+    } && match (ne(&skill.target_action_id), ne(&req.action_id)) {
         (Some(t), Some(r)) => t == r,
         (Some(_), None) => false,
         (None, _) => true,

@@ -116,6 +116,20 @@ CREATE TABLE IF NOT EXISTS procedural_skills (
   updated_at TEXT NOT NULL
 );
 
+-- 工具链成功台账（Phase 3 双门控）： novelty 工具链计数，
+-- 3 次成功后由夜间 sleep_worker 经 Dry-run 沙箱回放晋升 Skill。
+CREATE TABLE IF NOT EXISTS tool_chain_runs (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  tool_chain_sig TEXT NOT NULL,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  first_trace_id TEXT NOT NULL DEFAULT '',
+  promoted_skill_id TEXT NOT NULL DEFAULT '',
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  UNIQUE(workspace_id, tool_chain_sig)
+);
+
 -- ==========================================
 -- 5. 世界本体（Schema 级）+ 实例级实体消歧（Instance 级）
 -- ==========================================

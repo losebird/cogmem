@@ -1,1 +1,732 @@
-//! TODO: 按 SPEC §3 实现 `memory/sleep_worker` 模块。
+//! 睡眠巩固 Worker（SPEC §3.4、PRD「夜间知识结晶与技能沙箱盲测」）。
+//!
+//! 三件事（全部经 Writer Actor 单写者串行，投影走 RYOW Outbox）：
+//! 1. **知识结晶**：[`super::triage_distill::crystallize_scan`]；
+//! 2. **Skill 晋升**：`tool_chain_runs.success_count >= 3` 的链路，用**真实录像**
+//!    （event_traces 记录的输入/期望）在 **Dry-run 沙箱**离线回放——只校验
+//!    依赖存在性与必填参数齐备率，**绝不对外部真实系统发 live write**
+//!    （SPEC §7 反过度工程边界）——通过并写入 `eval_runs` 才晋升 `verified`；
+//! 3. **AI 晨报**：只更新 `ai_brief_md`（`human_pinned_md` 永远 None →
+//!    COALESCE 保护人工置顶区）。
+//!
+//! 让路与熔断（[`SleepGate`]）：前台会话活跃（observe 心跳）或静默期不足时
+//! 立即让路；日预算耗尽当日不再巩固。核心库不绑定异步运行时——
+//! tokio 任务循环由 server 层持有 `CancellationToken` 驱动。
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, params};
+use serde::Serialize;
+
+use crate::error::Result;
+use crate::memory::surprise_gate::TOOLCHAIN_PROMOTION_SUCCESSES;
+use crate::memory::triage_distill;
+use crate::store::projection::ProjectionEvent;
+use crate::store::working_memory::{self, WorkingMemoryPutReq};
+
+/// 前台静默期：最后一次 observe 后至少静默这么久才允许巩固。
+pub const DEFAULT_QUIET_PERIOD: Duration = Duration::from_secs(30);
+/// 日预算：每日最多巩固周期数（费用/负载熔断；Zero-LLM 下即任务预算）。
+pub const DEFAULT_MAX_CYCLES_PER_DAY: usize = 8;
+/// Dry-run 沙箱录像回放截断。
+const STEP_INPUT_MAX: usize = 512;
+
+// ──────────────────────────── 让路与预算门 ────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateCheck {
+    Allowed,
+    ForegroundActive,
+    TooRecentActivity,
+    DailyBudgetExhausted,
+}
+
+/// 睡眠巩固共享门状态（server 持有；observe 心跳写入，worker 周期检查）。
+pub struct SleepGate {
+    foreground: AtomicBool,
+    last_activity_ms: AtomicI64,
+    cycles_today: AtomicUsize,
+    day: Mutex<String>,
+    quiet_period: Duration,
+    max_cycles_per_day: usize,
+}
+
+impl Default for SleepGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SleepGate {
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_QUIET_PERIOD, DEFAULT_MAX_CYCLES_PER_DAY)
+    }
+
+    /// 自定义静默期与日预算（测试/宿主配置用）。
+    pub fn with_limits(quiet_period: Duration, max_cycles_per_day: usize) -> Self {
+        Self {
+            foreground: AtomicBool::new(false),
+            last_activity_ms: AtomicI64::new(0),
+            cycles_today: AtomicUsize::new(0),
+            day: Mutex::new(utc_day()),
+            quiet_period,
+            max_cycles_per_day,
+        }
+    }
+
+    /// observe 心跳：前台会话活跃。
+    pub fn note_activity(&self) {
+        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// 显式前台会话信号（宿主声明"用户正在对话"）。
+    pub fn set_foreground(&self, active: bool) {
+        self.foreground.store(active, Ordering::Relaxed);
+        if active {
+            self.note_activity();
+        }
+    }
+
+    /// 当前是否允许巩固（worker 每 tick 调用）。
+    pub fn check(&self) -> GateCheck {
+        if self.foreground.load(Ordering::Relaxed) {
+            return GateCheck::ForegroundActive;
+        }
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        if last > 0 && now_ms() - last < self.quiet_period.as_millis() as i64 {
+            return GateCheck::TooRecentActivity;
+        }
+        let today = utc_day();
+        let mut day = self.day.lock().unwrap_or_else(|e| e.into_inner());
+        if *day != today {
+            *day = today;
+            self.cycles_today.store(0, Ordering::Relaxed);
+        }
+        drop(day);
+        if self.cycles_today.load(Ordering::Relaxed) >= self.max_cycles_per_day {
+            return GateCheck::DailyBudgetExhausted;
+        }
+        GateCheck::Allowed
+    }
+
+    /// 记一次已执行的巩固周期（日预算扣减）。
+    pub fn record_cycle(&self) {
+        self.cycles_today.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn cycles_today(&self) -> usize {
+        self.cycles_today.load(Ordering::Relaxed)
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn utc_day() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+// ──────────────────────────── 巩固周期 ────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CycleReport {
+    pub workspace_id: String,
+    pub crystals_created: usize,
+    pub skills_promoted: Vec<String>,
+    pub skills_failed_dry_run: Vec<String>,
+    pub eval_runs_written: usize,
+    pub brief_updated: bool,
+}
+
+/// 对一个工作区执行完整巩固周期（写路径：Writer Actor 线程内调用）。
+pub fn run_cycle(
+    conn: &Connection,
+    workspace_id: &str,
+    outbox: &mut Vec<ProjectionEvent>,
+) -> Result<CycleReport> {
+    let now = crate::store::actor::now_rfc3339();
+
+    // 1) 知识结晶
+    let cryst = triage_distill::crystallize_scan(conn, workspace_id, &now, outbox)?;
+
+    // 2) Skill 晋升（Dry-run 沙箱回放）
+    let (promoted, failed, evals) = promote_ready_chains(conn, workspace_id, &now)?;
+
+    // 3) AI 晨报（只动 ai_brief_md）
+    let brief_updated = update_ai_brief(conn, workspace_id)?;
+
+    Ok(CycleReport {
+        workspace_id: workspace_id.to_string(),
+        crystals_created: cryst.crystals_created,
+        skills_promoted: promoted,
+        skills_failed_dry_run: failed,
+        eval_runs_written: evals,
+        brief_updated,
+    })
+}
+
+/// 全部工作区（tool_chain_runs ∪ semantic_units 出现过的 workspace）。
+pub fn distinct_workspaces(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT workspace_id FROM tool_chain_runs
+         UNION SELECT workspace_id FROM semantic_units
+         UNION SELECT workspace_id FROM event_traces",
+    )?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+    Ok(rows)
+}
+
+// ── Skill 晋升：录像回放 Dry-run 沙箱 ──────────────────────────────
+
+struct ChainCandidate {
+    run_id: String,
+    tool_chain_sig: String,
+    success_count: i64,
+}
+
+fn promote_ready_chains(
+    conn: &Connection,
+    workspace_id: &str,
+    now: &str,
+) -> Result<(Vec<String>, Vec<String>, usize)> {
+    let mut stmt = conn.prepare(
+        "SELECT id, tool_chain_sig, success_count FROM tool_chain_runs
+         WHERE workspace_id = ?1 AND success_count >= ?2 AND promoted_skill_id = ''",
+    )?;
+    let candidates: Vec<ChainCandidate> = stmt
+        .query_map(params![workspace_id, TOOLCHAIN_PROMOTION_SUCCESSES], |r| {
+            Ok(ChainCandidate {
+                run_id: r.get(0)?,
+                tool_chain_sig: r.get(1)?,
+                success_count: r.get(2)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut promoted = Vec::new();
+    let mut failed = Vec::new();
+    let mut evals = 0usize;
+
+    for cand in candidates {
+        let traces = replay_traces(conn, workspace_id, &cand.tool_chain_sig)?;
+        let (steps_json, passed_steps, total_steps) = dry_run_replay(conn, workspace_id, &traces)?;
+        let (trigger, object_id, action_id) = chain_bindings(conn, workspace_id, &traces);
+
+        let existing = existing_skill(conn, workspace_id, &cand.tool_chain_sig);
+        let is_new = existing.is_none();
+        let skill_id = existing.unwrap_or_else(|| format!("sk_{}", ulid::Ulid::new()));
+
+        let skill_md = format!(
+            "# {trigger}\n\n工具链 `{}`，录像回放 {} 步，成功 {}/{}。\n\n{}\n",
+            cand.tool_chain_sig,
+            total_steps,
+            passed_steps,
+            total_steps,
+            steps_json
+        );
+        let deps = bindings_deps(&object_id, &action_id);
+        let source_ids: Vec<String> = traces.iter().map(|(id, ..)| id.clone()).collect();
+
+        if is_new {
+            conn.execute(
+                "INSERT INTO procedural_skills
+                 (id, workspace_id, name, trigger_description, target_object_id, target_action_id,
+                  tool_chain_sig, skill_markdown, recipe_kind, steps_json, bound_deps_json,
+                  source_trace_ids_json, state, success_count, version, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'deterministic_steps', ?9, ?10, ?11, 'draft', ?12, 1, ?13)",
+                params![
+                    skill_id, workspace_id,
+                    format!("工具链 {}", short_sig(&cand.tool_chain_sig)),
+                    trigger, object_id, action_id, cand.tool_chain_sig, skill_md,
+                    steps_json, deps.to_string(), serde_json::to_string(&source_ids)?,
+                    cand.success_count, now,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE procedural_skills
+                 SET steps_json = ?3, bound_deps_json = ?4, source_trace_ids_json = ?5,
+                     success_count = ?6, updated_at = ?7
+                 WHERE id = ?1 AND workspace_id = ?2",
+                params![skill_id, workspace_id, steps_json, deps.to_string(),
+                         serde_json::to_string(&source_ids)?, cand.success_count, now],
+            )?;
+        }
+
+        // 写评测记录（晋升证据链，SPEC §3.4「写入 eval_runs 才晋升」）
+        let score = if total_steps == 0 {
+            0.0
+        } else {
+            passed_steps as f64 / total_steps as f64
+        };
+        let passed = total_steps > 0 && passed_steps == total_steps && !trigger.is_empty();
+        let details = serde_json::json!({
+            "sandbox": "dry-run",
+            "tool_chain_sig": cand.tool_chain_sig,
+            "steps": total_steps,
+            "passed_steps": passed_steps,
+            "success_count_at_promotion": cand.success_count,
+        });
+        conn.execute(
+            "INSERT INTO eval_runs (id, workspace_id, eval_kind, target_id, passed, score, metrics_json, details_json, created_at)
+             VALUES (?1, ?2, 'skill_dry_run', ?3, ?4, ?5, '{}', ?6, ?7)",
+            params![
+                format!("ev_{}", ulid::Ulid::new()),
+                workspace_id, skill_id, i64::from(passed), score,
+                details.to_string(), now,
+            ],
+        )?;
+        evals += 1;
+
+        if passed {
+            conn.execute(
+                "UPDATE procedural_skills SET state = 'verified', updated_at = ?3 WHERE id = ?1 AND workspace_id = ?2",
+                params![skill_id, workspace_id, now],
+            )?;
+            conn.execute(
+                "UPDATE tool_chain_runs SET promoted_skill_id = ?3 WHERE id = ?1 AND workspace_id = ?2",
+                params![cand.run_id, workspace_id, skill_id],
+            )?;
+            promoted.push(skill_id);
+        } else {
+            failed.push(skill_id);
+        }
+    }
+
+    Ok((promoted, failed, evals))
+}
+
+/// 录像：链路的成功轨迹（无错误标记、非 tombstone，按 seq 序）。
+/// 失败轨迹留在 event_traces 供分析，不参与沙箱回放。
+fn replay_traces(
+    conn: &Connection,
+    workspace_id: &str,
+    sig: &str,
+) -> Result<Vec<(String, String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, input_json, expected_outcome, actual_outcome FROM event_traces
+         WHERE workspace_id = ?1 AND tool_chain_sig = ?2 AND event_type != 'tombstone'
+         ORDER BY seq",
+    )?;
+    let rows = stmt
+        .query_map(params![workspace_id, sig], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, expected, actual)| {
+            !crate::memory::surprise_gate::local_surprise(
+                "tool_result",
+                &[actual.as_str(), expected.as_str()],
+            )
+            .1
+        })
+        .collect())
+}
+
+/// Dry-run 沙箱回放（离线、零 live write）：
+/// 逐步校验录像输入在当前本体下仍合法——绑定对象/动作存在、
+/// 动作必填参数在录像输入中齐备。返回 (steps_json, passed, total)。
+fn dry_run_replay(
+    conn: &Connection,
+    workspace_id: &str,
+    traces: &[(String, String, String, String)],
+) -> Result<(String, usize, usize)> {
+    let mut steps = Vec::new();
+    let mut passed = 0usize;
+    for (i, (trace_id, input_json, expected, actual)) in traces.iter().enumerate() {
+        let input: serde_json::Value = serde_json::from_str(input_json).unwrap_or_default();
+        let mut step_ok = true;
+        let mut issues = Vec::new();
+
+        let object_id = input.get("object_id").and_then(|v| v.as_str());
+        let action_id = input.get("action_id").and_then(|v| v.as_str());
+        if let Some(obj) = object_id {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM world_objects WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id, obj],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if n == 0 {
+                step_ok = false;
+                issues.push(format!("对象 {obj} 已不存在"));
+            }
+        }
+        if let Some(act) = action_id {
+            let schema: Option<String> = conn
+                .query_row(
+                    "SELECT input_schema_json FROM world_actions WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id, act],
+                    |r| r.get(0),
+                )
+                .ok();
+            match schema {
+                None => {
+                    step_ok = false;
+                    issues.push(format!("动作 {act} 已不存在"));
+                }
+                Some(s) => {
+                    let schema: serde_json::Value = serde_json::from_str(&s).unwrap_or_default();
+                    let required: Vec<String> = schema
+                        .get("required")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    for key in required {
+                        let present = input.get(&key).map(|v| !v.is_null()).unwrap_or(false);
+                        if !present {
+                            step_ok = false;
+                            issues.push(format!("录像输入缺必填参数 {key}"));
+                        }
+                    }
+                }
+            }
+        }
+        // 录像本身必须是成功轨迹（无错误标记）
+        if crate::memory::surprise_gate::local_surprise(
+            "tool_result",
+            &[actual.as_str(), expected.as_str()],
+        )
+        .1
+        {
+            step_ok = false;
+            issues.push("录像轨迹含错误标记".into());
+        }
+
+        if step_ok {
+            passed += 1;
+        }
+        let input_trunc: String = input_json.chars().take(STEP_INPUT_MAX).collect();
+        steps.push(serde_json::json!({
+            "step": i + 1,
+            "trace_id": trace_id,
+            "input": input_trunc,
+            "replay_passed": step_ok,
+            "issues": issues,
+        }));
+    }
+    Ok((serde_json::to_string(&steps)?, passed, traces.len()))
+}
+
+/// 链路绑定：从录像输入提取首个非空 object_id/action_id 与触发文本。
+fn chain_bindings(
+    conn: &Connection,
+    workspace_id: &str,
+    traces: &[(String, String, String, String)],
+) -> (String, String, String) {
+    let (mut object_id, mut action_id) = (String::new(), String::new());
+    let mut trigger = String::new();
+    for (_, input_json, _, _) in traces {
+        let Ok(input) = serde_json::from_str::<serde_json::Value>(input_json) else {
+            continue;
+        };
+        if object_id.is_empty() {
+            object_id = input.get("object_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        }
+        if action_id.is_empty() {
+            action_id = input.get("action_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        }
+        if trigger.is_empty() {
+            for key in ["query", "q", "task", "message", "text"] {
+                if let Some(s) = input.get(key).and_then(|v| v.as_str()) {
+                    if !s.trim().is_empty() {
+                        trigger = s.chars().take(120).collect();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // 绑定存在性兜底：本体里已消失的绑定不写入 deps（避免 skill 生来即失效）
+    let obj_exists = |id: &str, c: &Connection| -> bool {
+        c.query_row(
+            "SELECT COUNT(*) FROM world_objects WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id, id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    };
+    if !object_id.is_empty() && !obj_exists(&object_id, conn) {
+        object_id.clear();
+    }
+    if !action_id.is_empty() {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM world_actions WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id, action_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if n == 0 {
+            action_id.clear();
+        }
+    }
+    (trigger, object_id, action_id)
+}
+
+fn bindings_deps(object_id: &str, action_id: &str) -> serde_json::Value {
+    let mut deps = Vec::new();
+    if !object_id.is_empty() {
+        deps.push(serde_json::json!({"kind": "object", "id": object_id}));
+    }
+    if !action_id.is_empty() {
+        deps.push(serde_json::json!({"kind": "action", "id": action_id}));
+    }
+    serde_json::Value::Array(deps)
+}
+
+fn existing_skill(conn: &Connection, workspace_id: &str, sig: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT id FROM procedural_skills WHERE workspace_id = ?1 AND tool_chain_sig = ?2",
+        params![workspace_id, sig],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+fn short_sig(sig: &str) -> String {
+    sig.chars().take(8).collect()
+}
+
+// ── AI 晨报（禁改人工置顶区） ──────────────────────────────
+
+fn update_ai_brief(conn: &Connection, workspace_id: &str) -> Result<bool> {
+    let today = utc_day();
+    let new_memories: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM semantic_units
+             WHERE workspace_id = ?1 AND unit_type != 'crystal'
+               AND lifecycle_state = 'active' AND date(created_at) = ?2",
+            params![workspace_id, today],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let crystals: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM semantic_units
+             WHERE workspace_id = ?1 AND unit_type = 'crystal' AND date(created_at) = ?2",
+            params![workspace_id, today],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let verified: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM procedural_skills
+             WHERE workspace_id = ?1 AND state = 'verified' AND date(updated_at) = ?2",
+            params![workspace_id, today],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let brief = format!(
+        "## AI 晨报（{today}，睡眠巩固自动生成）\n\n\
+         - 新增记忆：{new_memories} 条\n\
+         - 知识结晶：{crystals} 篇\n\
+         - 晋升 verified 技能：{verified} 个\n\n\
+         > 本区由后台巩固任务维护；人工置顶区不受影响。"
+    );
+
+    let current = working_memory::get(conn, workspace_id, "default")?;
+    if current.ai_brief_md == brief {
+        return Ok(false); // 无变化不打 revision
+    }
+    working_memory::put(
+        conn,
+        workspace_id,
+        WorkingMemoryPutReq {
+            space_id: Some("default".into()),
+            human_pinned_md: None, // AI 路径永远禁改置顶区
+            ai_brief_md: Some(brief),
+            expected_revision: current.revision,
+        },
+    )?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        c
+    }
+
+    fn seed_chain_success(c: &mut Connection, i: i64) {
+        c.execute(
+            "INSERT INTO event_traces
+             (id, stream_id, seq, workspace_id, event_type, actor, tool_chain_sig,
+              input_json, expected_outcome, actual_outcome, origin_uri, created_at)
+             VALUES (?1, 's1', ?2, 'ws', 'tool_result', 'agent', 'sig-4step',
+                     ?3, 'ok', 'ok', 'o://1', 't')",
+            params![
+                format!("evt_{i}"),
+                i,
+                serde_json::json!({
+                    "query": "提交紧急备件单",
+                    "object_id": "obj_order",
+                    "action_id": "act_submit",
+                    "amount": 1200
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tool_chain_runs (id, workspace_id, tool_chain_sig, success_count, first_trace_id, first_seen_at, last_seen_at)
+             VALUES ('tcr_1', 'ws', 'sig-4step', 1, 'evt_1', 't', 't')
+             ON CONFLICT(workspace_id, tool_chain_sig) DO UPDATE SET success_count = success_count + 1",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn seed_ontology(c: &mut Connection) {
+        c.execute(
+            "INSERT INTO world_objects (id, workspace_id, system_id, name, display_name, primary_key, fields_json, updated_at)
+             VALUES ('obj_order', 'ws', 'erp', 'order', '单据', 'id', '[]', 't')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO world_actions (id, workspace_id, object_id, action_name, risk_level, requires_confirmation, input_schema_json)
+             VALUES ('act_submit', 'ws', 'obj_order', 'submit', 'low', 0, '{\"required\": [\"amount\"]}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn three_successes_dry_run_promotes_skill_to_verified() {
+        let mut c = conn();
+        seed_ontology(&mut c);
+        for i in 1..=3 {
+            seed_chain_success(&mut c, i);
+        }
+        let mut outbox = Vec::new();
+        let rep = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert_eq!(rep.skills_promoted.len(), 1);
+        assert!(rep.skills_failed_dry_run.is_empty());
+        assert_eq!(rep.eval_runs_written, 1);
+        assert!(rep.brief_updated);
+
+        let state: (String, String) = c
+            .query_row(
+                "SELECT state, trigger_description FROM procedural_skills",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state.0, "verified");
+        assert_eq!(state.1, "提交紧急备件单");
+
+        let eval: (i64, String) = c
+            .query_row(
+                "SELECT passed, eval_kind FROM eval_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(eval.0, 1);
+        assert_eq!(eval.1, "skill_dry_run");
+
+        // 晋升后不再重复处理
+        let rep2 = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert!(rep2.skills_promoted.is_empty());
+    }
+
+    #[test]
+    fn broken_dependency_blocks_promotion() {
+        let mut c = conn();
+        // 本体缺失：动作 act_submit 不存在 → 回放失败 → 不晋升
+        for i in 1..=3 {
+            seed_chain_success(&mut c, i);
+        }
+        let mut outbox = Vec::new();
+        let rep = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert!(rep.skills_promoted.is_empty());
+        assert_eq!(rep.skills_failed_dry_run.len(), 1);
+        let state: String = c
+            .query_row("SELECT state FROM procedural_skills", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "draft");
+        // 录像错误轨迹也算失败步骤
+    }
+
+    #[test]
+    fn below_threshold_not_promoted() {
+        let mut c = conn();
+        seed_ontology(&mut c);
+        seed_chain_success(&mut c, 1);
+        seed_chain_success(&mut c, 2);
+        let mut outbox = Vec::new();
+        let rep = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert!(rep.skills_promoted.is_empty());
+        assert!(rep.skills_failed_dry_run.is_empty());
+    }
+
+    #[test]
+    fn ai_brief_never_touches_human_pinned() {
+        let mut c = conn();
+        working_memory::ensure_row(&c, "ws", "default");
+        working_memory::put(
+            &c,
+            "ws",
+            WorkingMemoryPutReq {
+                space_id: Some("default".into()),
+                human_pinned_md: Some("📌 人工置顶内容".into()),
+                ai_brief_md: None,
+                expected_revision: 1,
+            },
+        )
+        .unwrap();
+        let mut outbox = Vec::new();
+        run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        let wm = working_memory::get(&c, "ws", "default").unwrap();
+        assert_eq!(wm.human_pinned_md, "📌 人工置顶内容", "AI 巩固禁改置顶区");
+        assert!(wm.ai_brief_md.contains("AI 晨报"));
+    }
+
+    #[test]
+    fn gate_yields_to_foreground_and_budget() {
+        // 静默期 0：活动心跳不阻断预算断言
+        let gate = SleepGate::with_limits(Duration::ZERO, 2);
+        assert_eq!(gate.check(), GateCheck::Allowed);
+        gate.note_activity();
+        assert_eq!(gate.check(), GateCheck::Allowed);
+        gate.set_foreground(true);
+        assert_eq!(gate.check(), GateCheck::ForegroundActive);
+        gate.set_foreground(false);
+        // 日预算熔断
+        gate.record_cycle();
+        gate.record_cycle();
+        assert_eq!(gate.check(), GateCheck::DailyBudgetExhausted);
+
+        // 默认配置：observe 心跳后静默期内让路
+        let gate2 = SleepGate::new();
+        gate2.note_activity();
+        assert_eq!(gate2.check(), GateCheck::TooRecentActivity);
+    }
+}

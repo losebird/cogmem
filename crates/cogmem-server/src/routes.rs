@@ -6,12 +6,13 @@
 use std::sync::atomic::Ordering;
 
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use cogmem_core::error::CogMemError;
+use cogmem_core::ontology::proposal;
 use cogmem_core::store::actor::ObserveRequest;
 use cogmem_core::store::{backup, vfs, working_memory};
 use serde::Deserialize;
@@ -51,6 +52,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/cognition/context-pack", post(cognition_context_pack))
         .route("/v1/cognition/skill-match", post(cognition_skill_match))
+        // Phase 3：记忆治理、提案批准与睡眠巩固
+        .route("/v1/memories/{id}/mute", post(memory_mute))
+        .route("/v1/proposals", get(list_proposals))
+        .route("/v1/proposals/{id}/approve", post(approve_proposal))
+        .route("/v1/sleep/run", post(sleep_run))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -385,6 +391,8 @@ async fn health(State(state): State<AppState>) -> Response {
 // ── observe ────────────────────────────────────────────────────────────
 
 async fn observe(State(state): State<AppState>, Json(req): Json<ObserveRequest>) -> Response {
+    // 前台会话心跳：睡眠巩固立即让路（SPEC §3.4）
+    state.sleep_gate.note_activity();
     let engine = state.engine.clone();
     match tokio::task::spawn_blocking(move || engine.writer().observe(req)).await {
         Ok(Ok(result)) => {
@@ -746,4 +754,97 @@ async fn metrics(State(state): State<AppState>) -> Response {
         })),
     )
         .into_response()
+}
+// ── Phase 3：记忆静音 / 提案批准 / 睡眠巩固 ───────────────────────────
+
+#[derive(Deserialize)]
+struct MuteBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    /// 缺省 true（静音）；false = 取消静音恢复召回
+    #[serde(default)]
+    mute: Option<bool>,
+}
+
+/// `POST /v1/memories/{id}/mute` — ContextChips「不再召回」（admin）。
+async fn memory_mute(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Option<MuteBody>>,
+) -> Response {
+    let body = body.unwrap_or(MuteBody { workspace_id: None, mute: None });
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let mute = body.mute.unwrap_or(true);
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || engine.writer().mute_memory(&ws, &id, mute));
+    match fut.await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProposalsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// `GET /v1/proposals` — 待审提案队列（read_only）。
+async fn list_proposals(
+    State(state): State<AppState>,
+    Query(q): Query<ProposalsQuery>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        proposal::list_proposals(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(rows)) => (StatusCode::OK, Json(serde_json::to_value(&rows).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// `POST /v1/proposals/{id}/approve` — 批准 Policy 提案（admin）。
+/// 批准即生效：compile_checked + 单调门禁复验后落档 active，
+/// ContextPack/precheck 直读真相源 → 返回即检索可见（RYOW）。
+async fn approve_proposal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Option<WorkspaceBody>>,
+) -> Response {
+    let ws = body
+        .map(|b| b.workspace_id)
+        .unwrap_or(None)
+        .unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let report = proposal::approve_proposal(conn, &ws, &id)?;
+            serde_json::to_value(report).map_err(Into::into)
+        })
+    });
+    json_task_result(fut).await
+}
+
+/// `POST /v1/sleep/run` — 同步执行一次睡眠巩固（admin；运维/验收用）。
+/// body 可缺省（全工作区）或指定 `workspace_id`。
+async fn sleep_run(State(state): State<AppState>, Json(body): Json<Option<WorkspaceBody>>) -> Response {
+    let ws = body.and_then(|b| b.workspace_id);
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || engine.writer().consolidate(ws.as_deref()));
+    match fut.await {
+        Ok(Ok(reports)) => (StatusCode::OK, Json(serde_json::to_value(&reports).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
 }

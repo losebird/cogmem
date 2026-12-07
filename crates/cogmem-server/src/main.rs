@@ -7,12 +7,15 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result as AnResult};
 use clap::Parser;
+use cogmem_core::memory::sleep_worker::GateCheck;
 use cogmem_core::store::db::{Engine, resolve_home};
 use cogmem_server::routes;
 use cogmem_server::state::{AppState, TokenSet};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Parser, Debug)]
 #[command(name = "cogmem", version, about = "CogMem 认知记忆底座守护进程")]
@@ -57,6 +60,11 @@ async fn main() -> AnResult<()> {
     write_pid(&home)?;
     tracing::info!(%addr, "cogmem listening");
 
+    // 睡眠巩固 worker（SPEC §3.4）：CancellationToken 优雅退出；
+    // 前台会话活跃（observe 心跳）或日预算耗尽时让路/熔断。
+    let cancel = CancellationToken::new();
+    spawn_sleep_worker(state.clone(), cancel.clone());
+
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -65,11 +73,64 @@ async fn main() -> AnResult<()> {
         .await
         .context("server error")?;
 
-    // 优雅退出：停写者 Actor（checkpoint WAL 在 actor_loop 内）
+    // 优雅退出：停巩固 worker → 停写者 Actor（checkpoint WAL 在 actor_loop 内）
+    cancel.cancel();
     state.engine.writer().shutdown();
     remove_pid(&home);
     tracing::info!("cogmem stopped");
     Ok(())
+}
+
+/// 夜间巩固任务循环：每 60s 检查一次让路/预算门，允许时经写者 Actor
+/// 执行一个巩固周期（结晶 + Skill Dry-run 晋升 + AI 晨报）。
+fn spawn_sleep_worker(state: Arc<AppState>, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await; // 消费 interval 的首个立即 tick：巩固不是启动任务
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    tracing::debug!("sleep worker cancelled");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    match state.sleep_gate.check() {
+                        GateCheck::Allowed => {}
+                        GateCheck::ForegroundActive => {
+                            tracing::debug!("sleep yield: foreground session active");
+                            continue;
+                        }
+                        GateCheck::TooRecentActivity => {
+                            tracing::debug!("sleep yield: recent foreground activity");
+                            continue;
+                        }
+                        GateCheck::DailyBudgetExhausted => {
+                            tracing::debug!("sleep yield: daily budget exhausted");
+                            continue;
+                        }
+                    }
+                    let engine = state.engine.clone();
+                    let gate = state.sleep_gate.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let reports = engine.writer().consolidate(None)?;
+                        gate.record_cycle();
+                        Ok::<_, cogmem_core::error::CogMemError>(reports)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(reports)) => {
+                            let crystals: usize = reports.iter().map(|r| r.crystals_created).sum();
+                            let promoted: usize = reports.iter().map(|r| r.skills_promoted.len()).sum();
+                            tracing::info!(crystals, promoted, "sleep consolidation cycle done");
+                        }
+                        Ok(Err(e)) => tracing::warn!(error = %e, "sleep consolidation failed"),
+                        Err(join) => tracing::warn!(error = %join, "sleep worker task join failed"),
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// SPEC §1.3.2：`{ port, pid, auth_token, version, started_at }`。

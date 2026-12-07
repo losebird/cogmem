@@ -23,6 +23,13 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path.starts_with("/v1/cognition/interventions/") && path.ends_with("/resolve") {
         return Some(Scope::Admin);
     }
+    // 记忆静音 / 提案批准 / 睡眠巩固仅 admin（外部 MCP 无治理权，SPEC §4.1）
+    if path.starts_with("/v1/memories/") || path == "/v1/sleep/run" {
+        return Some(Scope::Admin);
+    }
+    if path.starts_with("/v1/proposals/") && path.ends_with("/approve") {
+        return Some(Scope::Admin);
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -40,6 +47,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         ("GET", "/v1/cognition/pending") => Some(Scope::AgentStandard),
         // 只读查询
         ("GET", "/v1/working-memory")
+        | ("GET", "/v1/proposals")
         | ("GET", "/v1/search")
         | ("GET", "/v1/fs/ls")
         | ("GET", "/v1/fs/cat")
@@ -152,6 +160,11 @@ mod tests {
         assert_eq!(min_scope_for(&Method::PUT, "/v1/working-memory"), Some(Scope::Admin));
         assert_eq!(min_scope_for(&Method::POST, "/v1/redact/commit"), Some(Scope::Admin));
         assert_eq!(min_scope_for(&Method::GET, "/v1/fs/cat"), Some(Scope::ReadOnly));
+        // Phase 3：治理动作仅 admin，提案队列只读
+        assert_eq!(min_scope_for(&Method::POST, "/v1/memories/su_1/mute"), Some(Scope::Admin));
+        assert_eq!(min_scope_for(&Method::POST, "/v1/proposals/prop_1/approve"), Some(Scope::Admin));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/proposals"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::POST, "/v1/sleep/run"), Some(Scope::Admin));
     }
 
     #[test]

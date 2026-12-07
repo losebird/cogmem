@@ -144,6 +144,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub started_at: Instant,
     pub version: String,
+    /// 睡眠巩固让路/预算门（observe 心跳写入；worker 周期检查，SPEC §3.4）。
+    pub sleep_gate: Arc<cogmem_core::memory::sleep_worker::SleepGate>,
 }
 
 impl AppState {
@@ -154,6 +156,9 @@ impl AppState {
             metrics: Arc::new(Metrics::default()),
             started_at: Instant::now(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            sleep_gate: Arc::new(
+                cogmem_core::memory::sleep_worker::SleepGate::new(),
+            ),
         }
     }
 

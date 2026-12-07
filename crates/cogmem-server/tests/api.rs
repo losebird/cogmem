@@ -435,3 +435,327 @@ async fn context_pack_and_skill_match_scopes() {
     assert_eq!(body_json(r2).await["mode"], "breakdown");
     std::fs::remove_dir_all(&env.dir).ok();
 }
+// ── Phase 3：双门控 / 静音 / 提案批准 / 睡眠巩固 ─────────────────────
+
+#[tokio::test]
+async fn phase3_observe_returns_gate_decision() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let app = router(env.state.clone());
+
+    // 常规重复 → skip_known 零新增
+    let r1 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(agent),
+            None,
+            Some(json!({
+                "workspace_id": "ws-gate", "stream_id": "s1", "caller_id": "t",
+                "event_type": "tool_result", "actual_outcome": "导出成功",
+                "tool_chain_sig": "sig-api"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let v1 = body_json(r1).await;
+    assert_eq!(v1["gate"]["decision"], "skip_known");
+
+    // 报错事件 → learn_semantic + 语义单元 id
+    let r2 = app
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(agent),
+            None,
+            Some(json!({
+                "workspace_id": "ws-gate", "stream_id": "s1", "caller_id": "t",
+                "event_type": "tool_result", "actual_outcome": "同步失败：接口超时"
+            })),
+        ))
+        .await
+        .unwrap();
+    let v2 = body_json(r2).await;
+    assert_eq!(v2["gate"]["decision"], "learn_semantic");
+    assert!(v2["gate"]["semantic_unit_id"].is_string());
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn phase3_mute_scope_and_ryow_flow() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // agent → 403（治理动作仅 admin）
+    let r1 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/su_x/mute",
+            Some(agent),
+            None,
+            Some(json!({"workspace_id": "ws-mute"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+
+    // admin + 不存在 → 404
+    let r2 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/su_nope/mute",
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-mute"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::NOT_FOUND);
+
+    // 纠偏学习一条记忆 → 可检索 → 静音后不可检索 → 取消静音恢复
+    let r3 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-mute", "stream_id": "s1", "caller_id": "t",
+                "event_type": "human_edit", "actual_outcome": "客户偏好 PDF 报表",
+                "surprise_score": 0.9
+            })),
+        ))
+        .await
+        .unwrap();
+    let unit = body_json(r3).await;
+    let unit_id = unit["gate"]["semantic_unit_id"].as_str().unwrap().to_string();
+
+    let r4 = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/search?q=PDF&workspace_id=ws-mute",
+            Some(ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let hits_before = body_json(r4).await;
+    assert!(
+        hits_before.to_string().contains(&unit_id),
+        "静音前应可检索: {hits_before}"
+    );
+
+    let r5 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/memories/{unit_id}/mute"),
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-mute", "mute": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), StatusCode::OK);
+    assert_eq!(body_json(r5).await["muted"], true);
+
+    let r6 = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/search?q=PDF&workspace_id=ws-mute",
+            Some(ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let hits_after = body_json(r6).await;
+    assert!(
+        !hits_after.to_string().contains(&unit_id),
+        "静音后 RYOW 即刻退出检索: {hits_after}"
+    );
+
+    let r7 = app
+        .oneshot(req(
+            "POST",
+            &format!("/v1/memories/{unit_id}/mute"),
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-mute", "mute": false})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r7.status(), StatusCode::OK);
+    assert_eq!(body_json(r7).await["muted"], false);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn phase3_proposal_approve_and_sleep_run_scopes() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // 提案队列只读可见
+    let r1 = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/proposals?workspace_id=ws-prop",
+            Some(ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert!(body_json(r1).await.as_array().unwrap().is_empty());
+
+    // agent 提案 policy → 入队
+    let r2 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/ontology/propose",
+            Some(agent),
+            None,
+            Some(json!({
+                "workspace_id": "ws-prop", "kind": "policy",
+                "payload": {
+                    "scope_tier": "workspace", "effect": "warn",
+                    "title": "备件单提醒", "rule_text": "提交前核对库存",
+                    "doc_uri": "doc://ops#1"
+                },
+                "reason": "夜间蒸馏"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let proposal_id = body_json(r2).await["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // agent 批准 → 403；admin 批准不存在 → 404
+    let r3 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/proposals/{proposal_id}/approve"),
+            Some(agent),
+            None,
+            Some(json!({"workspace_id": "ws-prop"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::FORBIDDEN);
+
+    let r4 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/proposals/prop_nope/approve",
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-prop"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::NOT_FOUND);
+
+    // admin 批准 → 200 applied；context-pack 立即可见（RYOW）
+    let r5 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/proposals/{proposal_id}/approve"),
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-prop"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), StatusCode::OK);
+    let approve = body_json(r5).await;
+    assert_eq!(approve["applied"], true);
+    assert!(approve["result"]["policy_id"].is_string());
+
+    let r6 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/cognition/context-pack",
+            Some(ro),
+            None,
+            Some(json!({"workspace_id": "ws-prop", "query": "库存"})),
+        ))
+        .await
+        .unwrap();
+    let pack = body_json(r6).await;
+    assert!(
+        pack["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["title"] == "备件单提醒"),
+        "批准即生效: {pack}"
+    );
+
+    // 重复批准 → 409
+    let r7 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/proposals/{proposal_id}/approve"),
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-prop"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r7.status(), StatusCode::CONFLICT);
+
+    // sleep/run：agent 403；admin 200（巩固报告数组）
+    let r8 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/sleep/run",
+            Some(agent),
+            None,
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r8.status(), StatusCode::FORBIDDEN);
+
+    let r9 = app
+        .oneshot(req(
+            "POST",
+            "/v1/sleep/run",
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-prop"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r9.status(), StatusCode::OK);
+    let reports = body_json(r9).await;
+    assert!(reports.is_array());
+    assert_eq!(reports[0]["workspace_id"], "ws-prop");
+    std::fs::remove_dir_all(&env.dir).ok();
+}

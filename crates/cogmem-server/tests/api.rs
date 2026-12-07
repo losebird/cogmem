@@ -1043,4 +1043,132 @@ async fn ingest_document_scope_untrusted_tier_and_idempotency() {
     assert_eq!(av["inserted"], 0);
     assert!(av["skipped_duplicate"].as_u64().unwrap() >= 1);
     std::fs::remove_dir_all(&env.dir).ok();
+}// ── SSE 事件流（issue #2）：poll 回放 / 过滤 / SSE 首帧 ────────────────
+
+#[tokio::test]
+async fn phase5_events_poll_and_sse_stream() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // 种子：带必填参数的动作 → 空参 precheck 必 breakdown（产生事件）
+    let sync = app.clone().oneshot(req(
+        "POST", "/v1/ontology/sync", Some(admin), None,
+        Some(json!({"workspace_id": "ws-e", "system_id": "oa",
+                    "objects": [{"name": "order", "primary_key": "id", "fields": []}],
+                    "links": [],
+                    "actions": [{"object": "order", "name": "approve", "risk_level": "high",
+                                 "input_schema": {"required": ["special_approval_no"]}}]})),
+    )).await.unwrap();
+    assert_eq!(sync.status(), StatusCode::OK);
+    let action_id: String = {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT id FROM world_actions WHERE workspace_id='ws-e' AND action_name='approve'",
+            [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    let pre = app.clone().oneshot(req(
+        "POST", "/v1/cognition/precheck", Some(agent), None,
+        Some(json!({"workspace_id": "ws-e", "caller_id": "c1", "session_id": "s1",
+                    "object_id": "obj_x", "action_id": action_id, "params": {},
+                    "risk_level": "high"})),
+    )).await.unwrap();
+    assert_eq!(body_json(pre).await["mode"], "breakdown");
+
+    // read_only → 403（事件面与 pending 同档）
+    let r403 = app.clone().oneshot(req(
+        "GET", "/v1/events/poll?workspace_id=ws-e", Some(ro), None, None,
+    )).await.unwrap();
+    assert_eq!(r403.status(), StatusCode::FORBIDDEN);
+
+    // poll：cognition_mode(breakdown) + intervention(created) 都在缓冲
+    let p = app.clone().oneshot(req(
+        "GET", "/v1/events/poll?workspace_id=ws-e&since=0", Some(agent), None, None,
+    )).await.unwrap();
+    let v = body_json(p).await;
+    let events = v["events"].as_array().unwrap();
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["event"].as_str()).collect();
+    assert!(kinds.contains(&"cognition_mode"), "kinds: {kinds:?}");
+    assert!(kinds.contains(&"intervention"), "kinds: {kinds:?}");
+    let mode_ev = events.iter().find(|e| e["event"] == "cognition_mode").unwrap();
+    assert_eq!(mode_ev["mode"], "breakdown");
+    assert_eq!(mode_ev["caller_id"], "c1");
+    let int_ev = events.iter().find(|e| e["event"] == "intervention").unwrap();
+    assert_eq!(int_ev["action"], "created");
+    assert!(int_ev["intervention_id"].as_str().unwrap().starts_with("imp_"));
+
+    // caller 过滤：别人的 caller 看不到带 caller 的认知事件（全局事件如
+    // skill_invalidated 无 caller 维度，按设计对所有订阅者放行）
+    let p2 = app.clone().oneshot(req(
+        "GET", "/v1/events/poll?workspace_id=ws-e&caller_id=other&since=0", Some(agent), None, None,
+    )).await.unwrap();
+    let p2_events = body_json(p2).await["events"].as_array().unwrap().clone();
+    assert!(
+        p2_events
+            .iter()
+            .all(|e| e["caller_id"].as_str() != Some("c1")),
+        "caller-scoped events must not leak: {p2_events:?}"
+    );
+
+    // since 游标：从最新之后不再回放
+    let cursor = v["cursor"].as_u64().unwrap();
+    let p3 = app.clone().oneshot(req(
+        "GET", &format!("/v1/events/poll?workspace_id=ws-e&since={cursor}"), Some(agent), None, None,
+    )).await.unwrap();
+    assert!(body_json(p3).await["events"].as_array().unwrap().is_empty());
+
+    // SSE：200 text/event-stream，首帧为回放事件（id/data 格式）
+    let sse = app.clone().oneshot(req(
+        "GET", "/v1/events?workspace_id=ws-e", Some(agent), None, None,
+    )).await.unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert_eq!(
+        sse.headers()["content-type"].to_str().unwrap(),
+        "text/event-stream"
+    );
+    use tokio_stream::StreamExt as _;
+    let mut stream = sse.into_body().into_data_stream();
+    // 回放帧序：skill_invalidated(sync) → cognition_mode → intervention
+    let mut saw_mode = false;
+    for _ in 0..5 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+            .await
+            .expect("SSE frame within 3s")
+            .expect("stream alive")
+            .expect("bytes");
+        let text = String::from_utf8_lossy(&frame).into_owned();
+        assert!(text.starts_with("id: "), "SSE frame: {text}");
+        assert!(text.ends_with("\n\n"), "SSE frame: {text}");
+        if text.contains("cognition_mode") {
+            saw_mode = true;
+            break;
+        }
+    }
+    assert!(saw_mode, "cognition_mode frame must replay");
+
+    // 直播：发布 digest_ready（sleep/run）→ 流上收到新帧。
+    // 注：回放积压（intervention 帧）可能先于直播帧排空，循环读到 digest_ready 为止。
+    let run = app.clone().oneshot(req(
+        "POST", "/v1/sleep/run", Some(admin), None,
+        Some(json!({"workspace_id": "ws-e"})),
+    )).await.unwrap();
+    assert_eq!(run.status(), StatusCode::OK);
+    let mut saw_digest = false;
+    for _ in 0..6 {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+            .await
+            .expect("live frame within 3s")
+            .expect("stream alive");
+        let next_bytes = next.expect("bytes");
+        let text2 = String::from_utf8_lossy(&next_bytes);
+        if text2.contains("digest_ready") {
+            saw_digest = true;
+            break;
+        }
+    }
+    assert!(saw_digest, "digest_ready must arrive on live stream");
+
+    std::fs::remove_dir_all(&env.dir).ok();
 }

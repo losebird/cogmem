@@ -26,6 +26,8 @@ anyhow = { workspace = true }
 rust-embed = { workspace = true } # Phase 4: /ui 控制台静态资产焊入二进制
 rmcp = { workspace = true }       # issue #1: MCP Server（stdio，agent_standard 面）
 rusqlite = { workspace = true }   # mcp memory_propose 直插 draft 语义单元
+futures-core = "0.3"              # issue #2: SSE 流（Body::from_stream 的 Stream trait）
+tokio-stream = { version = "0.1", features = ["sync"] } # issue #2: BroadcastStream 直播适配
 # 余量按需启用（SPEC §1.1 锁死栈）：
 # opentelemetry = { workspace = true } # issue #7: 追踪
 # tower-http = { workspace = true }    # CORS/trace 中间件

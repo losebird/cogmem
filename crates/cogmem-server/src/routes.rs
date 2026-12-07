@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::require_auth;
+use crate::events::CogEvent;
 use crate::state::AppState;
 
 pub fn router(state: AppState) -> Router {
@@ -66,6 +67,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/digest/batch", post(digest_batch))
         // 文档摄取（issue #5）
         .route("/v1/ingest/document", post(ingest_document))
+        // SSE 事件流（issue #2）：实时流 + 游标轮询
+        .route("/v1/events", get(events_sse))
+        .route("/v1/events/poll", get(events_poll))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -107,6 +111,8 @@ struct InstanceBody {
 async fn ontology_sync(State(state): State<AppState>, Json(body): Json<SyncBody>) -> Response {
     let engine = state.engine.clone();
     let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    // SSE 发布键（body 稍后 move 进阻塞任务）
+    let (ws_ev, sys_ev) = (ws.clone(), body.schema.system_id.clone());
     let fut = tokio::task::spawn_blocking(move || {
         engine
             .writer()
@@ -116,7 +122,18 @@ async fn ontology_sync(State(state): State<AppState>, Json(body): Json<SyncBody>
                 serde_json::to_value(report).map_err(Into::into)
             })
     });
-    json_task_result(fut).await
+    match fut.await {
+        Ok(Ok(v)) => {
+            // 本体同步可能 bump action_version → 绑定技能需重验
+            state.events.publish(CogEvent::SkillInvalidated {
+                workspace_id: ws_ev,
+                system_id: sys_ev,
+            });
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
 }
 
 async fn ontology_register_instance(
@@ -284,6 +301,9 @@ async fn cognition_precheck(
     Json(req): Json<cogmem_core::cognition::arbiter::PrecheckRequest>,
 ) -> Response {
     let engine = state.engine.clone();
+    // 事件发布键（req 稍后 move 进阻塞任务，先取出）
+    let (ev_ws, ev_caller, ev_session) =
+        (req.workspace_id.clone(), req.caller_id.clone(), req.session_id.clone());
     // precheck 可能持久化 Impasse → 必须经写者 Actor（单写者铁律）
     let t0 = std::time::Instant::now();
     let fut = tokio::task::spawn_blocking(move || {
@@ -302,6 +322,25 @@ async fn cognition_precheck(
             // breakdown = 熔断进 Impasse（impasse_rate 分子）
             if v.get("mode").and_then(|m| m.as_str()) == Some("breakdown") {
                 m.impasse_total.fetch_add(1, Ordering::Relaxed);
+            }
+            // SSE：cognition.mode +（如熔断）cognition.intervention created
+            let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let confidence = v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            state.events.publish(CogEvent::CognitionMode {
+                workspace_id: ev_ws.clone(),
+                caller_id: ev_caller.clone(),
+                session_id: ev_session.clone(),
+                mode: mode.clone(),
+                confidence,
+            });
+            if let Some(iid) = v.get("impasse_id").and_then(|x| x.as_str()) {
+                state.events.publish(CogEvent::Intervention {
+                    workspace_id: ev_ws,
+                    caller_id: ev_caller,
+                    session_id: ev_session,
+                    intervention_id: iid.to_string(),
+                    action: "created".into(),
+                });
             }
             (StatusCode::OK, Json(v)).into_response()
         }
@@ -346,6 +385,7 @@ async fn cognition_resolve(
 ) -> Response {
     let engine = state.engine.clone();
     let ws = engine.default_workspace();
+    let ws_ev = ws.clone();
     let fut = tokio::task::spawn_blocking(move || {
         engine.writer().write_json(move |conn| {
             let report =
@@ -353,7 +393,23 @@ async fn cognition_resolve(
             serde_json::to_value(report).map_err(Into::into)
         })
     });
-    json_task_result(fut).await
+    match fut.await {
+        Ok(Ok(v)) => {
+            // SSE：cognition.intervention resolved（caller/session 不在裁决请求里，置空）
+            if let Some(iid) = v.get("id").and_then(|x| x.as_str()) {
+                state.events.publish(CogEvent::Intervention {
+                    workspace_id: ws_ev,
+                    caller_id: String::new(),
+                    session_id: String::new(),
+                    intervention_id: iid.to_string(),
+                    action: "resolved".into(),
+                });
+            }
+            (StatusCode::OK, Json(v)).into_response()
+        }
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
 }
 
 async fn cognition_context_pack(
@@ -546,6 +602,13 @@ async fn rebuild(State(state): State<AppState>) -> Response {
     let fut = tokio::task::spawn_blocking(move || engine.writer().rebuild());
     match fut.await {
         Ok(Ok(report)) => {
+            // SSE：projection.rebuild_progress（完成帧）
+            state.events.publish(CogEvent::RebuildProgress {
+                workspace_id: state.default_workspace(),
+                semantic_indexed: report.semantic_indexed,
+                traces_indexed: report.traces_indexed,
+                done: true,
+            });
             (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response()
         }
         Ok(Err(e)) => err(e),
@@ -920,7 +983,17 @@ async fn sleep_run(State(state): State<AppState>, Json(body): Json<Option<Worksp
     let engine = state.engine.clone();
     let fut = tokio::task::spawn_blocking(move || engine.writer().consolidate(ws.as_deref()));
     match fut.await {
-        Ok(Ok(reports)) => (StatusCode::OK, Json(serde_json::to_value(&reports).unwrap())).into_response(),
+        Ok(Ok(reports)) => {
+            // SSE：cognition.digest_ready（每工作区一帧）
+            for r in &reports {
+                state.events.publish(CogEvent::DigestReady {
+                    workspace_id: r.workspace_id.clone(),
+                    crystals_created: r.crystals_created,
+                    skills_promoted: r.skills_promoted.len(),
+                });
+            }
+            (StatusCode::OK, Json(serde_json::to_value(&reports).unwrap())).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }
@@ -989,4 +1062,148 @@ async fn digest_batch(
         })
     });
     json_task_result(fut).await
+}
+
+// ── SSE 事件流（issue #2，SPEC §4.2） ──────────────────────────────────
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    caller_id: Option<String>,
+    /// 回放游标（不含）；缺省 0 = 全缓冲回放
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+/// 过滤：workspace 必配；caller 仅对带 caller 的事件生效（全局事件放行）。
+fn ev_matches(ev: &crate::events::CogEvent, ws: &Option<String>, caller: &Option<String>) -> bool {
+    let (ev_ws, ev_caller) = ev.filter_keys();
+    if let Some(w) = ws {
+        if ev_ws != w {
+            return false;
+        }
+    }
+    if let Some(c) = caller {
+        if let Some(ec) = ev_caller {
+            if ec != c {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `GET /v1/events/poll` — 游标回放（JSON；可测且兼容不支持 SSE 的宿主）。
+async fn events_poll(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
+    let since = q.since.unwrap_or(0);
+    let events: Vec<_> = state
+        .events
+        .buffer_since(since)
+        .into_iter()
+        .filter(|e| ev_matches(&e.event, &q.workspace_id, &q.caller_id))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "events": events, "cursor": state.events.latest_cursor() })),
+    )
+        .into_response()
+}
+
+/// `GET /v1/events` — SSE 实时流：先回放（since 之后），再直播，游标去重。
+/// 先订阅后读缓冲 → 无间隙；直播断开（Disconnected）即结束流，
+/// 宿主带 `since` 重连补齐（Lagged 缺口同理）。
+async fn events_sse(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
+    use crate::events::SeededEvent;
+    use axum::body::Bytes;
+    use std::collections::VecDeque;
+
+    struct EventStream {
+        /// 回放积压（手动排空，无流包装）
+        replay: VecDeque<SeededEvent>,
+        live: tokio_stream::wrappers::BroadcastStream<SeededEvent>,
+        /// 直播已结束（断开后钉死为 None，避免重复 poll）
+        ended: bool,
+        /// 已发出的最大游标（去重：先订阅后回放可能与直播重叠）
+        last_sent: u64,
+        ws: Option<String>,
+        caller: Option<String>,
+    }
+
+    fn frame(ev: &SeededEvent) -> Bytes {
+        let data = serde_json::to_string(&ev.event).unwrap_or_default();
+        Bytes::from(format!("id: {}\ndata: {}\n\n", ev.cursor, data))
+    }
+
+    impl futures_core::Stream for EventStream {
+        type Item = Result<Bytes, std::convert::Infallible>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            use std::task::Poll;
+            let this = self.as_mut().get_mut();
+            // 1) 回放积压（游标去重 + 过滤）
+            while let Some(ev) = this.replay.pop_front() {
+                if ev.cursor <= this.last_sent {
+                    continue;
+                }
+                this.last_sent = ev.cursor;
+                if ev_matches(&ev.event, &this.ws, &this.caller) {
+                    return Poll::Ready(Some(Ok(frame(&ev))));
+                }
+            }
+            // 2) 直播
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            match futures_core::Stream::poll_next(std::pin::Pin::new(&mut this.live), cx) {
+                Poll::Ready(Some(Ok(ev))) => {
+                    if ev.cursor <= this.last_sent {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    this.last_sent = ev.cursor;
+                    if ev_matches(&ev.event, &this.ws, &this.caller) {
+                        Poll::Ready(Some(Ok(frame(&ev))))
+                    } else {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                }
+                // Lagged：跳过缺口（宿主带 since 重连补齐）
+                Poll::Ready(Some(Err(_))) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                // Disconnected：直播结束
+                Poll::Ready(None) => {
+                    this.ended = true;
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    let since = q.since.unwrap_or(0);
+    let rx = state.events.subscribe(); // 先订阅后回放 → 无间隙
+    let stream = EventStream {
+        replay: state.events.buffer_since(since).into(),
+        live: tokio_stream::wrappers::BroadcastStream::new(rx),
+        ended: false,
+        last_sent: since,
+        ws: q.workspace_id,
+        caller: q.caller_id,
+    };
+    (
+        [
+            ("content-type", "text/event-stream"),
+            ("cache-control", "no-store"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }

@@ -53,7 +53,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 | Issue | 内容 | 备注 |
 |---|---|---|
 | ~~#1~~ | ~~rmcp MCP Server（§4.2 MCP Tools）~~ | ✅ 已交付（`cogmem --mcp` stdio，11 工具，agent_standard 面） |
-| [#2](https://github.com/losebird/cogmem/issues/2) | SSE 事件流（cognition.mode 等 + since 回放） | 需先建事件总线 |
+| ~~#2~~ | ~~SSE 事件流（cognition.mode 等 + since 回放）~~ | ✅ 已交付（`/v1/events` SSE + `/v1/events/poll` 游标回放） |
 | [#3](https://github.com/losebird/cogmem/issues/3) | packages/ui-kit React 六大模块 | 当前为内嵌 vanilla 控制台 |
 | [#4](https://github.com/losebird/cogmem/issues/4) | rig-core 双模型路由 + LLM Critic + fastembed 重排 | windows-gnu 无 ONNX 产物 |
 | ~~#5~~ | ~~文档摄取 /v1/ingest/document~~ | ✅ 已交付（md/txt/docx/xlsx，untrusted_corpus 强制标） |

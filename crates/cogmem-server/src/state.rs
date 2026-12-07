@@ -199,6 +199,8 @@ pub struct AppState {
     pub version: String,
     /// 睡眠巩固让路/预算门（observe 心跳写入；worker 周期检查，SPEC §3.4）。
     pub sleep_gate: Arc<cogmem_core::memory::sleep_worker::SleepGate>,
+    /// 进程内事件总线（SPEC §4.2 SSE + since 回放）。
+    pub events: Arc<crate::events::EventBus>,
 }
 
 impl AppState {
@@ -212,6 +214,7 @@ impl AppState {
             sleep_gate: Arc::new(
                 cogmem_core::memory::sleep_worker::SleepGate::new(),
             ),
+            events: Arc::new(crate::events::EventBus::default()),
         }
     }
 

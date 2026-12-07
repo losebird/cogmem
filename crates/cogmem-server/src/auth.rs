@@ -54,7 +54,9 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         ("POST", "/v1/cognition/precheck") | ("POST", "/v1/cognition/skill-match") => {
             Some(Scope::AgentStandard)
         }
-        ("GET", "/v1/cognition/pending") => Some(Scope::AgentStandard),
+        ("GET", "/v1/cognition/pending")
+        | ("GET", "/v1/events")
+        | ("GET", "/v1/events/poll") => Some(Scope::AgentStandard),
         // 只读查询
         ("GET", "/v1/working-memory")
         | ("GET", "/v1/proposals")

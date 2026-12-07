@@ -17,7 +17,9 @@ use serde::Serialize;
 use crate::error::Result;
 
 /// 投影 schema 版本：任何投影结构变更 +1；低于它的投影强制重建。
-pub const PROJECTION_SCHEMA_VERSION: u64 = 1;
+/// v2：search_fts 增加 raw 列 + CJK bigram 化（中文子串检索）；
+/// 版本守卫在守护进程启动时自动全量重投迁移旧库。
+pub const PROJECTION_SCHEMA_VERSION: u64 = 2;
 
 /// 投影变更事件（写者事务内收集，commit 后同步 drain 到各投影）。
 #[derive(Debug, Clone)]
@@ -120,9 +122,17 @@ impl FtsProjection {
             "DELETE FROM search_fts WHERE kind = ?1 AND ref_id = ?2",
             params![kind, ref_id],
         )?;
+        // content 经 CJK bigram 化匹配，raw 存原文（snippet 展示）
         conn.execute(
-            "INSERT INTO search_fts (kind, ref_id, workspace_id, content) VALUES (?1, ?2, ?3, ?4)",
-            params![kind, ref_id, workspace_id, content],
+            "INSERT INTO search_fts (kind, ref_id, workspace_id, content, raw)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                kind,
+                ref_id,
+                workspace_id,
+                super::backup::fts_content(content),
+                content
+            ],
         )?;
         Ok(())
     }

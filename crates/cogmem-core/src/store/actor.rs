@@ -107,6 +107,12 @@ enum WriteCmd {
         req: ObserveRequest,
         resp: Sender<Result<ObserveResult>>,
     },
+    ProposeMemory {
+        workspace_id: String,
+        gist: String,
+        origin_uri: String,
+        resp: Sender<Result<String>>,
+    },
     WorkingMemoryPut {
         workspace_id: String,
         req: WorkingMemoryPutReq,
@@ -202,6 +208,17 @@ impl ActorHandle {
 
     pub fn projection_status(&self) -> Result<ProjectionStatus> {
         self.call(|resp| WriteCmd::ProjectionStatus { resp })
+    }
+
+    /// 提案一条语义记忆（MCP memory_propose 路径）。draft 态、生效权归批审
+    /// （SPEC §5.1 入档），但 RYOW 铁律 6 要求写返回即检索可见（lifecycle=draft 标记）。
+    pub fn propose_memory(&self, workspace_id: &str, gist: &str, origin_uri: &str) -> Result<String> {
+        self.call(|resp| WriteCmd::ProposeMemory {
+            workspace_id: workspace_id.to_string(),
+            gist: gist.to_string(),
+            origin_uri: origin_uri.to_string(),
+            resp,
+        })
     }
 
     /// 静音/恢复召回一条语义记忆（RYOW：投影同步退出/回归检索）。
@@ -314,6 +331,22 @@ fn actor_loop(
         match cmd {
             WriteCmd::Observe { req, resp } => {
                 let r = handle_observe(&mut conn, &req, &artifacts_dir, &mut outbox);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::ProposeMemory {
+                workspace_id,
+                gist,
+                origin_uri,
+                resp,
+            } => {
+                let r = handle_propose_memory(
+                    &mut conn,
+                    &workspace_id,
+                    &gist,
+                    &origin_uri,
+                    &mut outbox,
+                );
                 drain_projections(&mut projections, &conn, &outbox);
                 let _ = resp.send(r);
             }
@@ -573,6 +606,35 @@ fn handle_observe(
 }
 
 /// 静音/恢复召回（ContextChips「不再召回」）：RYOW 同步刷 FTS 投影。
+/// 记忆提案（MCP memory_propose）：draft 态落真相源 + 投影 outbox。
+/// 不经此路径的直插会绕过 FTS 投影，draft 对检索不可见（RYOW 铁律 6 破口）。
+fn handle_propose_memory(
+    conn: &mut Connection,
+    workspace_id: &str,
+    gist: &str,
+    origin_uri: &str,
+    outbox: &mut Vec<ProjectionEvent>,
+) -> Result<String> {
+    let id = format!("su_{}", ulid::Ulid::new());
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let sha = redact::sha256_hex(gist.as_bytes());
+    conn.execute(
+        "INSERT INTO semantic_units
+         (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+          lifecycle_state, trust_tier, created_at, updated_at, last_accessed_at)
+         VALUES (?1, ?2, 'learning', ?3, ?4, ?5, 'draft', 'verified_memory', ?6, ?6, ?6)",
+        params![id, workspace_id, gist, sha, origin_uri, now],
+    )?;
+    outbox.push(ProjectionEvent::SemanticUpsert {
+        workspace_id: workspace_id.to_string(),
+        id: id.clone(),
+        gist: gist.to_string(),
+        delta: String::new(),
+        labels_json: "{}".into(),
+    });
+    Ok(id)
+}
+
 fn handle_mute(
     conn: &mut Connection,
     workspace_id: &str,

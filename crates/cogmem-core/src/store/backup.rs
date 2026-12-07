@@ -25,17 +25,22 @@ pub struct SearchHit {
     /// 语义记忆的真实信任档（ingest 语料 = untrusted_corpus；
     /// trace 与自有记忆 = verified_memory）。防指令注入的透出面。
     pub trust_tier: String,
+    /// 生命周期标记（active / draft / n/a）：draft = 待批审入档，
+    /// 可见但未生效；宿主可据此提示用户去批审面板入档。
+    pub lifecycle: String,
     /// 经 memory_bridges 跨区桥接命中的来源工作区（自有命中为 None）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_bridge: Option<String>,
 }
 
+/// `raw`（UNINDEXED）存原文供 snippet 展示；`content` 存 CJK bigram 化文本供匹配。
 const FTS_DDL: &str = "
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
   kind UNINDEXED,
   ref_id UNINDEXED,
   workspace_id UNINDEXED,
   content,
+  raw UNINDEXED,
   tokenize = 'unicode61 remove_diacritics 2'
 );
 ";
@@ -43,40 +48,198 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
 /// 仅保证 search_fts 表存在（不重建数据）。Engine::open 同步调用，
 /// 消除"open 返回后立即读检索"与 actor 异步版本守卫重建之间的竞态窗口
 /// （窗口期内读到空索引而非 no-such-table 500）。
+/// 旧 schema（无 raw 列，v1）在此 DROP 重建为空表，全量重投交给版本守卫。
 pub fn ensure_search_table(conn: &Connection) -> Result<()> {
+    let exists: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'search_fts'",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists > 0 {
+        let has_raw: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('search_fts') WHERE name = 'raw'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_raw == 0 {
+            conn.execute_batch("DROP TABLE IF EXISTS search_fts;")?;
+        }
+    }
     conn.execute_batch(FTS_DDL)?;
     Ok(())
 }
 
+/// CJK 字符判定（统一表意文字 + 扩展A + 兼容 + 假名 + 谚文音节）。
+pub fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{4E00}'..='\u{9FFF}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{3040}'..='\u{30FF}'
+        | '\u{AC00}'..='\u{D7AF}')
+}
+
+/// CJK 段 → 重叠 bigram（单字段成单 token）。
+fn bigrams_of(run: &str) -> Vec<String> {
+    let chars: Vec<char> = run.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    if chars.len() == 1 {
+        return vec![chars.iter().collect()];
+    }
+    chars.windows(2).map(|w| w.iter().collect()).collect()
+}
+
+fn flush_cjk_run(run: &mut String, out: &mut String) {
+    if run.is_empty() {
+        return;
+    }
+    for t in bigrams_of(run) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&t);
+    }
+    run.clear();
+}
+
+/// CJK bigram 化（索引与查询共用）：unicode61 不分词 CJK（连续汉字整段成
+/// 单 token），中文子串查询（「报销」命中「报销单超过5000元」）在 v1 永不匹配。
+/// v2 起索引时把 CJK 段切成重叠 bigram、查询时同法扩展，恢复中文子串检索。
+pub fn fts_content(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut run = String::new(); // 连续 CJK 段
+    let mut word = String::new(); // 连续非 CJK 段（整词保留，unicode61 自行分词）
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            if !word.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&word);
+                word.clear();
+            }
+            run.push(ch);
+        } else {
+            flush_cjk_run(&mut run, &mut out);
+            word.push(ch);
+        }
+    }
+    flush_cjk_run(&mut run, &mut out);
+    if !word.is_empty() && !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(&word);
+    out
+}
+
+/// 查询分词：ASCII 词原样；含 CJK 的词按段切 bigram（单字段成单 token）。
+pub fn query_tokens(query: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    for w in query.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if w.is_empty() {
+            continue;
+        }
+        if w.chars().any(is_cjk) {
+            let mut run = String::new();
+            for ch in w.chars() {
+                if is_cjk(ch) {
+                    run.push(ch);
+                } else {
+                    toks.extend(bigrams_of(&run));
+                    run.clear();
+                    toks.push(ch.to_string());
+                }
+            }
+            toks.extend(bigrams_of(&run));
+        } else {
+            toks.push(w.to_string());
+        }
+    }
+    toks
+}
+
+/// snippet：从原文取命中 token 附近的窗口（bigram 文本不适合直接展示）。
+fn make_snippet(raw: &str, tokens: &[String]) -> String {
+    for t in tokens {
+        if let Some(byte_pos) = raw.find(t.as_str()) {
+            let chars: Vec<char> = raw.chars().collect();
+            let before = raw[..byte_pos].chars().count();
+            let start = before.saturating_sub(20);
+            let end = (start + 80).min(chars.len());
+            return chars[start..end].iter().collect();
+        }
+    }
+    raw.chars().take(80).collect()
+}
+
 /// 从真相源全量重建 FTS 投影（幂等：先 DROP 再 INSERT）。
+/// content 经 CJK bigram 化，raw 存原文（snippet 展示用）。
 pub fn rebuild(conn: &Connection) -> Result<RebuildReport> {
     conn.execute_batch("DROP TABLE IF EXISTS search_fts;")?;
     conn.execute_batch(FTS_DDL)?;
 
-    let semantic = conn.execute(
-        "INSERT INTO search_fts (kind, ref_id, workspace_id, content)
-         SELECT 'semantic', id, workspace_id,
-                gist || ' ' || delta || ' ' || labels_json
-         FROM semantic_units
-         WHERE lifecycle_state IN ('active', 'draft') AND muted = 0",
-        [],
-    )?;
+    let insert = |conn: &Connection, kind: &str, id: &str, ws: &str, raw: &str| -> Result<()> {
+        conn.execute(
+            "INSERT INTO search_fts (kind, ref_id, workspace_id, content, raw)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![kind, id, ws, fts_content(raw), raw],
+        )?;
+        Ok(())
+    };
 
-    let traces = conn.execute(
-        "INSERT INTO search_fts (kind, ref_id, workspace_id, content)
-         SELECT 'trace', id, workspace_id,
-                substr(
-                  coalesce(nullif(actual_outcome, ''), nullif(expected_outcome, ''), input_json),
-                  1, 2048
-                )
-         FROM event_traces
-         WHERE event_type != 'tombstone'",
-        [],
-    )?;
+    let mut semantic = 0i64;
+    {
+        let mut st = conn.prepare(
+            "SELECT id, workspace_id, gist, coalesce(delta, ''), coalesce(labels_json, '{}')
+             FROM semantic_units
+             WHERE lifecycle_state IN ('active', 'draft') AND muted = 0",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, ws, gist, delta, labels) = row?;
+            insert(conn, "semantic", &id, &ws, &format!("{gist} {delta} {labels}"))?;
+            semantic += 1;
+        }
+    }
+
+    let mut traces = 0i64;
+    {
+        let mut st = conn.prepare(
+            "SELECT id, workspace_id,
+                    substr(
+                      coalesce(nullif(actual_outcome, ''), nullif(expected_outcome, ''), input_json),
+                      1, 2048
+                    )
+             FROM event_traces
+             WHERE event_type != 'tombstone'",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, ws, raw) = row?;
+            insert(conn, "trace", &id, &ws, &raw)?;
+            traces += 1;
+        }
+    }
 
     Ok(RebuildReport {
-        semantic_units: semantic as i64,
-        traces: traces as i64,
+        semantic_units: semantic,
+        traces,
     })
 }
 
@@ -91,27 +254,33 @@ pub fn search(
         return Ok(Vec::new());
     }
     let limit = limit.unwrap_or(20).min(100);
-    // FTS5 MATCH 需要安全转义：仅允许词元字符，双引号包裹各词
-    let safe_query: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty())
-        .map(|w| format!("\"{w}\""))
-        .collect();
-    if safe_query.is_empty() {
+    // 查询分词与索引同法（CJK bigram）；FTS5 MATCH 双引号包裹各词元
+    let tokens = query_tokens(query);
+    if tokens.is_empty() {
         return Ok(Vec::new());
     }
-    let match_expr = safe_query.join(" AND ");
+    let match_expr = tokens
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" AND ");
 
     let mut stmt = conn.prepare(
-        "SELECT kind, ref_id, workspace_id,
-                snippet(search_fts, 3, '[', ']', '…', 16) AS snip,
-                bm25(search_fts, 0.1, 0.1, 0.1, 1.0) AS rank,
+        "SELECT kind, ref_id, workspace_id, raw,
+                bm25(search_fts, 0.1, 0.1, 0.1, 1.0, 0.1) AS rank,
                 CASE WHEN kind = 'semantic'
                      THEN COALESCE((SELECT s.trust_tier FROM semantic_units s
                                      WHERE s.id = search_fts.ref_id
                                        AND s.workspace_id = search_fts.workspace_id),
                                    'verified_memory')
-                     ELSE 'verified_memory' END
+                     ELSE 'verified_memory' END,
+                -- 生命周期标记：draft（待审入档）也对检索可见，宿主/控制台据此提示
+                CASE WHEN kind = 'semantic'
+                     THEN COALESCE((SELECT s.lifecycle_state FROM semantic_units s
+                                     WHERE s.id = search_fts.ref_id
+                                       AND s.workspace_id = search_fts.workspace_id),
+                                   'n/a')
+                     ELSE 'n/a' END
          FROM search_fts
          WHERE search_fts MATCH ?1 AND workspace_id = ?2
          ORDER BY rank
@@ -119,21 +288,28 @@ pub fn search(
     )?;
     let hits = stmt
         .query_map(params![match_expr, workspace_id, limit as i64], |r| {
-            Ok(SearchHit {
-                kind: if r.get::<_, String>(0)? == "semantic" {
-                    "semantic"
-                } else {
-                    "trace"
-                },
-                ref_id: r.get(1)?,
-                workspace_id: r.get(2)?,
-                snippet: r.get(3)?,
-                rank: r.get(4)?,
-                trust_tier: r.get(5)?,
-                via_bridge: None,
-            })
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                // raw 为 NULL：旧 schema 残留行（v1 无 raw 列时代写入），降级空原文
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
         })?
         .filter_map(|r| r.ok())
+        .map(|(kind, ref_id, ws, raw, rank, trust_tier, lifecycle)| SearchHit {
+            kind: if kind == "semantic" { "semantic" } else { "trace" },
+            snippet: make_snippet(raw.as_deref().unwrap_or(""), &tokens),
+            ref_id,
+            workspace_id: ws,
+            rank,
+            trust_tier,
+            lifecycle,
+            via_bridge: None,
+        })
         .collect();
     Ok(hits)
 }
@@ -169,5 +345,60 @@ mod tests {
         let hits = search(&conn, "ws", "鹅厂", None).unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].ref_id, "su_1");
+    }
+}
+#[cfg(test)]
+mod cjk_tests {
+    use super::*;
+
+    #[test]
+    fn cjk_substring_search_via_bigrams() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(FTS_DDL).unwrap();
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+              lifecycle_state, trust_tier, created_at, updated_at, last_accessed_at)
+             VALUES ('su_1', 'ws-cjk', 'learning',
+                     '报销审批规则：报销单金额超过 5000 元时，需要总监审批。',
+                     'x', 'mcp://test', 'draft', 'verified_memory', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        rebuild(&conn).unwrap();
+        // 二字前缀子串查询（v1 unicode61 下永不匹配）
+        let hits = search(&conn, "ws-cjk", "报销", None).unwrap();
+        assert_eq!(hits.len(), 1, "CJK 子串查询应命中 bigram 索引");
+        assert_eq!(hits[0].lifecycle, "draft");
+        assert!(hits[0].snippet.contains("报销"));
+        // 词中段子串
+        assert_eq!(search(&conn, "ws-cjk", "金额", None).unwrap().len(), 1);
+        // 无关词不命中
+        assert!(search(&conn, "ws-cjk", "工资", None).unwrap().is_empty());
+        // ASCII 词不受影响
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+              lifecycle_state, trust_tier, created_at, updated_at, last_accessed_at)
+             VALUES ('su_2', 'ws-cjk', 'learning', 'invoice approval above 5000',
+                     'x', 'mcp://test', 'active', 'verified_memory', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        rebuild(&conn).unwrap();
+        let hits = search(&conn, "ws-cjk", "invoice", None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].lifecycle, "active");
+    }
+
+    #[test]
+    fn fts_content_shape() {
+        // ASCII 整词保留；CJK 段切 bigram；不得逐字符拆开
+        assert_eq!(fts_content("invoice"), "invoice");
+        assert_eq!(fts_content("报销单"), "报销 销单");
+        let c = fts_content("hello 世界 foo");
+        assert!(c.contains("hello") && c.contains("世界") && c.contains("foo"));
+        assert!(!c.contains("h e l l o"));
     }
 }

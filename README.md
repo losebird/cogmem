@@ -27,7 +27,7 @@ axum REST + rust-embed 控制台。设计文档见
 ```bash
 # Windows x86_64-pc-windows-gnu 需完整 MinGW-w64（C:\mingw64）在 PATH
 cargo build --release          # 产出 target/release/cogmem.exe（<50MB）+ cogmem-cli.exe
-cargo test --workspace         # 148 项测试（单元 + 黄金验收 + API + CLI）
+cargo test --workspace         # 151 项测试（单元 + 黄金验收 + API + CLI）
 
 # 控制台前端（改动 packages/ui-kit 后需重新构建再 cargo build，产物焊入二进制）
 cd packages/ui-kit && npm install && npm run build
@@ -50,7 +50,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 
 ## 路线图状态
 
-四阶段串行验收（SPEC §6）**已全部完成**，测试 148 项全绿：
+四阶段串行验收（SPEC §6）**已全部完成**，测试 151 项全绿：
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|

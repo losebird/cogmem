@@ -196,7 +196,7 @@ pub struct FsRecallParams {
 
 #[tool_router]
 impl CogmemMcp {
-    #[tool(description = "记忆检索（BM25 降级路径；返回 hits 含 trust_tier，untrusted_corpus 为外部摄取语料）")]
+    #[tool(description = "记忆检索（毫秒级 BM25；含待审 draft，hits 带 lifecycle/trust_tier 标记，untrusted_corpus 为外部摄取语料。查询记忆一律用本工具，禁止直查 SQLite 数据库）")]
     async fn memory_search(&self, Parameters(p): Parameters<SearchParams>) -> String {
         let engine = self.state.engine.clone();
         let ws = self.ws(p.workspace_id);
@@ -208,25 +208,15 @@ impl CogmemMcp {
         envelope(fut).await
     }
 
-    #[tool(description = "建议一条记忆（落为 draft，进批审摘要队列；agent 无直接生效权）")]
+    #[tool(description = "建议一条记忆（落为 draft，进批审摘要队列；agent 无直接生效权。写返回即检索可见，带 draft 标记）")]
     async fn memory_propose(&self, Parameters(p): Parameters<ProposeMemoryParams>) -> String {
         let engine = self.state.engine.clone();
         let ws = self.ws(p.workspace_id);
         let origin = p.origin_uri.unwrap_or_else(|| "mcp://agent".into());
         let fut = tokio::task::spawn_blocking(move || {
-            engine.writer().write_json(move |conn| {
-                let id = format!("su_{}", ulid::Ulid::new());
-                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let sha = cogmem_core::store::redact::sha256_hex(p.gist.as_bytes());
-                conn.execute(
-                    "INSERT INTO semantic_units
-                     (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
-                      lifecycle_state, trust_tier, created_at, updated_at, last_accessed_at)
-                     VALUES (?1, ?2, 'learning', ?3, ?4, ?5, 'draft', 'verified_memory', ?6, ?6, ?6)",
-                    rusqlite::params![id, ws, p.gist, sha, origin, now],
-                )?;
-                Ok(json!({ "ok": true, "unit_id": id, "state": "draft" }))
-            })
+            // 经写者 Actor + 投影 outbox（RYOW）：draft 立即进入检索索引
+            let id = engine.writer().propose_memory(&ws, &p.gist, &origin)?;
+            Ok(json!({ "ok": true, "unit_id": id, "state": "draft" }))
         });
         envelope(fut).await
     }

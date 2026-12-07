@@ -13,24 +13,38 @@
 `precheck_action` / `skill_match` / `context_pack` / `fs_ls` / `fs_cat` /
 `fs_grep` / `fs_recall`。
 
-## 2. before_prompt 召回（hook）
+## 2. 自动沉淀 + before_prompt 召回（hooks）
 
-`.claude/settings.json` 加 UserPromptSubmit hook，每轮 prompt 前注入当日
-工作记忆（守护进程挂起时 2s 内自动降级 `today.md` 缓存）：
+记忆**不需要显式说"记住"**：`observe_hook.py` 把每轮 prompt 与工具结果
+自动送进 `/v1/observe`，由 CogMem 双门控自动决定学习/去重/留轨迹
+（重复已知操作零新增记忆；重要经验夜间自动结晶）。守护进程未跑时
+hook 静默跳过（fail-open），绝不阻塞会话。
+
+`.claude/settings.json`（或项目级 settings）hooks 片段：
 
 ```json
 {
   "hooks": {
     "UserPromptSubmit": [
-      {
-        "hooks": [
-          { "type": "command", "command": "cogmem-cli recall" }
-        ]
-      }
+      { "hooks": [
+        { "type": "command", "command": "python <abs>/adapters/claude-code/observe_hook.py" },
+        { "type": "command", "command": "cogmem-cli recall" }
+      ] }
+    ],
+    "PostToolUse": [
+      { "hooks": [
+        { "type": "command", "command": "python <abs>/adapters/claude-code/observe_hook.py" }
+      ] }
     ]
   }
 }
 ```
+
+`<abs>` 换成本机 `adapters/` 绝对路径。`cogmem-cli recall` 在每轮 prompt
+前注入当日工作记忆（守护进程挂起时 2s 内自动降级 `today.md` 缓存）。
+
+显式 `memory_propose` 仍保留给「制度性知识」这类刻意记忆（落 draft、
+进批审队列）；日常经验沉淀交给上面的自动通道。
 
 ## 3. 约定
 

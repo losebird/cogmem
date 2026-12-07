@@ -1278,3 +1278,29 @@ async fn mcp_http_scope_gate() {
     );
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+// ── issue #4 后续修复：memory_propose 走 Actor outbox（RYOW 铁律 6） ────
+
+#[tokio::test]
+async fn propose_memory_is_searchable_as_draft_ryow() {
+    let env = test_env();
+    let id = env
+        .state
+        .engine
+        .writer()
+        .propose_memory(
+            "ws-ryow",
+            "invoice approval requires director sign-off above 5000",
+            "mcp://test",
+        )
+        .expect("propose");
+    assert!(id.starts_with("su_"));
+    // 写返回即检索可见（无需 rebuild/等待），且带 draft 标记
+    let hits = {
+        let conn = env.state.engine.read_conn().unwrap();
+        cogmem_core::store::backup::search(&conn, "ws-ryow", "invoice", None).unwrap()
+    };
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].lifecycle, "draft");
+    std::fs::remove_dir_all(&env.dir).ok();
+}

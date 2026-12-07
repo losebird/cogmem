@@ -1,1 +1,275 @@
-//! TODO: 按 SPEC §3 实现 `cognition/context_assembler` 模块。
+//! `ContextPack 2.0`（SPEC §3.3.1）：确定性定轨 + `world_policies`
+//! **100% 全量注入** + 混合检索（Phase 1/2 为 BM25；DiskANN/图锚点重排
+//! 属 Phase 3 fastembed 启用后接入）+ `match_reason` 归因标签 + 三档围栏。
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+use crate::ontology::entity_resolver;
+use crate::store::backup;
+use crate::store::vfs::READ_BUDGET_BYTES;
+
+/// 上下文组装意图。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Intent {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub action_id: Option<String>,
+    /// 实体锚点匹配键（tax_id/email/phone…）
+    #[serde(default)]
+    pub match_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub caller_id: String,
+    #[serde(default)]
+    pub session_id: String,
+}
+
+/// 制度注入（`[TRUSTED_POLICY]` 锁定不可剔除；company 级恒 locked）。
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyInjection {
+    pub policy_id: String,
+    pub scope_tier: String,
+    pub effect: String,
+    pub title: String,
+    pub rule_text: String,
+    pub doc_uri: String,
+    pub locked: bool,
+    pub trust_tier: &'static str,
+}
+
+/// 记忆命中（带归因标签）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryHit {
+    pub id: String,
+    pub kind: &'static str, // "semantic" | "trace"
+    pub snippet: String,
+    pub match_reason: String,
+    pub trust_tier: &'static str,
+}
+
+/// 实体锚点（跨系统 xref 摘要）。
+#[derive(Debug, Clone, Serialize)]
+pub struct EntityAnchor {
+    pub canonical_entity_id: String,
+    pub object_type: String,
+    pub canonical_name: String,
+    pub xrefs: Vec<entity_resolver::XrefView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Fence {
+    /// 存在 company 级红线 → 上下文胶囊锁定不可剔除
+    pub trusted_policy_locked: bool,
+    pub read_budget_bytes: usize,
+    pub max_memories: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextPack {
+    /// Phase 2 恒为 "ready"（元认知仲裁在 precheck/arbiter）
+    pub mode: &'static str,
+    pub policies: Vec<PolicyInjection>,
+    pub memories: Vec<MemoryHit>,
+    pub entities: Vec<EntityAnchor>,
+    pub fence: Fence,
+}
+
+const MAX_MEMORIES: usize = 20;
+
+pub fn assemble(conn: &Connection, intent: &Intent) -> Result<ContextPack> {
+    // ── 1) 制度 100% 全量注入（确定性定轨，不参与检索排序） ──
+    let mut stmt = conn.prepare(
+        "SELECT id, scope_tier, effect, title, rule_text, doc_uri
+         FROM world_policies
+         WHERE workspace_id = ?1 AND lifecycle_state = 'active'
+         ORDER BY CASE scope_tier WHEN 'company' THEN 0 WHEN 'workspace' THEN 1 ELSE 2 END,
+                  CASE effect WHEN 'deny' THEN 0 WHEN 'require' THEN 1 ELSE 2 END",
+    )?;
+    let policies = stmt
+        .query_map(params![intent.workspace_id], |r| {
+            let tier: String = r.get(1)?;
+            Ok(PolicyInjection {
+                policy_id: r.get(0)?,
+                locked: tier == "company",
+                scope_tier: tier,
+                effect: r.get(2)?,
+                title: r.get(3)?,
+                rule_text: r.get(4)?,
+                doc_uri: r.get(5)?,
+                trust_tier: "trusted_policy",
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+
+    // ── 2) 记忆混合检索（BM25；过滤 muted/superseded 由 search 内部保证） ──
+    let mut memories = Vec::new();
+    if let Some(q) = intent.query.as_deref().filter(|q| !q.trim().is_empty()) {
+        let hits = backup::search(conn, &intent.workspace_id, q, Some(MAX_MEMORIES))?;
+        for h in hits {
+            memories.push(MemoryHit {
+                id: h.ref_id,
+                kind: if h.kind == "semantic" { "semantic" } else { "trace" },
+                snippet: h.snippet,
+                match_reason: format!("bm25:{q}"),
+                // 本工作区自有记忆 = verified_memory；外部语料注入属 Phase 3
+                trust_tier: "verified_memory",
+            });
+        }
+    }
+
+    // ── 3) 实体锚点（match_keys → canonical entity → xrefs） ──
+    let mut entities = Vec::new();
+    if let Some((entity_id, _keys)) =
+        entity_resolver::resolve_by_keys(conn, &intent.workspace_id, &intent.match_keys)?
+    {
+        if let Some(anchor) = load_anchor(conn, &intent.workspace_id, &entity_id)? {
+            entities.push(anchor);
+        }
+    }
+
+    let trusted_policy_locked = policies.iter().any(|p| p.locked);
+    Ok(ContextPack {
+        mode: "ready",
+        policies,
+        memories,
+        entities,
+        fence: Fence {
+            trusted_policy_locked,
+            read_budget_bytes: READ_BUDGET_BYTES,
+            max_memories: MAX_MEMORIES,
+        },
+    })
+}
+
+fn load_anchor(
+    conn: &Connection,
+    workspace_id: &str,
+    entity_id: &str,
+) -> Result<Option<EntityAnchor>> {
+    let row = conn
+        .query_row(
+            "SELECT object_type, canonical_name FROM canonical_entities
+             WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id, entity_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok();
+    let Some((object_type, canonical_name)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(EntityAnchor {
+        canonical_entity_id: entity_id.to_string(),
+        object_type,
+        canonical_name,
+        xrefs: entity_resolver::xrefs_for_entity(conn, workspace_id, entity_id)?,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ontology::policy_compiler::{PolicyInput, compile_and_store};
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        c
+    }
+
+    #[test]
+    fn policies_are_fully_injected_with_lock_flags() {
+        let mut c = conn();
+        compile_and_store(
+            &mut c,
+            "ws",
+            &PolicyInput {
+                scope_tier: "company".into(),
+                effect: "deny".into(),
+                title: "红线".into(),
+                rule_text: "禁止跳过特批".into(),
+                rule_expr_json: None,
+                target_object_id: None,
+                target_action_id: None,
+                doc_uri: "doc://采购制度#12".into(),
+                effective_from: None,
+                effective_to: None,
+            },
+        )
+        .unwrap();
+        compile_and_store(
+            &mut c,
+            "ws",
+            &PolicyInput {
+                scope_tier: "personal".into(),
+                effect: "warn".into(),
+                title: "个人偏好".into(),
+                rule_text: "早报里带上待办".into(),
+                rule_expr_json: None,
+                target_object_id: None,
+                target_action_id: None,
+                doc_uri: String::new(),
+                effective_from: None,
+                effective_to: None,
+            },
+        )
+        .unwrap();
+
+        let pack = assemble(
+            &c,
+            &Intent {
+                workspace_id: "ws".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 100% 全量注入：两条都进，与检索无关
+        assert_eq!(pack.policies.len(), 2);
+        assert!(pack.policies.iter().any(|p| p.locked && p.scope_tier == "company"));
+        assert!(!pack.policies.iter().any(|p| p.scope_tier == "personal" && p.locked));
+        assert!(pack.fence.trusted_policy_locked);
+        assert_eq!(pack.mode, "ready");
+    }
+
+    #[test]
+    fn entity_anchor_resolved_via_match_keys() {
+        use crate::ontology::entity_resolver::{InstanceRegistration, register_instance};
+        let mut c = conn();
+        let mut keys = BTreeMap::new();
+        keys.insert("tax_id".to_string(), "91440300TXY".to_string());
+        register_instance(
+            &mut c,
+            "ws",
+            &InstanceRegistration {
+                system_id: "crm".into(),
+                object_id: "obj_crm".into(),
+                object_type: "customer".into(),
+                canonical_name: "鹅厂".into(),
+                external_pk: "crm_881".into(),
+                aliases: vec![],
+                match_keys: keys.clone(),
+            },
+        )
+        .unwrap();
+
+        let pack = assemble(
+            &c,
+            &Intent {
+                workspace_id: "ws".into(),
+                match_keys: keys,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pack.entities.len(), 1);
+        assert_eq!(pack.entities[0].canonical_name, "鹅厂");
+        assert_eq!(pack.entities[0].xrefs.len(), 1);
+    }
+}

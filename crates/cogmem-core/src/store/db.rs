@@ -34,9 +34,11 @@ impl Engine {
         let db_path = home.join("cogmem.db");
 
         // 迁移必须在 spawn 写者之前用独立连接完成（随后立即释放，保证单写者）。
+        // search_fts 表存在性也在此同步保证（数据重建由 actor 版本守卫负责）。
         {
             let conn = open_configured(&db_path)?;
             conn.execute_batch(MIGRATIONS)?;
+            super::backup::ensure_search_table(&conn)?;
         }
 
         // 写者 Actor 负责：打开 HawDB 投影（best-effort）+ 版本守卫重建

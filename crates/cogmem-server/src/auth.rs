@@ -19,17 +19,36 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path.starts_with("/v1/redact/") || path == "/v1/rebuild" {
         return Some(Scope::Admin);
     }
+    // 澄清卡裁决仅 admin（路径含动态 id）
+    if path.starts_with("/v1/cognition/interventions/") && path.ends_with("/resolve") {
+        return Some(Scope::Admin);
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
         ("GET", "/v1/export") | ("POST", "/v1/restore") => Some(Scope::Admin),
+        // 本体写路径（连接器/宿主管理员）
+        ("POST", "/v1/ontology/sync") | ("POST", "/v1/ontology/instances") => Some(Scope::Admin),
+        // agent 提案路径
+        ("POST", "/v1/ontology/propose") | ("POST", "/v1/ontology/propose-links") => {
+            Some(Scope::AgentStandard)
+        }
+        // 认知仲裁：precheck/skill-match 为 agent 档，只读组装为 read_only 档
+        ("POST", "/v1/cognition/precheck") | ("POST", "/v1/cognition/skill-match") => {
+            Some(Scope::AgentStandard)
+        }
+        ("GET", "/v1/cognition/pending") => Some(Scope::AgentStandard),
+        // 只读查询
         ("GET", "/v1/working-memory")
         | ("GET", "/v1/search")
         | ("GET", "/v1/fs/ls")
         | ("GET", "/v1/fs/cat")
         | ("GET", "/v1/fs/grep")
         | ("GET", "/v1/metrics")
-        | ("GET", "/v1/projection/status") => Some(Scope::ReadOnly),
+        | ("GET", "/v1/projection/status")
+        | ("GET", "/v1/ontology/inspect")
+        | ("POST", "/v1/cognition/context-pack")
+        | ("POST", "/v1/ontology/affordances") => Some(Scope::ReadOnly),
         _ => Some(Scope::ReadOnly), // 未列出的路由默认最低档，未知写路由一律拒绝
     }
 }

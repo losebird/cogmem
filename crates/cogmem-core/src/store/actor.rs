@@ -123,6 +123,12 @@ enum WriteCmd {
     ProjectionStatus {
         resp: Sender<Result<ProjectionStatus>>,
     },
+    /// 通用串行写命令（Phase 2 本体/认知写路径）：闭包在写者线程内
+    /// 独占执行，保证单写者铁律。返回 JSON 值以跨线程传输。
+    Closure {
+        f: Box<dyn FnOnce(&mut Connection) -> Result<serde_json::Value> + Send>,
+        resp: Sender<Result<serde_json::Value>>,
+    },
     Shutdown,
 }
 
@@ -172,6 +178,17 @@ impl ActorHandle {
 
     pub fn projection_status(&self) -> Result<ProjectionStatus> {
         self.call(|resp| WriteCmd::ProjectionStatus { resp })
+    }
+
+    /// 通用串行写：闭包在写者线程独占执行（单写者铁律），结果为 JSON 值。
+    pub fn write_json<F>(&self, f: F) -> Result<serde_json::Value>
+    where
+        F: FnOnce(&mut Connection) -> Result<serde_json::Value> + Send + 'static,
+    {
+        self.call(|resp| WriteCmd::Closure {
+            f: Box::new(f),
+            resp,
+        })
     }
 
     fn call<T, F>(&self, mk: F) -> Result<T>
@@ -292,6 +309,9 @@ fn actor_loop(
                 let refs: Vec<&dyn ProjectionEngine> =
                     projections.iter().map(|b| b.as_ref()).collect();
                 let _ = resp.send(Ok(projection::status_of(&refs)));
+            }
+            WriteCmd::Closure { f, resp } => {
+                let _ = resp.send(f(&mut conn));
             }
             WriteCmd::Shutdown => break,
         }

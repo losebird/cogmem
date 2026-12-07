@@ -36,11 +36,329 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/export", get(export))
         .route("/v1/restore", post(restore))
         .route("/v1/projection/status", get(projection_status))
+        // Phase 2：本体与认知仲裁
+        .route("/v1/ontology/sync", post(ontology_sync))
+        .route("/v1/ontology/instances", post(ontology_register_instance))
+        .route("/v1/ontology/inspect", get(ontology_inspect))
+        .route("/v1/ontology/propose", post(ontology_propose))
+        .route("/v1/ontology/propose-links", post(ontology_propose_links))
+        .route("/v1/ontology/affordances", post(ontology_affordances))
+        .route("/v1/cognition/precheck", post(cognition_precheck))
+        .route("/v1/cognition/pending", get(cognition_pending))
+        .route(
+            "/v1/cognition/interventions/{id}/resolve",
+            post(cognition_resolve),
+        )
+        .route("/v1/cognition/context-pack", post(cognition_context_pack))
+        .route("/v1/cognition/skill-match", post(cognition_skill_match))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
         ))
         .with_state(state)
+}
+
+// ── Phase 2 公共：spawn_blocking 结果收敛 ─────────────────────────────
+
+type WriteTask = tokio::task::JoinHandle<Result<serde_json::Value, CogMemError>>;
+
+async fn json_task_result(fut: WriteTask) -> Response {
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// 带 workspace_id 的信封（flatten 让请求体保持扁平）。
+#[derive(Deserialize)]
+struct SyncBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(flatten)]
+    schema: cogmem_core::ontology::sync_schema::SchemaSyncInput,
+}
+
+#[derive(Deserialize)]
+struct InstanceBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(flatten)]
+    reg: cogmem_core::ontology::entity_resolver::InstanceRegistration,
+}
+
+// ── Phase 2：本体同步与实例注册（admin，经写者 Actor 串行） ───────────
+
+async fn ontology_sync(State(state): State<AppState>, Json(body): Json<SyncBody>) -> Response {
+    let engine = state.engine.clone();
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        engine
+            .writer()
+            .write_json(move |conn| {
+                let report =
+                    cogmem_core::ontology::sync_schema::sync_schema(conn, &ws, &body.schema)?;
+                serde_json::to_value(report).map_err(Into::into)
+            })
+    });
+    json_task_result(fut).await
+}
+
+async fn ontology_register_instance(
+    State(state): State<AppState>,
+    Json(body): Json<InstanceBody>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        engine
+            .writer()
+            .write_json(move |conn| {
+                let res = cogmem_core::ontology::entity_resolver::register_instance(
+                    conn, &ws, &body.reg,
+                )?;
+                serde_json::to_value(res).map_err(Into::into)
+            })
+    });
+    json_task_result(fut).await
+}
+
+// ── Phase 2：本体检视与提案（read_only / agent_standard） ─────────────
+
+#[derive(Deserialize)]
+struct InspectQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    system_id: Option<String>,
+    #[serde(default)]
+    object_id: Option<String>,
+    #[serde(default)]
+    entity_id: Option<String>,
+}
+
+async fn ontology_inspect(
+    State(state): State<AppState>,
+    Query(q): Query<InspectQuery>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let params = cogmem_core::ontology::inspect::InspectParams {
+            workspace_id: ws,
+            system_id: q.system_id,
+            object_id: q.object_id,
+            entity_id: q.entity_id,
+        };
+        let mut v = cogmem_core::ontology::inspect::inspect(&conn, &params)?;
+        // 摘要模式下附带待审提案列表（批审中心数据源）
+        if params.entity_id.is_none() && params.object_id.is_none() {
+            v["pending_proposal_list"] =
+                serde_json::to_value(cogmem_core::ontology::proposal::list_proposals(
+                    &conn,
+                    &params.workspace_id,
+                )?)?;
+        }
+        Ok(v)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProposeBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    /// policy | alias | link | entity_merge | precondition
+    kind: String,
+    payload: serde_json::Value,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn ontology_propose(
+    State(state): State<AppState>,
+    Json(body): Json<ProposeBody>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let kind = body.kind.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            // policy 类提案走 compile_checked 校验通道（恶意表达式进不了队列）
+            if kind == "policy" {
+                let input: cogmem_core::ontology::policy_compiler::PolicyInput =
+                    serde_json::from_value(body.payload.clone())
+                        .map_err(|e| CogMemError::Invalid(format!("invalid policy payload: {e}")))?;
+                let pid = cogmem_core::ontology::policy_compiler::propose_policy(
+                    conn, &ws, &input, &body.reason,
+                )?;
+                return Ok(serde_json::json!({ "proposal_id": pid, "kind": kind }));
+            }
+            let pid = cogmem_core::ontology::proposal::insert_proposal(
+                conn, &ws, &kind, "", &body.payload, &body.reason, "host://propose", 0.5,
+            )?;
+            Ok(serde_json::json!({ "proposal_id": pid, "kind": kind }))
+        })
+    });
+    json_task_result(fut).await
+}
+
+#[derive(Deserialize)]
+struct ProposeLinksBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn ontology_propose_links(
+    State(state): State<AppState>,
+    Json(body): Json<ProposeLinksBody>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let limit = body.limit;
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let rows =
+                cogmem_core::ontology::link_proposer::propose_cross_system_links(conn, &ws, limit)?;
+            Ok(serde_json::json!({ "proposals": rows, "count": rows.len() }))
+        })
+    });
+    json_task_result(fut).await
+}
+
+#[derive(Deserialize)]
+struct AffordancesBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    object_id: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+async fn ontology_affordances(
+    State(state): State<AppState>,
+    Json(body): Json<AffordancesBody>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let aff = cogmem_core::ontology::affordance::compute(
+            &conn, &ws, &body.object_id, &body.params,
+        )?;
+        Ok(serde_json::json!({ "_affordances": aff }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+// ── Phase 2：认知仲裁（precheck / Impasse / ContextPack / skill_match） ──
+
+async fn cognition_precheck(
+    State(state): State<AppState>,
+    Json(req): Json<cogmem_core::cognition::arbiter::PrecheckRequest>,
+) -> Response {
+    let engine = state.engine.clone();
+    // precheck 可能持久化 Impasse → 必须经写者 Actor（单写者铁律）
+    let fut = tokio::task::spawn_blocking(move || {
+        engine
+            .writer()
+            .write_json(move |conn| {
+                let resp = cogmem_core::cognition::arbiter::precheck(conn, &req)?;
+                serde_json::to_value(resp).map_err(Into::into)
+            })
+    });
+    json_task_result(fut).await
+}
+
+#[derive(Deserialize)]
+struct PendingQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    caller_id: String,
+    #[serde(default)]
+    session_id: String,
+}
+
+async fn cognition_pending(
+    State(state): State<AppState>,
+    Query(q): Query<PendingQuery>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let pending = cogmem_core::cognition::arbiter::list_pending(
+            &conn, &ws, &q.caller_id, &q.session_id,
+        )?;
+        Ok(serde_json::json!({ "pending": pending }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+async fn cognition_resolve(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<cogmem_core::cognition::arbiter::ResolveRequest>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = engine.default_workspace();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let report =
+                cogmem_core::cognition::arbiter::resolve_intervention(conn, &ws, &id, &req)?;
+            serde_json::to_value(report).map_err(Into::into)
+        })
+    });
+    json_task_result(fut).await
+}
+
+async fn cognition_context_pack(
+    State(state): State<AppState>,
+    Json(intent): Json<cogmem_core::cognition::context_assembler::Intent>,
+) -> Response {
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let pack = cogmem_core::cognition::context_assembler::assemble(&conn, &intent)?;
+        Ok(serde_json::to_value(pack)?)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+async fn cognition_skill_match(
+    State(state): State<AppState>,
+    Json(req): Json<cogmem_core::cognition::arbiter::SkillMatchRequest>,
+) -> Response {
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let resp = cogmem_core::cognition::arbiter::skill_match(&conn, &req)?;
+        serde_json::to_value(resp).map_err(Into::into)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
 }
 
 fn err(e: CogMemError) -> Response {

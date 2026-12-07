@@ -34,6 +34,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
 );
 ";
 
+/// 仅保证 search_fts 表存在（不重建数据）。Engine::open 同步调用，
+/// 消除"open 返回后立即读检索"与 actor 异步版本守卫重建之间的竞态窗口
+/// （窗口期内读到空索引而非 no-such-table 500）。
+pub fn ensure_search_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(FTS_DDL)?;
+    Ok(())
+}
+
 /// 从真相源全量重建 FTS 投影（幂等：先 DROP 再 INSERT）。
 pub fn rebuild(conn: &Connection) -> Result<RebuildReport> {
     conn.execute_batch("DROP TABLE IF EXISTS search_fts;")?;

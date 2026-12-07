@@ -502,4 +502,653 @@ fn golden_zero_llm_mode_full_path() {
 
     drop(engine);
     std::fs::remove_dir_all(&dir).ok();
+}// ════════════════════════════════════════════════════════════════════
+// Phase 2 验收门禁（SPEC §6）：本体消歧 / 单调规则 / 恶意表达式 / 僵局隔离
+// ════════════════════════════════════════════════════════════════════
+
+use cogmem_core::cognition::arbiter::{
+    MAX_PROBE_HOPS, PrecheckRequest, ResolveRequest, SkillMatchRequest, list_pending, precheck,
+    resolve_intervention, skill_match,
+};
+use cogmem_core::cognition::context_assembler::{Intent, assemble};
+use cogmem_core::ontology::entity_resolver::{InstanceRegistration, register_instance};
+use cogmem_core::ontology::hop_planner::plan_multi_hop;
+use cogmem_core::ontology::policy_compiler::{PolicyInput, compile_and_store, propose_policy};
+use cogmem_core::ontology::policy_eval::{Decision, PolicyFacts, evaluate};
+use cogmem_core::ontology::sync_schema::{
+    ActionSchema, FieldSchema, ObjectSchema, SchemaSyncInput, sync_schema,
+};
+use std::collections::BTreeMap;
+
+fn obj_id(conn: &rusqlite::Connection, system: &str, name: &str) -> String {
+    conn.query_row(
+        "SELECT id FROM world_objects WHERE workspace_id='ws-golden' AND system_id=?1 AND name=?2",
+        rusqlite::params![system, name],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn customer_sync(system: &str) -> SchemaSyncInput {
+    SchemaSyncInput {
+        system_id: system.into(),
+        account_fingerprint: String::new(),
+        objects: vec![ObjectSchema {
+            name: "customer".into(),
+            display_name: "客户".into(),
+            primary_key: "id".into(),
+            aliases: vec![],
+            fields: vec![
+                FieldSchema { name: "id".into(), field_type: "string".into(), enum_values: vec![] },
+                FieldSchema { name: "tax_id".into(), field_type: "string".into(), enum_values: vec![] },
+            ],
+        }],
+        links: vec![],
+        actions: vec![],
+    }
+}
+
+fn tax_keys(tax: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    m.insert("tax_id".to_string(), tax.to_string());
+    m
+}
+
+/// 门禁 1：CRM crm_881 与 ERP erp_204 经 entity_xref 消歧后多跳查询 100% 连通。
+#[test]
+fn golden_entity_xref_multihop_connectivity() {
+    let (engine, dir) = temp_engine("xref");
+    {
+        let mut conn = engine.read_conn().unwrap();
+        sync_schema(&mut conn, "ws-golden", &customer_sync("crm")).unwrap();
+        sync_schema(&mut conn, "ws-golden", &customer_sync("erp")).unwrap();
+    }
+    let (crm_obj, erp_obj) = {
+        let conn = engine.read_conn().unwrap();
+        (obj_id(&conn, "crm", "customer"), obj_id(&conn, "erp", "customer"))
+    };
+
+    // 同一税号注册到两个系统
+    let r1 = {
+        let mut conn = engine.read_conn().unwrap();
+        register_instance(
+            &mut conn,
+            "ws-golden",
+            &InstanceRegistration {
+                system_id: "crm".into(),
+                object_id: crm_obj.clone(),
+                object_type: "customer".into(),
+                canonical_name: "深圳市鹅厂科技有限公司".into(),
+                external_pk: "crm_881".into(),
+                aliases: vec!["鹅厂".into()],
+                match_keys: tax_keys("91440300TXY"),
+            },
+        )
+        .unwrap()
+    };
+    let r2 = {
+        let mut conn = engine.read_conn().unwrap();
+        register_instance(
+            &mut conn,
+            "ws-golden",
+            &InstanceRegistration {
+                system_id: "erp".into(),
+                object_id: erp_obj.clone(),
+                object_type: "customer".into(),
+                canonical_name: "鹅厂科技".into(),
+                external_pk: "erp_204".into(),
+                aliases: vec![],
+                match_keys: tax_keys("91440300TXY"),
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        r1.canonical_entity_id, r2.canonical_entity_id,
+        "same tax_id must resolve to one entity"
+    );
+    assert!(r1.created_entity && !r2.created_entity);
+    assert!(r2.matched_keys.contains(&"tax_id".to_string()));
+
+    // 多跳连通：从 CRM 客户出发可达 ERP 客户
+    let conn = engine.read_conn().unwrap();
+    let plan = plan_multi_hop(&conn, "ws-golden", "crm", "crm_881", "customer")
+        .unwrap()
+        .expect("multi-hop plan must connect");
+    let systems: Vec<&str> = plan.iter().map(|l| l.system_id.as_str()).collect();
+    assert!(systems.contains(&"crm") && systems.contains(&"erp"), "plan={systems:?}");
+    assert!(plan.iter().all(|l| l.verified), "all legs must be verified");
+
+    // 仅名称相似（无确定性键命中）→ 只产生待审提案，不自动合并
+    let r3 = {
+        let mut conn = engine.read_conn().unwrap();
+        register_instance(
+            &mut conn,
+            "ws-golden",
+            &InstanceRegistration {
+                system_id: "oa".into(),
+                object_id: crm_obj.clone(),
+                object_type: "customer".into(),
+                canonical_name: "深圳市鹅厂科技有限公司".into(),
+                external_pk: "oa_9".into(),
+                aliases: vec![],
+                match_keys: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+    };
+    assert!(r3.created_entity, "name-only match must NOT auto-merge");
+    let pid = r3
+        .merge_proposal_id
+        .expect("name-similarity must raise a merge proposal");
+    let (kind, status): (String, String) = conn
+        .query_row(
+            "SELECT proposal_kind, status FROM world_proposals WHERE id=?1",
+            [&pid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kind, "entity_merge");
+    assert_eq!(status, "pending");
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 2：下级放宽 Company 红线被拦截；裁决 deny > require。
+#[test]
+fn golden_policy_monotonic_and_deny_beats_require() {
+    let (engine, dir) = temp_engine("policy");
+
+    // Company 红线：金额>5万 且 缺特批单号 → deny
+    let red_line = PolicyInput {
+        scope_tier: "company".into(),
+        effect: "deny".into(),
+        title: "禁止跳过特批过审".into(),
+        rule_text: "《2026采购制度》第12条".into(),
+        rule_expr_json: Some(serde_json::json!({"and": [
+            {">": [{"var": "amount"}, 50000]},
+            {"==": [{"var": "special_approval_no"}, null]}
+        ]})),
+        target_object_id: Some("obj_order".into()),
+        target_action_id: Some("act_approve".into()),
+        doc_uri: "doc://采购制度#12".into(),
+        effective_from: None,
+        effective_to: None,
+    };
+    let stored = {
+        let mut conn = engine.read_conn().unwrap();
+        compile_and_store(&mut conn, "ws-golden", &red_line).unwrap()
+    };
+    assert_eq!(stored.lifecycle_state, "active");
+
+    // 下级 Workspace 试图把红线放宽成 require → 必须被拦截
+    let mut relax = red_line.clone();
+    relax.scope_tier = "workspace".into();
+    relax.effect = "require".into();
+    relax.title = "本工作区过审只需确认".into();
+    let mut conn = engine.read_conn().unwrap();
+    let err = compile_and_store(&mut conn, "ws-golden", &relax).unwrap_err();
+    assert!(
+        matches!(err, CogMemError::Forbidden(_)),
+        "relaxation must be blocked: {err:?}"
+    );
+
+    // 下级追加更严的 deny → 放行
+    let mut tighten = red_line.clone();
+    tighten.scope_tier = "workspace".into();
+    tighten.effect = "deny".into();
+    tighten.title = "本工作区同样禁止".into();
+    assert!(compile_and_store(&mut conn, "ws-golden", &tighten).is_ok());
+
+    // 求值裁决：红线命中 + require 同时命中 → Deny 压过 RequireConfirm
+    let require_p = PolicyInput {
+        scope_tier: "company".into(),
+        effect: "require".into(),
+        title: "大额需确认".into(),
+        rule_text: "金额>1万需人工确认".into(),
+        rule_expr_json: Some(serde_json::json!({">": [{"var": "amount"}, 10000]})),
+        target_object_id: Some("obj_order".into()),
+        target_action_id: Some("act_approve".into()),
+        doc_uri: "doc://报销手册#3".into(),
+        effective_from: None,
+        effective_to: None,
+    };
+    {
+        let mut c = engine.read_conn().unwrap();
+        compile_and_store(&mut c, "ws-golden", &require_p).unwrap();
+    }
+    let conn = engine.read_conn().unwrap();
+    let v = evaluate(
+        &conn,
+        "ws-golden",
+        &PolicyFacts {
+            object_id: Some("obj_order".into()),
+            action_id: Some("act_approve".into()),
+            params: serde_json::json!({"amount": 80000}),
+        },
+    )
+    .unwrap();
+    assert_eq!(v.decision, Decision::Deny, "deny must outweigh require");
+    assert_eq!(v.matched[0].effect, "deny");
+    assert!(
+        v.matched.iter().any(|c| c.doc_uri == "doc://采购制度#12"),
+        "citation must carry 制度原文锚点"
+    );
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 3：恶意 rule_expr 被 compileChecked 拒绝（提案与直存双通道）。
+#[test]
+fn golden_malicious_rule_rejected_everywhere() {
+    let (engine, dir) = temp_engine("malicious");
+    let base = || PolicyInput {
+        scope_tier: "workspace".into(),
+        effect: "warn".into(),
+        title: "恶意".into(),
+        rule_text: "恶意".into(),
+        rule_expr_json: None,
+        target_object_id: None,
+        target_action_id: None,
+        doc_uri: String::new(),
+        effective_from: None,
+        effective_to: None,
+    };
+
+    // 未知操作符
+    let mut p = base();
+    p.rule_expr_json = Some(serde_json::json!({"rm_rf_eval": [{"var": "x"}]}));
+    // 参数类型错误
+    let mut p2 = base();
+    p2.rule_expr_json = Some(serde_json::json!({"==": 42}));
+    // 深度炸弹（> MAX_COMPILE_DEPTH=256）
+    let mut deep = serde_json::json!({"var": "x"});
+    for _ in 0..300 {
+        deep = serde_json::json!({"and": [deep, true]});
+    }
+    let mut p3 = base();
+    p3.rule_expr_json = Some(deep);
+
+    let mut conn = engine.read_conn().unwrap();
+    for (i, bad) in [&p, &p2, &p3].into_iter().enumerate() {
+        assert!(
+            compile_and_store(&mut conn, "ws-golden", bad).is_err(),
+            "case {i} must be rejected"
+        );
+        assert!(
+            propose_policy(&mut conn, "ws-golden", bad, "恶意提案").is_err(),
+            "proposal case {i} must be rejected too"
+        );
+    }
+    // 拒绝后库里没有脏数据
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM world_policies WHERE workspace_id='ws-golden'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+    let np: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM world_proposals WHERE workspace_id='ws-golden'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(np, 0);
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 4：probe_hops≤2 熔断进 Impasse，按 caller_id 隔离不串台；resolve 幂等 + 409。
+#[test]
+fn golden_impasse_probe_hops_and_caller_isolation() {
+    let (engine, dir) = temp_engine("impasse");
+    {
+        let mut conn = engine.read_conn().unwrap();
+        // 动作带必填参数（测试故意缺失 → det<1 → 置信度不足）
+        sync_schema(
+            &mut conn,
+            "ws-golden",
+            &SchemaSyncInput {
+                system_id: "oa".into(),
+                account_fingerprint: String::new(),
+                objects: vec![ObjectSchema {
+                    name: "order".into(),
+                    display_name: "订单".into(),
+                    primary_key: "id".into(),
+                    aliases: vec![],
+                    fields: vec![FieldSchema {
+                        name: "id".into(),
+                        field_type: "string".into(),
+                        enum_values: vec![],
+                    }],
+                }],
+                links: vec![],
+                actions: vec![ActionSchema {
+                    object: "order".into(),
+                    name: "approve".into(),
+                    risk_level: "high".into(),
+                    requires_confirmation: true,
+                    input_schema: serde_json::json!({"required": ["special_approval_no"]}),
+                    rule_fields: vec![],
+                    preconditions: vec![],
+                    hateoas_hint: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+    }
+    let action_id: String = {
+        let conn = engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT id FROM world_actions WHERE workspace_id='ws-golden' AND action_name='approve'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    let req = || PrecheckRequest {
+        workspace_id: "ws-golden".into(),
+        caller_id: "caller-a".into(),
+        session_id: "sess-1".into(),
+        object_id: Some("obj_order_x".into()),
+        action_id: Some(action_id.clone()),
+        params: serde_json::json!({"amount": 80000}), // 缺 special_approval_no
+        risk_level: "high".into(),
+        probe_system: None,
+        probe_pk: None,
+    };
+
+    let resp = {
+        let mut conn = engine.read_conn().unwrap();
+        precheck(&mut conn, &req()).unwrap()
+    };
+    assert_eq!(resp.mode, "breakdown");
+    assert!(resp.confidence < 0.85);
+    assert!(
+        resp.probe_hops_used <= MAX_PROBE_HOPS,
+        "probe hops must cap at {MAX_PROBE_HOPS}"
+    );
+    let impasse_id = resp.impasse_id.expect("impasse must persist");
+
+    // 幂等：同请求重复 precheck 复用同一张卡
+    let resp2 = {
+        let mut conn = engine.read_conn().unwrap();
+        precheck(&mut conn, &req()).unwrap()
+    };
+    assert_eq!(resp2.impasse_id.as_deref(), Some(impasse_id.as_str()));
+
+    // caller 隔离：A 的卡 B 看不到
+    let conn = engine.read_conn().unwrap();
+    assert_eq!(
+        list_pending(&conn, "ws-golden", "caller-a", "sess-1").unwrap().len(),
+        1
+    );
+    assert!(list_pending(&conn, "ws-golden", "caller-b", "sess-1").unwrap().is_empty());
+    assert!(list_pending(&conn, "ws-golden", "caller-a", "sess-2").unwrap().is_empty());
+
+    // resolve：同键幂等重放；异键 409
+    let resolve_req = |key: &str| ResolveRequest {
+        resolution: serde_json::json!({"pick": "confirm_override"}),
+        idempotency_key: key.into(),
+        resolved_by: "employee".into(),
+        remember_rule: false,
+    };
+    let mut conn = engine.read_conn().unwrap();
+    let report =
+        resolve_intervention(&mut conn, "ws-golden", &impasse_id, &resolve_req("key-1")).unwrap();
+    assert!(!report.replayed);
+    let replay =
+        resolve_intervention(&mut conn, "ws-golden", &impasse_id, &resolve_req("key-1")).unwrap();
+    assert!(replay.replayed, "same key must replay");
+    let err =
+        resolve_intervention(&mut conn, "ws-golden", &impasse_id, &resolve_req("key-2")).unwrap_err();
+    assert!(matches!(err, CogMemError::Conflict(_)), "different key must 409");
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁 4b：实体探针跳数封顶 2。
+#[test]
+fn golden_probe_hops_capped_at_two() {
+    let (engine, dir) = temp_engine("hops");
+    {
+        let mut conn = engine.read_conn().unwrap();
+        sync_schema(&mut conn, "ws-golden", &customer_sync("crm")).unwrap();
+        let oid = obj_id(&conn, "crm", "customer");
+        register_instance(
+            &mut conn,
+            "ws-golden",
+            &InstanceRegistration {
+                system_id: "crm".into(),
+                object_id: oid,
+                object_type: "customer".into(),
+                canonical_name: "鹅厂".into(),
+                external_pk: "crm_1".into(),
+                aliases: vec![],
+                match_keys: tax_keys("9111"),
+            },
+        )
+        .unwrap();
+    }
+    let resp = {
+        let mut conn = engine.read_conn().unwrap();
+        precheck(
+            &mut conn,
+            &PrecheckRequest {
+                workspace_id: "ws-golden".into(),
+                caller_id: "c".into(),
+                session_id: "s".into(),
+                object_id: None,
+                action_id: None,
+                params: serde_json::json!({}),
+                risk_level: "critical".into(),
+                probe_system: Some("crm".into()),
+                probe_pk: Some("crm_1".into()),
+            },
+        )
+        .unwrap()
+    };
+    assert!(resp.probe_hops_used <= MAX_PROBE_HOPS);
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// skill_match 严门槛：四门槛全过才 ready_to_hand；任一缺失即 breakdown。
+#[test]
+fn golden_skill_match_strict_gates() {
+    let (engine, dir) = temp_engine("skill");
+    let (action_id, object_id) = {
+        let mut conn = engine.read_conn().unwrap();
+        sync_schema(
+            &mut conn,
+            "ws-golden",
+            &SchemaSyncInput {
+                system_id: "oa".into(),
+                account_fingerprint: String::new(),
+                objects: vec![ObjectSchema {
+                    name: "report".into(),
+                    display_name: "日报".into(),
+                    primary_key: "id".into(),
+                    aliases: vec![],
+                    fields: vec![],
+                }],
+                links: vec![],
+                actions: vec![ActionSchema {
+                    object: "report".into(),
+                    name: "send".into(),
+                    risk_level: "low".into(),
+                    requires_confirmation: false,
+                    input_schema: serde_json::json!({"required": ["date"]}),
+                    rule_fields: vec![],
+                    preconditions: vec![],
+                    hateoas_hint: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+        let conn = engine.read_conn().unwrap();
+        let action_id: String = conn
+            .query_row(
+                "SELECT id FROM world_actions WHERE workspace_id='ws-golden' AND action_name='send'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let object_id: String = conn
+            .query_row(
+                "SELECT id FROM world_objects WHERE workspace_id='ws-golden' AND name='report'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (action_id, object_id)
+    };
+    {
+        let mut conn = engine.read_conn().unwrap();
+        conn.execute(
+            "INSERT INTO procedural_skills
+             (id, workspace_id, name, trigger_description, target_object_id, target_action_id,
+              tool_chain_sig, skill_markdown, recipe_kind, steps_json, bound_deps_json,
+              source_trace_ids_json, state, success_count, failure_count, version, updated_at)
+             VALUES ('skill_send', 'ws-golden', '发送日报', '发送日报给主管', ?1, ?2, '', '# 发送日报', 'deterministic_steps', '[]', '[]', '[]', 'verified', 3, 0, 1, 't')",
+            rusqlite::params![object_id, action_id],
+        )
+        .unwrap();
+    }
+
+    let conn = engine.read_conn().unwrap();
+    // 全门槛通过
+    let ok = skill_match(
+        &conn,
+        &SkillMatchRequest {
+            workspace_id: "ws-golden".into(),
+            query: "发送日报给主管".into(),
+            object_id: Some(object_id.clone()),
+            action_id: Some(action_id.clone()),
+            params: serde_json::json!({"date": "2026-12-07"}),
+        },
+    )
+    .unwrap();
+    assert_eq!(ok.mode, "ready_to_hand", "gates: {:?}", ok.gates);
+    assert!(ok.semantic_score >= 0.88);
+
+    // 缺必填参数 → params 门槛失败
+    let missing = skill_match(
+        &conn,
+        &SkillMatchRequest {
+            workspace_id: "ws-golden".into(),
+            query: "发送日报给主管".into(),
+            object_id: Some(object_id.clone()),
+            action_id: Some(action_id.clone()),
+            params: serde_json::json!({}),
+        },
+    )
+    .unwrap();
+    assert_eq!(missing.mode, "breakdown");
+    assert!(!missing.gates.params);
+
+    // 语义不匹配 → semantic 门槛失败
+    let far = skill_match(
+        &conn,
+        &SkillMatchRequest {
+            workspace_id: "ws-golden".into(),
+            query: "把采购单走特批过审".into(),
+            object_id: Some(object_id.clone()),
+            action_id: Some(action_id.clone()),
+            params: serde_json::json!({"date": "2026-12-07"}),
+        },
+    )
+    .unwrap();
+    assert_eq!(far.mode, "breakdown");
+    assert!(!far.gates.semantic);
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// ContextPack 2.0：制度 100% 全量注入 + BM25 记忆归因 + 实体锚点。
+#[test]
+fn golden_context_pack_injection_and_attribution() {
+    let (engine, dir) = temp_engine("ctxpack");
+    {
+        let mut conn = engine.read_conn().unwrap();
+        sync_schema(&mut conn, "ws-golden", &customer_sync("crm")).unwrap();
+        let oid = obj_id(&conn, "crm", "customer");
+        register_instance(
+            &mut conn,
+            "ws-golden",
+            &InstanceRegistration {
+                system_id: "crm".into(),
+                object_id: oid,
+                object_type: "customer".into(),
+                canonical_name: "鹅厂".into(),
+                external_pk: "crm_881".into(),
+                aliases: vec![],
+                match_keys: tax_keys("91440300TXY"),
+            },
+        )
+        .unwrap();
+        compile_and_store(
+            &mut conn,
+            "ws-golden",
+            &PolicyInput {
+                scope_tier: "company".into(),
+                effect: "deny".into(),
+                title: "红线".into(),
+                rule_text: "禁止跳过特批".into(),
+                rule_expr_json: None,
+                target_object_id: None,
+                target_action_id: None,
+                doc_uri: "doc://采购制度#12".into(),
+                effective_from: None,
+                effective_to: None,
+            },
+        )
+        .unwrap();
+    }
+    // 写入一条可检索记忆（RYOW：observe 后立即可搜）
+    let obs = engine
+        .writer()
+        .clone()
+        .observe(observe_req(
+            "stream-ctx",
+            "turn",
+            serde_json::json!({"t": "鹅厂 备件单 特批"}),
+        ))
+        .unwrap();
+
+    let conn = engine.read_conn().unwrap();
+    let pack = assemble(
+        &conn,
+        &Intent {
+            workspace_id: "ws-golden".into(),
+            query: Some("鹅厂 特批".into()),
+            match_keys: tax_keys("91440300TXY"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 制度 100% 注入且 company 锁定
+    assert_eq!(pack.policies.len(), 1);
+    assert!(pack.policies[0].locked && pack.policies[0].trust_tier == "trusted_policy");
+    assert!(pack.fence.trusted_policy_locked);
+    // 记忆带归因标签
+    assert!(!pack.memories.is_empty());
+    assert!(pack.memories.iter().any(|m| m.match_reason.starts_with("bm25:")));
+    // 实体锚点
+    assert_eq!(pack.entities.len(), 1);
+    assert_eq!(pack.entities[0].canonical_name, "鹅厂");
+
+    let _ = obs;
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
 }

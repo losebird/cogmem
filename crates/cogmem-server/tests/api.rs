@@ -330,3 +330,108 @@ async fn fs_cat_escapes_html_and_clamps_lines() {
     assert!(content.contains("&lt;script&gt;"));
     std::fs::remove_dir_all(&env.dir).ok();
 }
+#[tokio::test]
+async fn ontology_sync_scope_and_flow() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    let body = json!({
+        "workspace_id": "ws-api",
+        "system_id": "crm",
+        "objects": [{"name": "customer", "primary_key": "id",
+                     "fields": [{"name": "tax_id", "type": "string"}]}],
+        "links": [],
+        "actions": [{"object": "customer", "name": "merge", "risk_level": "high",
+                     "input_schema": {"required": ["tax_id"]}}]
+    });
+
+    // agent token → 403（sync 是 admin 档）
+    let r1 = app.clone().oneshot(req("POST", "/v1/ontology/sync", Some(agent), None, Some(body.clone()))).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+
+    // admin → 200，对象与动作落库
+    let r2 = app.clone().oneshot(req("POST", "/v1/ontology/sync", Some(admin), None, Some(body))).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let v = body_json(r2).await;
+    assert_eq!(v["objects_created"], 1);
+    assert_eq!(v["actions_upserted"], 1);
+
+    // inspect（read_only 档）能看到对象
+    let r3 = app.oneshot(req("GET", "/v1/ontology/inspect?workspace_id=ws-api&system_id=crm", Some(env.state.tokens.read_only_token()), None, None)).await.unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let v3 = body_json(r3).await;
+    assert_eq!(v3["objects"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn cognition_endpoints_scopes() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let ro = env.state.tokens.read_only_token();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    // precheck：agent 档可用
+    let precheck_body = json!({
+        "workspace_id": "ws-api", "caller_id": "c1", "session_id": "s1",
+        "object_id": "obj_x", "action_id": null, "params": {}, "risk_level": "high"
+    });
+    let r1 = app.clone().oneshot(req("POST", "/v1/cognition/precheck", Some(agent), None, Some(precheck_body.clone()))).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let v1 = body_json(r1).await;
+    assert!(v1["mode"].is_string());
+    assert!(v1["confidence"].is_number());
+
+    // precheck：read_only → 403
+    let r2 = app.clone().oneshot(req("POST", "/v1/cognition/precheck", Some(ro), None, Some(precheck_body))).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+
+    // pending：agent 档，caller 隔离
+    let r3 = app.clone().oneshot(req("GET", "/v1/cognition/pending?workspace_id=ws-api&caller_id=c1&session_id=s1", Some(agent), None, None)).await.unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert!(body_json(r3).await["pending"].as_array().unwrap().is_empty());
+
+    // resolve：agent → 403（admin 档）；不存在的 id → 404
+    let r4 = app.clone().oneshot(req(
+        "POST", "/v1/cognition/interventions/imp_nope/resolve", Some(agent), None,
+        Some(json!({"resolution": {"pick": "abort"}, "idempotency_key": "k1"})),
+    )).await.unwrap();
+    assert_eq!(r4.status(), StatusCode::FORBIDDEN);
+
+    let r5 = app.oneshot(req(
+        "POST", "/v1/cognition/interventions/imp_nope/resolve", Some(admin), None,
+        Some(json!({"resolution": {"pick": "abort"}, "idempotency_key": "k1"})),
+    )).await.unwrap();
+    assert_eq!(r5.status(), StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn context_pack_and_skill_match_scopes() {
+    let env = test_env();
+    let ro = env.state.tokens.read_only_token();
+    let agent = env.state.tokens.agent_standard_token();
+    let app = router(env.state.clone());
+
+    // context-pack：read_only 档
+    let r1 = app.clone().oneshot(req(
+        "POST", "/v1/cognition/context-pack", Some(ro), None,
+        Some(json!({"workspace_id": "ws-api", "query": "红线"})),
+    )).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let v1 = body_json(r1).await;
+    assert_eq!(v1["mode"], "ready");
+    assert!(v1["fence"]["read_budget_bytes"] == 24576);
+
+    // skill-match：agent 档；空库 → breakdown（无候选）
+    let r2 = app.oneshot(req(
+        "POST", "/v1/cognition/skill-match", Some(agent), None,
+        Some(json!({"workspace_id": "ws-api", "query": "发送日报"})),
+    )).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(body_json(r2).await["mode"], "breakdown");
+    std::fs::remove_dir_all(&env.dir).ok();
+}

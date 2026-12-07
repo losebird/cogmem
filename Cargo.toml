@@ -43,5 +43,5 @@ anyhow = "1"
 
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat" # issue: CI 体积门禁——rig-core+reqwest 链接后 thin 在 Linux 上越线 50MiB
 codegen-units = 1

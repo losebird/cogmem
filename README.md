@@ -27,7 +27,10 @@ axum REST + rust-embed 控制台。设计文档见
 ```bash
 # Windows x86_64-pc-windows-gnu 需完整 MinGW-w64（C:\mingw64）在 PATH
 cargo build --release          # 产出 target/release/cogmem.exe（<50MB）+ cogmem-cli.exe
-cargo test --workspace         # 113 项测试（单元 + 黄金验收 + API + CLI）
+cargo test --workspace         # 137 项测试（单元 + 黄金验收 + API + CLI）
+
+# 控制台前端（改动 packages/ui-kit 后需重新构建再 cargo build，产物焊入二进制）
+cd packages/ui-kit && npm install && npm run build
 
 cogmem --port 0                # 守护进程：127.0.0.1 + 动态端口，runtime.json 落盘
 cogmem-cli status              # 运行状态（token 脱敏）
@@ -35,11 +38,12 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 ```
 
 数据目录 `~/.cogmem`（`COGMEM_HOME` 可覆盖）。`tokens.json` 三档令牌、`runtime.json`
-运行发现、`/ui` 内置控制台（指标/检索/记忆/提案批准/中断队列/因果切片/静音治理）。
+运行发现、`/ui` 内置控制台（React 六模块：上下文胶囊/中断卡片/行动建议/
+批量审阅/工作区/技能与设置；数据一律走 `/v1` 鉴权 API）。
 
 ## 路线图状态
 
-四阶段串行验收（SPEC §6）**已全部完成**，黄金测试 113 项全绿：
+四阶段串行验收（SPEC §6）**已全部完成**，测试 137 项全绿：
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -54,7 +58,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 |---|---|---|
 | ~~#1~~ | ~~rmcp MCP Server（§4.2 MCP Tools）~~ | ✅ 已交付（`cogmem --mcp` stdio，11 工具，agent_standard 面） |
 | ~~#2~~ | ~~SSE 事件流（cognition.mode 等 + since 回放）~~ | ✅ 已交付（`/v1/events` SSE + `/v1/events/poll` 游标回放） |
-| [#3](https://github.com/losebird/cogmem/issues/3) | packages/ui-kit React 六大模块 | 当前为内嵌 vanilla 控制台 |
+| ~~#3~~ | ~~packages/ui-kit React 六大模块~~ | ✅ 已交付（`packages/ui-kit`，构建产物焊入二进制 `/ui`；含技能目录 `/v1/skills`） |
 | [#4](https://github.com/losebird/cogmem/issues/4) | rig-core 双模型路由 + LLM Critic + fastembed 重排 | windows-gnu 无 ONNX 产物 |
 | ~~#5~~ | ~~文档摄取 /v1/ingest/document~~ | ✅ 已交付（md/txt/docx/xlsx，untrusted_corpus 强制标） |
 | ~~#6~~ | ~~批审中心后端（alias/link/entity_merge + Digest）~~ | ✅ 已交付（digest + batch 幂等；auto_rule 需 LLM 辅助仍开放） |

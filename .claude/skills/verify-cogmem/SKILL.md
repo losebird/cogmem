@@ -97,8 +97,18 @@ curl -s -G "$A/v1/search" -H "authorization: Bearer $TOKEN" \
 鉴权是 `authorization: Bearer <token>`。三档能力令牌 `read_only < agent_standard < admin`；
 `runtime.json` 里的 `auth_token` 是 admin，能打到全部路由（含 `/v1/redact/*`、
 `/v1/proposals/*/approve`、`/v1/sleep/run`）。要证明**权限降级**正确，得另取低档令牌——
-它们由 `TokenSet::load_or_create` 写在 `$VHOME/tokens.json`，读 `read_only_token` /
-`agent_standard_token` 字段。
+`$VHOME/tokens.json` 是**扁平**结构，键就是档位名、值就是令牌字符串：
+
+```json
+{"admin":"cgm_…","agent_standard":"cgm_…","read_only":"cgm_…"}
+```
+
+```bash
+AGENT=$(python -c "import json;print(json.load(open('$VHOME/tokens.json'))['agent_standard'])")
+```
+
+没有 `.token` 子字段，也没有 `read_only_token` 这种命名。取错会得到空串，
+发出去的请求变成"无令牌" → **401 而不是 403**，看起来像权限测试通过其实根本没测到。
 
 Origin 白名单：写请求带非白名单 `origin` 头会被拒（防 DNS rebinding）。用 curl 默认不发
 `origin`，这是正常路径。

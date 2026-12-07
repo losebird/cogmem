@@ -15,7 +15,7 @@
   报错/纠偏 → `learn_semantic`；数值微调（≤10%）默认不学成规则。
 - `MEM-4` 写前脱敏：命中密钥形态的内容时 `redacted: true` + `redaction_hits`。
 - `MEM-5` 静音：`POST /v1/memories/{id}/mute` 后该记忆从检索消失，可逆。
-- `MEM-6` 持久性：重开实例后仍可检索（证明落盘，不只是进程内缓存）。
+- `MEM-6` 持久性：重开实例后仍可检索（证明落盘，不只是进程内缓存）。**未实测**。
 
 ## How to get to it (user POV)
 
@@ -60,7 +60,7 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
   （如 `actual_outcome` 与 `expected_outcome` 相矛盾，或 `event_type: "tool_result"`
   配错误信息），不要靠调 `surprise_score` 凑数字。
 
-- **确认落盘（MEM-6）** — 跑完 Cleanup 后用同一 `--home` 重开，再 search 一次：
+- **确认落盘（MEM-6，未实测）** — 跑完 Cleanup 后用同一 `--home` 重开，再 search 一次：
 
   ```bash
   ./target/release/cogmem.exe --home "$VHOME" --port 0 &

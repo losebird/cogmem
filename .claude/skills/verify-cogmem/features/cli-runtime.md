@@ -4,8 +4,9 @@
 超时时，`recall` 必须在时限内回落到本地缓存的 `today.md`，**永不阻塞宿主**。这条路径
 证明发现机制与"底座挂了也不能拖死 agent"的承诺。
 
-`status` 与 `recall` 的 live 路径已于 2026-12-07 实测（见
-`.verify-evidence/2026-12-07-observe-ryow.md` 第 5 节）；**降级路径尚未实测**。
+**本功能已于 2026-12-07 端到端实测跑通**（CLI-2/3/4 全部验证，含降级路径），
+证据见 `.verify-evidence/2026-12-07-observe-ryow.md` 第 5 节与
+`.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。**CLI-5（llm-setup）未实测。**
 
 ## Sub-features
 
@@ -13,6 +14,7 @@
 - `CLI-2` 状态发现：`cogmem-cli status` 读 `runtime.json` + 端口探活，token 脱敏。
 - `CLI-3` live 召回：`cogmem-cli recall` 经 `/v1/fs/cat` 取 `working/today.md`。
 - `CLI-4` **降级召回**：守护进程不可用/超时 → 回落 `$HOME/cache/today.md`，恒不失败。
+  已实测：杀进程后 1 秒内返回缓存、exit 0（上限 2000ms）。
 - `CLI-5` 凭据写入：`cogmem-cli llm-setup`，key 从 stdin 读，0600 落盘，绝不回显。
 
 ## How to get to it (user POV)
@@ -42,7 +44,9 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例；`$VHOME` 是本次�
   ./target/release/cogmem-cli.exe --home "$VHOME" recall
   ```
 
-  可观察结果：取到 today.md 内容。退出码 0。
+  可观察结果（实测）：`[cogmem live] today.md:` + 完整 today.md 内容，退出码 0。
+  **并写出缓存** `$VHOME/cache/today.md`（`cogmem-cli/src/main.rs:213`）——
+  这是下一条降级测试的前提，**必须先跑 live 再跑降级**，否则无缓存可回落。
 
 - **降级召回（CLI-4）** — 先停掉实例，再 recall：
 
@@ -53,14 +57,28 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例；`$VHOME` 是本次�
   ./target/release/cogmem-cli.exe --home "$VHOME" recall
   ```
 
-  可观察结果：**在超时内返回缓存内容，退出码 0**。不报错、不挂起、不非零退出。
+  可观察结果（实测）：
+
+      [cogmem degraded → today.md 缓存]（2000ms 内降级）:
+      # 今日工作记忆 …
+
+  **exit=0，实测耗时 1s**，远低于 2000ms 上限。不报错、不挂起、不非零退出。
   这条是 Phase 4 的验收门禁，也是本功能最值得证明的一条。
 
   注意 `runtime.json` 仍在（进程被强杀不会清它），CLI 靠端口探活失败判定不可用。
 
+- **过期登记实证（CLI-2 的边界）** — 杀完进程后再 `status`：
+
+  ```bash
+  ./target/release/cogmem-cli.exe --home "$VHOME" status
+  ```
+
+  可观察结果（实测）：仍显示**已死进程的 pid**（如 `pid: 30104`），但 `port_alive: false`。
+  这证明 `runtime.json` 的 pid 字段不可信——判活只看 `port_alive`。
+
 - **无 runtime.json 的降级（CLI-4 的极端情形）** — 删掉整个 `$VHOME` 再 recall：
   可观察结果：仍退出 0（回落到无缓存的空结果），**不阻塞**。
-  单测 `recall_degrades_without_runtime_json` 覆盖了这条，但真实二进制上值得再跑一次。
+  单测 `recall_degrades_without_runtime_json` 覆盖了这条，但**真实二进制上未实测**。
 
 - **凭据写入（CLI-5）**：
 
@@ -93,4 +111,7 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例；`$VHOME` 是本次�
   `CommandLine` 含 `--mcp` 且 `netstat -ano` 里查不到它的监听端口 → 是 stdio MCP，留下。
   同理，**按进程名清理（`taskkill -im cogmem.exe`）会连带打死宿主的 MCP 会话**，
   这是 SKILL.md「Cleanup」那条禁令最现实的触发场景。
-- 降级路径未实测——跑通前不要把上面的可观察结果当已验证事实。
+- **`status` 的 pid 字段不可信**，强杀后仍指向死进程。判活只看 `port_alive`。
+  清理前要用 `Get-CimInstance` 确认进程真在，别对着已死的 pid 反复 taskkill。
+- **降级测试依赖 live 先跑过**：缓存是 live 成功时才写的。没跑过 live 就杀进程，
+  回落的是空缓存，证明不了内容正确。

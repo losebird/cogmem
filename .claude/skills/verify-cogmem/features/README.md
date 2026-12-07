@@ -43,13 +43,17 @@
 
 ## 功能索引
 
-| ID | 功能 | 文件 |
-|---|---|---|
-| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) |
-| ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) |
-| PRE | 行动预检与 Impasse 仲裁 | [precheck-impasse.md](precheck-impasse.md) |
-| CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) |
-| UI | `/ui` 控制台 | [console-ui.md](console-ui.md) |
+| ID | 功能 | 文件 | 实测状态 |
+|---|---|---|---|
+| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性未测） |
+| ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（ONT-5 仅空路径） |
+| PRE | 行动预检与 Impasse 仲裁 | [precheck-impasse.md](precheck-impasse.md) | 已跑通（PRE-1~7） |
+| CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级） |
+| UI | `/ui` 控制台 | [console-ui.md](console-ui.md) | 外壳已跑通，带数据渲染未测 |
 
-后四个文件尚未逐条实测跑通（本次只端到端验证了 MEM）。它们的配方取自源码里真实的请求
-结构，但**第一次驱动某个未验证功能时，先确认它真的能跑通，再把结论写回本文件**。
+全部五个功能于 2026-12-07 在隔离 `--home` 上实测，证据见
+`.verify-evidence/2026-12-07-observe-ryow.md` 与
+`.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。
+
+**仍未覆盖的**（别当成已验证）：MEM-6 持久性（重开实例后仍可检索）、ONT-5 非空提案、
+UI 带令牌的数据渲染。各功能文件的 Gotchas 里标了对应条目。

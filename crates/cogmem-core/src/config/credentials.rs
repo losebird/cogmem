@@ -15,7 +15,7 @@ pub const DEFAULT_SYNTHESIS_MODEL: &str = "deepseek-v4-pro";
 
 #[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Credentials {
-    /// 目前仅支持 "deepseek"（OpenAI 兼容方言，rig-core 一等公民）。
+    /// "deepseek"（OpenAI 兼容方言）或 "anthropic"（Messages 方言），均为 rig-core 一等公民。
     pub provider: String,
     /// API key：内存中 ZeroizeOnDrop 清零，绝不落日志/导出。
     pub api_key: String,
@@ -26,6 +26,12 @@ pub struct Credentials {
     /// ContextPack LLM 重排开关（默认关：重排增加秒级延迟）。
     #[serde(default)]
     pub rerank: bool,
+    /// 自定义 API 根（网关/代理；缺省用方言默认，anthropic 还认 ANTHROPIC_BASE_URL）。
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// anthropic 专用：`Authorization: Bearer` 认证（AUTH_TOKEN 型网关）而非 `x-api-key`。
+    #[serde(default)]
+    pub bearer_auth: bool,
 }
 
 impl Credentials {
@@ -54,9 +60,9 @@ impl Credentials {
 
     /// 校验并给出可读错误（provider 支持面）。
     pub fn validated(&self) -> Result<&Self> {
-        if self.provider != "deepseek" {
+        if self.provider != "deepseek" && self.provider != "anthropic" {
             return Err(CogMemError::Invalid(format!(
-                "unsupported llm provider: {} (only deepseek)",
+                "unsupported llm provider: {} (deepseek | anthropic)",
                 self.provider
             )));
         }
@@ -78,6 +84,8 @@ mod tests {
             reflex_model: DEFAULT_REFLEX_MODEL.into(),
             synthesis_model: DEFAULT_SYNTHESIS_MODEL.into(),
             rerank: false,
+            base_url: None,
+            bearer_auth: false,
         }
     }
 
@@ -107,6 +115,8 @@ mod tests {
     #[test]
     fn validation_rejects_bad_provider_and_key() {
         let mut c = sample();
+        assert!(c.validated().is_ok());
+        c.provider = "anthropic".into();
         assert!(c.validated().is_ok());
         c.provider = "openai".into();
         assert!(c.validated().is_err());

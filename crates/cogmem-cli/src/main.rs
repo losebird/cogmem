@@ -45,8 +45,11 @@ enum Cmd {
         #[arg(long, default_value = "default")]
         workspace: String,
     },
-    /// 写入 LLM 凭据（DeepSeek 双路由）：key 从 stdin 读入，绝不回显、绝不入日志
+    /// 写入 LLM 凭据（双路由）：key 从 stdin 读入，绝不回显、绝不入日志
     LlmSetup {
+        /// 供应商：deepseek | anthropic
+        #[arg(long, default_value = "deepseek")]
+        provider: String,
         /// reflex 轻量模型（Critic/重排等高频任务）
         #[arg(long, default_value = "deepseek-flash")]
         reflex_model: String,
@@ -56,6 +59,12 @@ enum Cmd {
         /// 开启 ContextPack LLM 重排（增加秒级延迟，默认关）
         #[arg(long)]
         rerank: bool,
+        /// 自定义 API 根（网关/代理）
+        #[arg(long)]
+        base_url: Option<String>,
+        /// anthropic：Bearer 认证（AUTH_TOKEN 型网关）而非 x-api-key
+        #[arg(long)]
+        bearer: bool,
     },
 }
 
@@ -276,12 +285,15 @@ fn main() -> Result<()> {
             workspace,
         } => run_recall(&home, timeout_ms, &workspace),
         Cmd::LlmSetup {
+            provider,
             reflex_model,
             synthesis_model,
             rerank,
+            base_url,
+            bearer,
         } => {
             use std::io::{BufRead, Write as _};
-            print!("DeepSeek API key（不回显；写入 0600 credentials.json）: ");
+            print!("API key（不回显；写入 0600 credentials.json）: ");
             std::io::stdout().flush().ok();
             let mut key = String::new();
             std::io::stdin().lock().read_line(&mut key)?;
@@ -289,13 +301,18 @@ fn main() -> Result<()> {
             if key.is_empty() {
                 anyhow::bail!("API key 为空，未写入");
             }
+            if provider != "deepseek" && provider != "anthropic" {
+                anyhow::bail!("不支持的 provider: {provider}（deepseek | anthropic）");
+            }
             // 与 cogmem-core Credentials 同构（CLI 保持轻依赖，不链核心引擎）
             let doc = serde_json::json!({
-                "provider": "deepseek",
+                "provider": provider,
                 "api_key": key,
                 "reflex_model": reflex_model,
                 "synthesis_model": synthesis_model,
                 "rerank": rerank,
+                "base_url": base_url,
+                "bearer_auth": bearer,
             });
             let path = home.join("credentials.json");
             std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
@@ -305,11 +322,8 @@ fn main() -> Result<()> {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
             }
             println!(
-                "已写入 {}（provider=deepseek reflex={} synthesis={} rerank={}）",
+                "已写入 {}（provider={provider} reflex={reflex_model} synthesis={synthesis_model} rerank={rerank} bearer={bearer}）",
                 path.display(),
-                reflex_model,
-                synthesis_model,
-                rerank
             );
             println!("重启 cogmem 守护进程后生效；key 不进日志、不进 /v1/export。");
             Ok(())

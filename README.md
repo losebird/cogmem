@@ -35,6 +35,10 @@ cd packages/ui-kit && npm install && npm run build
 # OTel 追踪导出（可选，默认关）：启用后设 COGMEM_OTLP_ENDPOINT 即导出 observe/search/precheck span
 cargo build --release --features otlp
 
+# LLM 增强路径（可选，Zero-LLM 铁律 8）：凭据缺失时全部功能照常降级
+cogmem-cli llm-setup --provider deepseek            # key 从 stdin 读入，0600 落盘，绝不回显
+cogmem-cli llm-setup --provider anthropic --bearer  # 网关型（AUTH_TOKEN/Bearer）认证
+
 cogmem --port 0                # 守护进程：127.0.0.1 + 动态端口，runtime.json 落盘
 cogmem-cli status              # 运行状态（token 脱敏）
 cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降级 today.md 缓存
@@ -62,7 +66,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 | ~~#1~~ | ~~rmcp MCP Server（§4.2 MCP Tools）~~ | ✅ 已交付（`cogmem --mcp` stdio，11 工具，agent_standard 面） |
 | ~~#2~~ | ~~SSE 事件流（cognition.mode 等 + since 回放）~~ | ✅ 已交付（`/v1/events` SSE + `/v1/events/poll` 游标回放） |
 | ~~#3~~ | ~~packages/ui-kit React 六大模块~~ | ✅ 已交付（`packages/ui-kit`，构建产物焊入二进制 `/ui`；含技能目录 `/v1/skills`） |
-| [#4](https://github.com/losebird/cogmem/issues/4) | rig-core 双模型路由 + LLM Critic + fastembed 重排 | windows-gnu 无 ONNX 产物 |
+| ~~#4~~ | ~~rig-core 双模型路由 + LLM Critic + 重排~~ | ✅ 已交付（DeepSeek/Anthropic 双方言；Critic 注记 + LLM 重排；fastembed 仍留 `local-embed` feature 待 MSVC/Linux/macOS） |
 | ~~#5~~ | ~~文档摄取 /v1/ingest/document~~ | ✅ 已交付（md/txt/docx/xlsx，untrusted_corpus 强制标） |
 | ~~#6~~ | ~~批审中心后端（alias/link/entity_merge + Digest）~~ | ✅ 已交付（digest + batch 幂等；auto_rule 需 LLM 辅助仍开放） |
 | ~~#7~~ | ~~memory_bridges 跨区桥接~~ | ✅ 已交付（`/v1/bridges` CRUD + 桥接感知检索/ContextPack，via_bridge 归因） |

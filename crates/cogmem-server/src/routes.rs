@@ -310,6 +310,9 @@ async fn cognition_precheck(
     // 事件发布键（req 稍后 move 进阻塞任务，先取出）
     let (ev_ws, ev_caller, ev_session) =
         (req.workspace_id.clone(), req.caller_id.clone(), req.session_id.clone());
+    let mut g = crate::telemetry::start("cogmem.precheck");
+    g.attr("workspace_id", ev_ws.clone());
+    g.attr("caller_id", ev_caller.clone());
     // precheck 可能持久化 Impasse → 必须经写者 Actor（单写者铁律）
     let t0 = std::time::Instant::now();
     let fut = tokio::task::spawn_blocking(move || {
@@ -331,6 +334,7 @@ async fn cognition_precheck(
             }
             // SSE：cognition.mode +（如熔断）cognition.intervention created
             let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            g.attr("mode", mode.clone());
             let confidence = v.get("confidence").and_then(|x| x.as_f64()).unwrap_or(0.0);
             state.events.publish(CogEvent::CognitionMode {
                 workspace_id: ev_ws.clone(),
@@ -350,8 +354,15 @@ async fn cognition_precheck(
             }
             (StatusCode::OK, Json(v)).into_response()
         }
-        Ok(Err(e)) => err(e),
-        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+        Ok(Err(e)) => {
+            g.error(e.to_string());
+            err(e)
+        }
+        Err(join) => {
+            let msg = format!("task join failed: {join}");
+            g.error(msg.clone());
+            err(CogMemError::Invalid(msg))
+        }
     }
 }
 
@@ -478,9 +489,12 @@ async fn health(State(state): State<AppState>) -> Response {
 async fn observe(State(state): State<AppState>, Json(req): Json<ObserveRequest>) -> Response {
     // 前台会话心跳：睡眠巩固立即让路（SPEC §3.4）
     state.sleep_gate.note_activity();
+    let mut g = crate::telemetry::start("cogmem.observe");
+    g.attr("workspace_id", req.workspace_id.clone());
     let engine = state.engine.clone();
     match tokio::task::spawn_blocking(move || engine.writer().observe(req)).await {
         Ok(Ok(result)) => {
+            g.attr("gate_decision", result.gate.decision.clone());
             let m = &state.metrics;
             m.observe_total.fetch_add(1, Ordering::Relaxed);
             // 双门控决策计数（surprise_pass_rate 口径见 state::Metrics）
@@ -492,8 +506,15 @@ async fn observe(State(state): State<AppState>, Json(req): Json<ObserveRequest>)
             };
             (StatusCode::OK, Json(serde_json::to_value(&result).unwrap())).into_response()
         }
-        Ok(Err(e)) => err(e),
-        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+        Ok(Err(e)) => {
+            g.error(e.to_string());
+            err(e)
+        }
+        Err(join) => {
+            let msg = format!("task join failed: {join}");
+            g.error(msg.clone());
+            err(CogMemError::Invalid(msg))
+        }
     }
 }
 
@@ -636,6 +657,8 @@ struct SearchQuery {
 async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
     let engine = state.engine.clone();
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let mut g = crate::telemetry::start("cogmem.search");
+    g.attr("workspace_id", ws.clone());
     let query = q.q;
     let limit = q.limit;
     let t0 = std::time::Instant::now();
@@ -646,6 +669,7 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     });
     match fut.await {
         Ok(Ok(hits)) => {
+            g.attr("hits", hits.len().to_string());
             state.metrics.searches.fetch_add(1, Ordering::Relaxed);
             state
                 .metrics
@@ -653,8 +677,15 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
                 .record(t0.elapsed().as_millis() as u64);
             (StatusCode::OK, Json(json!({ "hits": hits }))).into_response()
         }
-        Ok(Err(e)) => err(e),
-        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+        Ok(Err(e)) => {
+            g.error(e.to_string());
+            err(e)
+        }
+        Err(join) => {
+            let msg = format!("task join failed: {join}");
+            g.error(msg.clone());
+            err(CogMemError::Invalid(msg))
+        }
     }
 }
 

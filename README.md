@@ -32,6 +32,9 @@ cargo test --workspace         # 137 项测试（单元 + 黄金验收 + API + C
 # 控制台前端（改动 packages/ui-kit 后需重新构建再 cargo build，产物焊入二进制）
 cd packages/ui-kit && npm install && npm run build
 
+# OTel 追踪导出（可选，默认关）：启用后设 COGMEM_OTLP_ENDPOINT 即导出 observe/search/precheck span
+cargo build --release --features otlp
+
 cogmem --port 0                # 守护进程：127.0.0.1 + 动态端口，runtime.json 落盘
 cogmem-cli status              # 运行状态（token 脱敏）
 cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降级 today.md 缓存
@@ -63,7 +66,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 | ~~#5~~ | ~~文档摄取 /v1/ingest/document~~ | ✅ 已交付（md/txt/docx/xlsx，untrusted_corpus 强制标） |
 | ~~#6~~ | ~~批审中心后端（alias/link/entity_merge + Digest）~~ | ✅ 已交付（digest + batch 幂等；auto_rule 需 LLM 辅助仍开放） |
 | ~~#7~~ | ~~memory_bridges 跨区桥接~~ | ✅ 已交付（`/v1/bridges` CRUD + 桥接感知检索/ContextPack，via_bridge 归因） |
-| [#9](https://github.com/losebird/cogmem/issues/9) | OpenTelemetry 导出 | 需新增 opentelemetry-otlp+tonic 依赖，待权衡 |
+| ~~#9~~ | ~~OpenTelemetry 导出~~ | ✅ 已交付（optional feature `otlp` 默认关，零体积影响；启用走 OTLP HTTP protobuf 无 tonic，+8.3MB） |
 | [#8](https://github.com/losebird/cogmem/issues/8) | fde-x-desktop 适配器 + Mac/Win 交叉打包 | 需对应环境 |
 
 ## 铁律（不可妥协项）

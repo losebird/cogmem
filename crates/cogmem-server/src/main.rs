@@ -45,6 +45,10 @@ async fn main() -> AnResult<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    // OTel 追踪导出（issue #9）：feature `otlp` + COGMEM_OTLP_ENDPOINT 双开关，
+    // 未启用时为零成本 no-op
+    let telemetry = cogmem_server::telemetry::init();
+
     let args = Args::parse();
     let home = match args.home {
         Some(h) => h,
@@ -62,6 +66,9 @@ async fn main() -> AnResult<()> {
             .await
             .context("mcp stdio server")?;
         state.engine.writer().shutdown();
+        if let Some(t) = telemetry {
+            t.shutdown();
+        }
         tracing::info!("cogmem mcp stopped");
         return Ok(());
     }
@@ -94,6 +101,9 @@ async fn main() -> AnResult<()> {
     cancel.cancel();
     state.engine.writer().shutdown();
     remove_pid(&home);
+    if let Some(t) = telemetry {
+        t.shutdown(); // flush OTLP 批量队列
+    }
     tracing::info!("cogmem stopped");
     Ok(())
 }

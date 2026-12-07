@@ -39,13 +39,8 @@ impl Engine {
             conn.execute_batch(MIGRATIONS)?;
         }
 
-        let writer = spawn_writer(db_path.clone(), artifacts_dir.clone())?;
-
-        // 首启或索引缺失时重建 FTS（rebuild 幂等）。
-        {
-            let conn = open_readonly_view(&db_path)?;
-            super::backup::rebuild(&conn)?;
-        }
+        // 写者 Actor 负责：打开 HawDB 投影（best-effort）+ 版本守卫重建
+        let writer = spawn_writer(db_path.clone(), artifacts_dir.clone(), Some(home.join("hawdb")))?;
 
         Ok(Engine {
             home,
@@ -74,6 +69,26 @@ impl Engine {
     /// 只读视图连接（WAL 下与写者并发安全）。RYOW：直读真相源。
     pub fn read_conn(&self) -> Result<Connection> {
         open_readonly_view(&self.db_path)
+    }
+
+    /// OKF 灾备恢复（经写者 Actor；恢复后全量重建投影）。
+    pub fn restore(&self, package: &[u8], passphrase: &str) -> Result<super::okf::ImportReport> {
+        self.writer.restore(package.to_vec(), passphrase)
+    }
+
+    /// 导出 OKF 灾备包（读路径，不需要 Actor）。
+    pub fn export_package(
+        &self,
+        workspace_id: &str,
+        opts: &super::okf::ExportOptions,
+    ) -> Result<super::okf::OkfManifest> {
+        let conn = self.read_conn()?;
+        super::okf::export_package(&conn, workspace_id, &self.artifacts_dir, opts)
+    }
+
+    /// 投影引擎状态（版本守卫视图）。
+    pub fn projection_status(&self) -> Result<super::projection::ProjectionStatus> {
+        self.writer.projection_status()
     }
 
     /// 默认工作区标识（单用户本机底座）。

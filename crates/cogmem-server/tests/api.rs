@@ -190,6 +190,126 @@ async fn localhost_origin_is_allowed() {
 }
 
 #[tokio::test]
+async fn export_requires_admin_and_passphrase() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    // agent token → 403
+    let r1 = app.clone().oneshot(req("GET", "/v1/export", Some(agent), None, None)).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+
+    // admin 无口令 → 400
+    let r2 = app.clone().oneshot(req("GET", "/v1/export", Some(admin), None, None)).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+
+    // admin + 口令 → 200 octet-stream，魔数正确
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/export?traces=1")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("x-cogmem-passphrase", "smoke-pass")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.starts_with(b"COKF1\n"), "encrypted package magic");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn restore_roundtrip_via_api() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    // 种子数据
+    app.clone().oneshot(req(
+        "PUT", "/v1/working-memory", Some(admin), None,
+        Some(json!({"human_pinned_md": "灾备置顶", "expected_revision": 1})),
+    )).await.unwrap();
+
+    // 明文导出（开放可读）→ 取 manifest
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/export?plain=1")
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // 注：app 在此仍可用（上方为 clone）
+    assert_eq!(resp.status(), StatusCode::OK);
+    let manifest: Value = body_json(resp).await;
+    assert_eq!(manifest["format"], "cogmem-okf");
+
+    // 重新加密后走 restore API（模拟换机恢复）
+    let pkg = cogmem_core::store::okf::encrypt_package(
+        &serde_json::from_value::<cogmem_core::store::okf::OkfManifest>(manifest.clone()).unwrap(),
+        "api-pass",
+    )
+    .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/restore")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("x-cogmem-passphrase", "api-pass")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(pkg))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let report = body_json(resp).await;
+    assert!(report["artifacts_restored"].is_number());
+
+    // 恢复后数据仍在（working memory 置顶区）
+    let resp = app.oneshot(req(
+        "GET", "/v1/working-memory", Some(admin), None, None,
+    )).await.unwrap();
+    let wm = body_json(resp).await;
+    assert_eq!(wm["human_pinned_md"], "灾备置顶");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
+async fn projection_status_reports_dual_engines() {
+    let env = test_env();
+    let ro = env.state.tokens.read_only_token();
+    let resp = router(env.state.clone())
+        .oneshot(req("GET", "/v1/projection/status", Some(ro), None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    let names: Vec<String> = v["projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"fts5".to_string()));
+    assert!(names.contains(&"hawdb".to_string()), "hawdb must mount: {names:?}");
+    assert!(v["projections"].as_array().unwrap().iter().all(|p| p["up_to_date"] == true));
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
 async fn fs_cat_escapes_html_and_clamps_lines() {
     let env = test_env();
     let admin = env.state.tokens.admin_token();

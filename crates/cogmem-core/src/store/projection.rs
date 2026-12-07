@@ -1,1 +1,525 @@
-//! TODO: 按 SPEC §3 实现 `store/projection` 模块。
+//! 投影引擎（SPEC §1.1 `ProjectionEngine` trait、§0.2 铁律 6 RYOW、§3.1.3 Projection Outbox）。
+//!
+//! - 真相源（SQLite）写入提交后，**同一写者线程内同步**把变更刷进所有投影
+//!   （Outbox 语义：事务内收集、commit 后立即 drain），保证 RYOW——
+//!   前台"刚批准即刻搜到"；
+//! - 版本守卫：每个投影携带 `schema_version`，低于当前版本时强制 `rebuild_from_truth`；
+//! - 一键重建：`rebuild_from_truth` 从真相源全量重投，幂等。
+//!
+//! Phase 1 投影实现：
+//! - [`FtsProjection`]：FTS5 BM25 检索索引（Zero-LLM 降级路径）；
+//! - [`hawdb`]：HawDB 图投影（semantic_units 节点 + cognitive_edges 边 + 版本守卫元节点），
+//!   Phase 2 ContextPack 图锚点查询的基础。
+
+use rusqlite::{Connection, params};
+use serde::Serialize;
+
+use crate::error::Result;
+
+/// 投影 schema 版本：任何投影结构变更 +1；低于它的投影强制重建。
+pub const PROJECTION_SCHEMA_VERSION: u64 = 1;
+
+/// 投影变更事件（写者事务内收集，commit 后同步 drain 到各投影）。
+#[derive(Debug, Clone)]
+pub enum ProjectionEvent {
+    SemanticUpsert {
+        workspace_id: String,
+        id: String,
+        gist: String,
+        delta: String,
+        labels_json: String,
+    },
+    SemanticRemove {
+        workspace_id: String,
+        id: String,
+    },
+    TraceUpsert {
+        workspace_id: String,
+        id: String,
+        content: String,
+    },
+    TraceRemove {
+        workspace_id: String,
+        id: String,
+    },
+}
+
+/// 投影引擎契约。实现必须 `Send`（由写者 Actor 独占持有）。
+pub trait ProjectionEngine: Send {
+    fn name(&self) -> &'static str;
+    /// 当前 schema 版本（版本守卫依据）。
+    fn version(&self) -> u64;
+    /// 应用单个增量事件。`conn` 为写者独占的 SQLite 写连接
+    /// （FTS 投影需要；图投影可忽略）。RYOW：commit 后同步调用。
+    fn apply(&mut self, conn: &Connection, ev: &ProjectionEvent) -> Result<()>;
+    /// 从真相源全量重建，返回新的版本号。
+    fn rebuild_from_truth(&mut self, conn: &Connection) -> Result<u64>;
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectionStatus {
+    pub schema_version: u64,
+    pub projections: Vec<ProjectionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectionInfo {
+    pub name: &'static str,
+    pub version: u64,
+    pub up_to_date: bool,
+}
+
+pub fn status_of(projections: &[&dyn ProjectionEngine]) -> ProjectionStatus {
+    ProjectionStatus {
+        schema_version: PROJECTION_SCHEMA_VERSION,
+        projections: projections
+            .iter()
+            .map(|p| ProjectionInfo {
+                name: p.name(),
+                version: p.version(),
+                up_to_date: p.version() >= PROJECTION_SCHEMA_VERSION,
+            })
+            .collect(),
+    }
+}
+
+/// 版本守卫：对低于当前 schema 版本的投影执行重建。返回重建数量。
+pub fn enforce_version_guard(
+    projections: &mut [Box<dyn ProjectionEngine>],
+    conn: &Connection,
+) -> Result<usize> {
+    let mut rebuilt = 0;
+    for p in projections.iter_mut() {
+        if p.version() < PROJECTION_SCHEMA_VERSION {
+            p.rebuild_from_truth(conn)?;
+            rebuilt += 1;
+        }
+    }
+    Ok(rebuilt)
+}
+
+// ── FTS5 投影（BM25 检索索引） ─────────────────────────────────────────
+
+pub struct FtsProjection {
+    version: u64,
+}
+
+impl FtsProjection {
+    pub fn new() -> Self {
+        Self { version: 0 }
+    }
+
+    fn upsert(
+        conn: &Connection,
+        kind: &str,
+        workspace_id: &str,
+        ref_id: &str,
+        content: &str,
+    ) -> Result<()> {
+        conn.execute(
+            "DELETE FROM search_fts WHERE kind = ?1 AND ref_id = ?2",
+            params![kind, ref_id],
+        )?;
+        conn.execute(
+            "INSERT INTO search_fts (kind, ref_id, workspace_id, content) VALUES (?1, ?2, ?3, ?4)",
+            params![kind, ref_id, workspace_id, content],
+        )?;
+        Ok(())
+    }
+
+    fn remove(conn: &Connection, kind: &str, ref_id: &str) -> Result<()> {
+        conn.execute(
+            "DELETE FROM search_fts WHERE kind = ?1 AND ref_id = ?2",
+            params![kind, ref_id],
+        )?;
+        Ok(())
+    }
+}
+
+impl Default for FtsProjection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProjectionEngine for FtsProjection {
+    fn name(&self) -> &'static str {
+        "fts5"
+    }
+
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn apply(&mut self, conn: &Connection, ev: &ProjectionEvent) -> Result<()> {
+        match ev {
+            ProjectionEvent::SemanticUpsert {
+                workspace_id,
+                id,
+                gist,
+                delta,
+                labels_json,
+            } => Self::upsert(
+                conn,
+                "semantic",
+                workspace_id,
+                id,
+                &format!("{gist} {delta} {labels_json}"),
+            ),
+            ProjectionEvent::SemanticRemove { workspace_id: _, id } => {
+                Self::remove(conn, "semantic", id)
+            }
+            ProjectionEvent::TraceUpsert {
+                workspace_id,
+                id,
+                content,
+            } => Self::upsert(conn, "trace", workspace_id, id, content),
+            ProjectionEvent::TraceRemove { workspace_id: _, id } => {
+                Self::remove(conn, "trace", id)
+            }
+        }
+    }
+
+    fn rebuild_from_truth(&mut self, conn: &Connection) -> Result<u64> {
+        super::backup::rebuild(conn)?;
+        self.version = PROJECTION_SCHEMA_VERSION;
+        Ok(self.version)
+    }
+}
+
+// ── HawDB 图投影 ───────────────────────────────────────────────────────
+
+pub mod hawdb {
+    //! HawDB 投影：semantic_units → `(:SemanticUnit)` 节点，
+    //! cognitive_edges → 边，投影版本存于 `(:ProjectionMeta)` 元节点（版本守卫）。
+    //!
+    //! 图节点仅存**结构化标识 + 净化摘要**（去除控制字符/引号，截断 120 字符）；
+    //! 全文真相始终在 SQLite（投影可丢弃重建，符合铁律 1）。
+
+    use rusqlite::Connection;
+
+    use crate::error::{CogMemError, Result};
+
+    use super::{PROJECTION_SCHEMA_VERSION, ProjectionEngine, ProjectionEvent};
+
+    pub struct HawdbProjection {
+        db: hawdb::Database,
+        version: u64,
+    }
+
+    /// Cypher 字符串字面量净化：去控制字符，转义反斜杠与单引号，截断。
+    fn sanitize(s: &str, max_chars: usize) -> String {
+        let mut out = String::with_capacity(max_chars.min(s.len()));
+        for c in s.chars() {
+            if out.chars().count() >= max_chars {
+                break;
+            }
+            match c {
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                '\n' | '\r' | '\t' => out.push(' '),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    impl HawdbProjection {
+        /// 打开 `<home>/hawdb/cogmem.hawdb`；版本低于当前 schema 时自动全量重建。
+        pub fn open(path: &std::path::Path, conn: &Connection) -> Result<Self> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut db = hawdb::Database::open(path)
+                .map_err(|e| CogMemError::Invalid(format!("hawdb open failed: {e:?}")))?;
+            let version = read_version(&mut db)?;
+            let mut p = Self { db, version };
+            if version < PROJECTION_SCHEMA_VERSION {
+                p.rebuild_from_truth(conn)?;
+            }
+            Ok(p)
+        }
+
+        /// 内存实例（测试用）。
+        pub fn open_in_memory(conn: &Connection) -> Result<Self> {
+            let mut db = hawdb::Database::new();
+            let version = read_version(&mut db)?;
+            let mut p = Self { db, version };
+            if version < PROJECTION_SCHEMA_VERSION {
+                p.rebuild_from_truth(conn)?;
+            }
+            Ok(p)
+        }
+
+        fn query(&mut self, cypher: &str) -> Result<()> {
+            self.db
+                .query(cypher)
+                .map_err(|e| CogMemError::Invalid(format!("hawdb query failed: {e:?}")))?;
+            Ok(())
+        }
+
+        /// 验证用：图内 SemanticUnit 节点计数。
+        pub fn semantic_count(&mut self) -> Result<i64> {
+            let rows = self
+                .db
+                .query("MATCH (s:SemanticUnit) RETURN count(s) AS c")
+                .map_err(|e| CogMemError::Invalid(format!("hawdb count failed: {e:?}")))?
+                .rows;
+            if rows.is_empty() {
+                return Ok(0);
+            }
+            match &rows[0]["c"] {
+                hawdb::Value::Int(v) => Ok(*v),
+                hawdb::Value::Float(f) => Ok(*f as i64),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    /// 读版本守卫元节点；不存在 → 0（触发重建）。
+    fn read_version(db: &mut hawdb::Database) -> Result<u64> {
+        let rows = db
+            .query("MATCH (m:ProjectionMeta {id: 'cogmem'}) RETURN m.version AS v")
+            .map_err(|e| CogMemError::Invalid(format!("hawdb meta read failed: {e:?}")))?
+            .rows;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        match &rows[0]["v"] {
+            hawdb::Value::Int(v) => Ok(*v as u64),
+            hawdb::Value::Float(f) => Ok(*f as u64),
+            _ => Ok(0),
+        }
+    }
+
+    fn write_version(db: &mut hawdb::Database, version: u64) -> Result<()> {
+        db.query("MATCH (m:ProjectionMeta {id: 'cogmem'}) DELETE m")
+            .map_err(|e| CogMemError::Invalid(format!("hawdb meta del failed: {e:?}")))?;
+        db.query(&format!(
+            "CREATE (:ProjectionMeta {{id: 'cogmem', version: {version}}})"
+        ))
+        .map_err(|e| CogMemError::Invalid(format!("hawdb meta write failed: {e:?}")))?;
+        Ok(())
+    }
+
+    impl ProjectionEngine for HawdbProjection {
+        fn name(&self) -> &'static str {
+            "hawdb"
+        }
+
+        fn version(&self) -> u64 {
+            self.version
+        }
+
+        fn apply(&mut self, _conn: &Connection, ev: &ProjectionEvent) -> Result<()> {
+            match ev {
+                ProjectionEvent::SemanticUpsert {
+                    workspace_id,
+                    id,
+                    gist,
+                    ..
+                } => {
+                    let g = sanitize(gist, 120);
+                    let w = sanitize(workspace_id, 64);
+                    let i = sanitize(id, 64);
+                    self.query(&format!(
+                        "MATCH (s:SemanticUnit {{id: '{i}'}}) DELETE s"
+                    ))?;
+                    self.query(&format!(
+                        "CREATE (:SemanticUnit {{id: '{i}', workspace_id: '{w}', gist: '{g}'}})"
+                    ))?;
+                }
+                ProjectionEvent::SemanticRemove { id, .. } => {
+                    let i = sanitize(id, 64);
+                    self.query(&format!("MATCH (s:SemanticUnit {{id: '{i}'}}) DELETE s"))?;
+                }
+                ProjectionEvent::TraceUpsert { .. } | ProjectionEvent::TraceRemove { .. } => {
+                    // Phase 1 图投影只承载语义节点；trace 图锚定属 Phase 2
+                }
+            }
+            Ok(())
+        }
+
+        fn rebuild_from_truth(&mut self, conn: &Connection) -> Result<u64> {
+            // 清空旧投影节点
+            self.query("MATCH (n) DETACH DELETE n")?;
+
+            // 重投 semantic_units
+            let mut stmt = conn.prepare(
+                "SELECT workspace_id, id, gist FROM semantic_units
+                 WHERE lifecycle_state IN ('active','draft') AND muted = 0",
+            )?;
+            let mut count = 0i64;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (ws, id, gist) = row?;
+                self.query(&format!(
+                    "CREATE (:SemanticUnit {{id: '{}', workspace_id: '{}', gist: '{}'}})",
+                    sanitize(&id, 64),
+                    sanitize(&ws, 64),
+                    sanitize(&gist, 120),
+                ))?;
+                count += 1;
+            }
+
+            // 重投 cognitive_edges（仅 lineage/evolves 家族，Phase 1 图遍历基础）
+            let mut stmt = conn.prepare(
+                "SELECT workspace_id, from_id, to_id, edge_family, edge_kind
+                 FROM cognitive_edges
+                 WHERE edge_family IN ('lineage','evolves')",
+            )?;
+            let edges = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in edges {
+                let (ws, from, to, family, kind) = row?;
+                let rel = match family.as_str() {
+                    "evolves" => "EVOLVES",
+                    _ => "LINEAGE",
+                };
+                self.query(&format!(
+                    "MATCH (a:SemanticUnit {{id: '{}'}}), (b:SemanticUnit {{id: '{}'}}) \
+                     CREATE (a)-[:{rel} {{kind: '{}', workspace_id: '{}'}}]->(b)",
+                    sanitize(&from, 64),
+                    sanitize(&to, 64),
+                    sanitize(&kind, 32),
+                    sanitize(&ws, 64),
+                ))?;
+            }
+
+            write_version(&mut self.db, PROJECTION_SCHEMA_VERSION)?;
+            self.version = PROJECTION_SCHEMA_VERSION;
+            let _ = count;
+            Ok(self.version)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_conn_with_schema() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn
+    }
+
+    #[test]
+    fn fts_projection_rebuild_and_incremental_apply() {
+        let conn = mem_conn_with_schema();
+        let mut p = FtsProjection::new();
+        assert_eq!(p.version(), 0);
+
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri, created_at, updated_at, last_accessed_at)
+             VALUES ('su_1', 'ws', 'fact', '初始 知识', 'x', 't', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        p.rebuild_from_truth(&conn).unwrap();
+        assert_eq!(p.version(), PROJECTION_SCHEMA_VERSION);
+
+        // 增量 upsert（RYOW：apply 后立即可检索）
+        p.apply(
+            &conn,
+            &ProjectionEvent::SemanticUpsert {
+                workspace_id: "ws".into(),
+                id: "su_2".into(),
+                gist: "增量 新知识".into(),
+                delta: String::new(),
+                labels_json: "[]".into(),
+            },
+        )
+        .unwrap();
+        let hits = super::super::backup::search(&conn, "ws", "增量", None).unwrap();
+        assert!(hits.iter().any(|h| h.ref_id == "su_2"));
+
+        // 增量删除
+        p.apply(
+            &conn,
+            &ProjectionEvent::SemanticRemove {
+                workspace_id: "ws".into(),
+                id: "su_2".into(),
+            },
+        )
+        .unwrap();
+        let hits = super::super::backup::search(&conn, "ws", "增量", None).unwrap();
+        assert!(!hits.iter().any(|h| h.ref_id == "su_2"));
+    }
+
+    #[test]
+    fn version_guard_triggers_rebuild() {
+        let conn = mem_conn_with_schema();
+        let mut projections: Vec<Box<dyn ProjectionEngine>> =
+            vec![Box::new(FtsProjection::new())];
+        let rebuilt = enforce_version_guard(&mut projections, &conn).unwrap();
+        assert_eq!(rebuilt, 1);
+        assert!(projections[0].version() >= PROJECTION_SCHEMA_VERSION);
+
+        // 再次检查：已最新 → 0 重建
+        let rebuilt2 = enforce_version_guard(&mut projections, &conn).unwrap();
+        assert_eq!(rebuilt2, 0);
+    }
+
+    #[test]
+    fn hawdb_projection_roundtrip() {
+        let conn = mem_conn_with_schema();
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri, created_at, updated_at, last_accessed_at)
+             VALUES ('su_h1', 'ws', 'fact', '红线 规则', 'x', 't', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+             VALUES ('ce_h1', 'ws', 'su_h1', 'su_h1', 'lineage', 'confirms', 't')",
+            [],
+        )
+        .unwrap();
+
+        let mut p = hawdb::HawdbProjection::open_in_memory(&conn).unwrap();
+        assert_eq!(p.version(), PROJECTION_SCHEMA_VERSION);
+        // 首启重建已把 su_h1 投入图中
+        assert_eq!(p.semantic_count().unwrap(), 1);
+
+        // 增量 upsert / remove
+        p.apply(
+            &conn,
+            &ProjectionEvent::SemanticUpsert {
+                workspace_id: "ws".into(),
+                id: "su_h2".into(),
+                gist: "新 知识 '带引号'".into(),
+                delta: String::new(),
+                labels_json: "[]".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p.semantic_count().unwrap(), 2);
+
+        p.apply(
+            &conn,
+            &ProjectionEvent::SemanticRemove {
+                workspace_id: "ws".into(),
+                id: "su_h2".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p.semantic_count().unwrap(), 1);
+
+        // 重建幂等
+        p.rebuild_from_truth(&conn).unwrap();
+        assert_eq!(p.semantic_count().unwrap(), 1);
+    }
+}

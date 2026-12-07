@@ -33,6 +33,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/fs/cat", get(fs_cat))
         .route("/v1/fs/grep", get(fs_grep))
         .route("/v1/metrics", get(metrics))
+        .route("/v1/export", get(export))
+        .route("/v1/restore", post(restore))
+        .route("/v1/projection/status", get(projection_status))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -306,6 +309,105 @@ async fn fs_grep(State(state): State<AppState>, Query(q): Query<FsGrepQuery>) ->
         Ok(Ok(hits)) => (StatusCode::OK, Json(json!({ "hits": hits }))).into_response(),
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+// ── OKF 灾备导出/恢复（SPEC §4.2） ─────────────────────────────────────
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    /// 含情景流水账与 artifacts（体积大）。宽容解析：1/0/true/false
+    #[serde(default)]
+    traces: Option<String>,
+    /// 明文模式（无需 passphrase，仅供本机审计）。宽容解析：1/0/true/false
+    #[serde(default)]
+    plain: Option<String>,
+}
+
+fn parse_bool_flag(s: Option<&String>) -> bool {
+    matches!(
+        s.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
+}
+
+async fn export(
+    State(state): State<AppState>,
+    Query(q): Query<ExportQuery>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let opts = cogmem_core::store::okf::ExportOptions {
+        include_traces: parse_bool_flag(q.traces.as_ref()),
+        plain: parse_bool_flag(q.plain.as_ref()),
+    };
+    let passphrase = headers
+        .get("x-cogmem-passphrase")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if !opts.plain && passphrase.is_none() {
+        return err(CogMemError::Invalid(
+            "encrypted export requires x-cogmem-passphrase header".into(),
+        ));
+    }
+
+    let ws_for_task = ws.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CogMemError> {
+        let manifest = engine.export_package(&ws_for_task, &opts)?;
+        if opts.plain {
+            Ok(serde_json::to_vec_pretty(&manifest)?)
+        } else {
+            cogmem_core::store::okf::encrypt_package(&manifest, passphrase.as_deref().unwrap())
+        }
+    });
+    match fut.await {
+        Ok(Ok(bytes)) => {
+            let filename = format!("cogmem-{ws}-okf.bin");
+            (
+                StatusCode::OK,
+                [
+                    ("content-type", "application/octet-stream"),
+                    ("content-disposition", &format!("attachment; filename=\"{filename}\"")),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+async fn restore(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let passphrase = match headers.get("x-cogmem-passphrase").and_then(|v| v.to_str().ok()) {
+        Some(p) => p.to_string(),
+        None => {
+            return err(CogMemError::Invalid(
+                "x-cogmem-passphrase header required".into(),
+            ))
+        }
+    };
+    let engine = state.engine.clone();
+    let package = body.to_vec();
+    let fut = tokio::task::spawn_blocking(move || engine.restore(&package, &passphrase));
+    match fut.await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+async fn projection_status(State(state): State<AppState>) -> Response {
+    match state.engine.projection_status() {
+        Ok(status) => (StatusCode::OK, Json(serde_json::to_value(&status).unwrap())).into_response(),
+        Err(e) => err(e),
     }
 }
 

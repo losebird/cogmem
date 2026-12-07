@@ -22,12 +22,14 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
+        ("GET", "/v1/export") | ("POST", "/v1/restore") => Some(Scope::Admin),
         ("GET", "/v1/working-memory")
         | ("GET", "/v1/search")
         | ("GET", "/v1/fs/ls")
         | ("GET", "/v1/fs/cat")
         | ("GET", "/v1/fs/grep")
-        | ("GET", "/v1/metrics") => Some(Scope::ReadOnly),
+        | ("GET", "/v1/metrics")
+        | ("GET", "/v1/projection/status") => Some(Scope::ReadOnly),
         _ => Some(Scope::ReadOnly), // 未列出的路由默认最低档，未知写路由一律拒绝
     }
 }

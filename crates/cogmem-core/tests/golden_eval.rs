@@ -297,6 +297,178 @@ fn golden_rebuild_recovers_index() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// 门禁：RYOW（铁律 6）——observe 提交后无需任何 rebuild，检索立即可见
+/// （Projection Outbox 同步 drain）。
+#[test]
+fn golden_ryow_observe_searchable_immediately() {
+    let (engine, dir) = temp_engine("ryow");
+    let writer = engine.writer().clone();
+
+    let obs = writer
+        .observe(observe_req("stream-ryow", "turn", serde_json::json!({"t": "即时检索 验证"})))
+        .unwrap();
+
+    let hits = cogmem_core::store::backup::search(
+        &engine.read_conn().unwrap(),
+        "ws-golden",
+        "即时检索",
+        None,
+    )
+    .unwrap();
+    assert!(
+        hits.iter().any(|h| h.ref_id == obs.id),
+        "RYOW violated: written trace not immediately searchable"
+    );
+
+    // 擦除后同样立即可见（Outbox TraceRemove）
+    writer.redact_commit("ws-golden", "stream-ryow").unwrap();
+    let hits2 = cogmem_core::store::backup::search(
+        &engine.read_conn().unwrap(),
+        "ws-golden",
+        "即时检索",
+        None,
+    )
+    .unwrap();
+    assert!(
+        !hits2.iter().any(|h| h.ref_id == obs.id),
+        "tombstoned trace must vanish from index immediately"
+    );
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁：投影状态 —— fts5 + hawdb 双投影均挂载且版本最新（版本守卫）。
+#[test]
+fn golden_projection_status_dual_engine() {
+    let (engine, dir) = temp_engine("proj");
+    let status = engine.projection_status().unwrap();
+    assert_eq!(status.schema_version, cogmem_core::store::projection::PROJECTION_SCHEMA_VERSION);
+
+    let fts = status.projections.iter().find(|p| p.name == "fts5").expect("fts5 projection");
+    assert!(fts.up_to_date, "fts5 must be at schema version");
+
+    let hawdb = status
+        .projections
+        .iter()
+        .find(|p| p.name == "hawdb")
+        .expect("hawdb projection must mount on this machine");
+    assert!(hawdb.up_to_date, "hawdb must be at schema version");
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 门禁：OKF 加密灾备包往返 —— 导出 → 新引擎恢复 → 数据一致；错误口令拒绝。
+#[test]
+fn golden_okf_encrypted_roundtrip() {
+    use cogmem_core::store::okf::{ExportOptions, decrypt_package, encrypt_package};
+
+    let (engine_a, dir_a) = temp_engine("okf-a");
+    let writer_a = engine_a.writer().clone();
+
+    // 种子：trace + semantic unit + working memory
+    let obs = writer_a
+        .observe(observe_req("stream-okf", "turn", serde_json::json!({"q": "灾备 验证"})))
+        .unwrap();
+    {
+        let conn = engine_a.read_conn().unwrap();
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri, created_at, updated_at, last_accessed_at)
+             VALUES ('su-okf', 'ws-golden', 'fact', '灾备 恢复 验证', 'x', 'eval://golden', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+    }
+    writer_a
+        .working_memory_put(
+            "ws-golden",
+            working_memory::WorkingMemoryPutReq {
+                space_id: None,
+                human_pinned_md: Some("📌 灾备置顶".into()),
+                ai_brief_md: Some("晨报".into()),
+                expected_revision: 1,
+            },
+        )
+        .unwrap();
+
+    // 导出（加密，含 traces）
+    let manifest = engine_a
+        .export_package(
+            "ws-golden",
+            &ExportOptions {
+                include_traces: true,
+                plain: false,
+            },
+        )
+        .unwrap();
+    let su_table = manifest.tables.iter().find(|t| t.table == "semantic_units").unwrap();
+    assert_eq!(su_table.rows.len(), 1);
+    // 导出保真：文本列必须是 JSON 字符串（rusqlite ValueRef::Text 是 &[u8] 的回归防线）
+    assert_eq!(su_table.rows[0][0], Some(serde_json::json!("su-okf")));
+    let pkg = encrypt_package(&manifest, "灾备口令-test").unwrap();
+
+    // 恢复到全新引擎
+    let (engine_b, dir_b) = temp_engine("okf-b");
+    let report = engine_b.restore(&pkg, "灾备口令-test").unwrap();
+    assert!(report.rows_inserted.get("semantic_units") == Some(&1));
+    assert!(report.rows_inserted.get("event_traces") == Some(&1));
+
+    // 数据一致性：semantic unit / working memory / trace 全部到位
+    let conn_b = engine_b.read_conn().unwrap();
+    let gist: String = conn_b
+        .query_row(
+            "SELECT gist FROM semantic_units WHERE id = 'su-okf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gist, "灾备 恢复 验证");
+    let pinned: String = conn_b
+        .query_row(
+            "SELECT human_pinned_md FROM working_memory WHERE workspace_id = 'ws-golden'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pinned, "📌 灾备置顶");
+    let trace_seq: i64 = conn_b
+        .query_row(
+            "SELECT seq FROM event_traces WHERE id = ?1",
+            [&obs.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(trace_seq, 1);
+
+    // 恢复后 RYOW：投影已重建，检索立即可用
+    let hits = cogmem_core::store::backup::search(&conn_b, "ws-golden", "灾备", None).unwrap();
+    assert!(!hits.is_empty(), "restored data must be immediately searchable");
+
+    // 错误口令 → 拒绝（GCM 认证失败）
+    let bad = engine_b.restore(&pkg, "错误口令");
+    assert!(matches!(bad, Err(CogMemError::Invalid(_))));
+
+    // 明文导出变体可被直接解析（开放可读格式）
+    let plain_manifest = engine_a
+        .export_package(
+            "ws-golden",
+            &ExportOptions {
+                include_traces: false,
+                plain: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(plain_manifest.format, "cogmem-okf");
+    let _ = decrypt_package; // 加密路径已在上方覆盖
+
+    drop(engine_a);
+    drop(engine_b);
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
+}
+
 /// Zero-LLM 模式：未配置任何模型 Key，observe/检索/VFS/today.md 全链路可用
 /// （本测试即在无 Key 环境运行，天然覆盖铁律 8）。
 #[test]

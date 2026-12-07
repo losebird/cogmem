@@ -13,6 +13,10 @@ use super::working_memory;
 /// `fs_cat` 单次返回行数上限（SPEC §3.1.4）。
 pub const MAX_CAT_LINES: usize = 200;
 
+/// ReadBudget（SPEC §3.1.4）：单次读取输出总字节上限 24KB，
+/// 防止大 Blob/长文件拖垮前台上下文拼装。
+pub const READ_BUDGET_BYTES: usize = 24 * 1024;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VfsEntry {
     pub name: String,
@@ -174,6 +178,11 @@ pub fn cat(
         }
         out.push_str(line);
         out.push('\n');
+        // ReadBudget：24KB 硬顶（铁律：后台计算绝不抢占前台体验）
+        if out.len() >= READ_BUDGET_BYTES {
+            out.push_str("\n... [truncated at 24KB read budget]");
+            break;
+        }
     }
     Ok(out)
 }

@@ -1,8 +1,11 @@
 //! 单写者 Writer Actor（SPEC §1.3.1、§0.2 铁律 1/6）。
 //!
 //! 每个引擎实例一条专用阻塞线程独占 SQLite 写连接；所有写命令（observe、
-//! working-memory PUT、redact commit、rebuild）经 `std::sync::mpsc` 排队顺序执行，
-//! 保证 `seq` 原子单调递增与 RYOW 一致性。读路径不开 Actor（WAL 并发读）。
+//! working-memory PUT、redact commit、restore、rebuild）经 `std::sync::mpsc`
+//! 排队顺序执行，保证 `seq` 原子单调递增与 RYOW 一致性。读路径不开 Actor。
+//!
+//! Projection Outbox（铁律 6）：写事务内收集 [`ProjectionEvent`]，commit 后
+//! **同一线程内同步** drain 到全部投影（FTS5 / HawDB），保证"刚写入即刻可检索"。
 //!
 //! 注：SPEC 提及 `tokio::sync::mpsc` + `spawn_blocking`；此处用 std channel +
 //! 专用线程语义等价（单写者、无锁竞争），且避免 core 库绑定异步运行时。
@@ -17,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CogMemError, Result};
 
+use super::okf::{self, ImportReport};
+use super::projection::{
+    self, FtsProjection, ProjectionEngine, ProjectionEvent, ProjectionStatus,
+};
 use super::redact::{self, OFFLOAD_THRESHOLD, redact_text};
 use super::working_memory::{WorkingMemory, WorkingMemoryPutReq, put as wm_put};
 
@@ -86,6 +93,7 @@ pub struct RedactCommitReport {
 pub struct RebuildReport {
     pub semantic_indexed: i64,
     pub traces_indexed: i64,
+    pub projections: Vec<String>,
     pub rebuilt_at: String,
 }
 
@@ -104,8 +112,16 @@ enum WriteCmd {
         stream_id: String,
         resp: Sender<Result<RedactCommitReport>>,
     },
+    Restore {
+        package: Vec<u8>,
+        passphrase: String,
+        resp: Sender<Result<ImportReport>>,
+    },
     Rebuild {
         resp: Sender<Result<RebuildReport>>,
+    },
+    ProjectionStatus {
+        resp: Sender<Result<ProjectionStatus>>,
     },
     Shutdown,
 }
@@ -141,8 +157,21 @@ impl ActorHandle {
         })
     }
 
+    /// OKF 灾备恢复（经写者 Actor 串行化，恢复后全量重建投影）。
+    pub fn restore(&self, package: Vec<u8>, passphrase: &str) -> Result<ImportReport> {
+        self.call(|resp| WriteCmd::Restore {
+            package,
+            passphrase: passphrase.to_string(),
+            resp,
+        })
+    }
+
     pub fn rebuild(&self) -> Result<RebuildReport> {
         self.call(|resp| WriteCmd::Rebuild { resp })
+    }
+
+    pub fn projection_status(&self) -> Result<ProjectionStatus> {
+        self.call(|resp| WriteCmd::ProjectionStatus { resp })
     }
 
     fn call<T, F>(&self, mk: F) -> Result<T>
@@ -161,49 +190,130 @@ impl ActorHandle {
     }
 }
 
-pub(crate) fn spawn_writer(db_path: PathBuf, artifacts_dir: PathBuf) -> Result<ActorHandle> {
+pub(crate) fn spawn_writer(
+    db_path: PathBuf,
+    artifacts_dir: PathBuf,
+    hawdb_dir: Option<PathBuf>,
+) -> Result<ActorHandle> {
     let (tx, rx): (Sender<WriteCmd>, Receiver<WriteCmd>) = channel();
     let handle: JoinHandle<()> = thread::Builder::new()
         .name("cogmem-writer".into())
-        .spawn(move || actor_loop(rx, db_path, artifacts_dir))
+        .spawn(move || actor_loop(rx, db_path, artifacts_dir, hawdb_dir))
         .map_err(|e| CogMemError::Io(e))?;
     // Actor 线程 panic 时句柄发送会失败 → ChannelClosed，无需在此 join。
     std::mem::forget(handle);
     Ok(ActorHandle { tx })
 }
 
-fn actor_loop(rx: Receiver<WriteCmd>, db_path: PathBuf, artifacts_dir: PathBuf) {
+fn actor_loop(
+    rx: Receiver<WriteCmd>,
+    db_path: PathBuf,
+    artifacts_dir: PathBuf,
+    hawdb_dir: Option<PathBuf>,
+) {
     let mut conn = match open_writer_conn(&db_path) {
         Ok(c) => c,
         Err(_) => return, // 无法开写连接：发送端将收到 ChannelClosed
     };
+
+    // 投影引擎初始化：FTS 必有；HawDB best-effort（打开失败降级为仅 FTS，
+    // 真相源与检索不受影响 —— SPEC 铁律 8 降级精神）。
+    let mut projections: Vec<Box<dyn ProjectionEngine>> = vec![Box::new(FtsProjection::new())];
+    if let Some(hdir) = &hawdb_dir {
+        let hawdb_path = hdir.join("cogmem.hawdb");
+        match projection::hawdb::HawdbProjection::open(&hawdb_path, &conn) {
+            Ok(p) => projections.push(Box::new(p)),
+            Err(e) => {
+                tracing::warn!(error = %e, "hawdb projection unavailable, degrading to fts-only");
+            }
+        }
+    }
+    // 版本守卫：低版本投影强制重建（含首启 FTS 建索引）
+    if let Err(e) = projection::enforce_version_guard(&mut projections, &conn) {
+        tracing::warn!(error = %e, "projection version guard failed");
+    }
+
     while let Ok(cmd) = rx.recv() {
+        // 顺序铁律：执行写命令 → drain outbox 刷投影 → **最后才回响应**。
+        // 客户端收到成功响应时，检索必然可见（RYOW，铁律 6）。
+        let mut outbox: Vec<ProjectionEvent> = Vec::new();
         match cmd {
             WriteCmd::Observe { req, resp } => {
-                let _ = resp.send(handle_observe(&mut conn, &req, &artifacts_dir));
+                let r = handle_observe(&mut conn, &req, &artifacts_dir, &mut outbox);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
             }
             WriteCmd::WorkingMemoryPut {
                 workspace_id,
                 req,
                 resp,
             } => {
-                let _ = resp.send(wm_put(&conn, &workspace_id, req));
+                let r = wm_put(&mut conn, &workspace_id, req);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
             }
             WriteCmd::RedactCommit {
                 workspace_id,
                 stream_id,
                 resp,
             } => {
-                let _ = resp.send(handle_redact_commit(&mut conn, &workspace_id, &stream_id, &artifacts_dir));
+                let r = handle_redact_commit(
+                    &mut conn,
+                    &workspace_id,
+                    &stream_id,
+                    &artifacts_dir,
+                    &mut outbox,
+                );
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::Restore {
+                package,
+                passphrase,
+                resp,
+            } => {
+                let r = (|| -> Result<ImportReport> {
+                    let manifest = okf::decrypt_package(&package, &passphrase)?;
+                    let report = okf::import_manifest(&mut conn, &manifest, &artifacts_dir)?;
+                    // 恢复后全量重建全部投影（一键恢复语义）
+                    for p in projections.iter_mut() {
+                        p.rebuild_from_truth(&conn)?;
+                    }
+                    Ok(report)
+                })();
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
             }
             WriteCmd::Rebuild { resp } => {
-                let _ = resp.send(handle_rebuild(&conn));
+                let r = handle_rebuild(&mut conn, &mut projections);
+                let _ = resp.send(r);
+            }
+            WriteCmd::ProjectionStatus { resp } => {
+                let refs: Vec<&dyn ProjectionEngine> =
+                    projections.iter().map(|b| b.as_ref()).collect();
+                let _ = resp.send(Ok(projection::status_of(&refs)));
             }
             WriteCmd::Shutdown => break,
         }
     }
     // 退出前释放 WAL（checkpoint）
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
+/// RYOW Outbox drain：把事务内收集的投影事件同步刷进全部投影。
+/// 失败仅告警不阻断（真相源已提交，投影可经 rebuild 恢复）。
+fn drain_projections(
+    projections: &mut [Box<dyn ProjectionEngine>],
+    conn: &Connection,
+    outbox: &[ProjectionEvent],
+) {
+    for ev in outbox {
+        for p in projections.iter_mut() {
+            if let Err(e) = p.apply(conn, ev) {
+                tracing::warn!(projection = p.name(), error = %e, "projection apply failed");
+            }
+        }
+    }
 }
 
 fn open_writer_conn(db_path: &std::path::Path) -> Result<Connection> {
@@ -221,11 +331,25 @@ fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// observe 主路径：脱敏 → >8KB 卸载 → 事务内原子分配 seq → 落库。
+/// 投影 content 与 backup::rebuild 的全量口径保持一致：
+/// `coalesce(nullif(actual,''), nullif(expected,''), input)`，截断 2048。
+fn trace_projection_content(actual: &str, expected: &str, input: &str) -> String {
+    let picked = if !actual.is_empty() {
+        actual
+    } else if !expected.is_empty() {
+        expected
+    } else {
+        input
+    };
+    picked.chars().take(2048).collect()
+}
+
+/// observe 主路径：脱敏 → >8KB 卸载 → 事务内原子分配 seq → 落库 → Outbox。
 fn handle_observe(
     conn: &mut Connection,
     req: &ObserveRequest,
     artifacts_dir: &std::path::Path,
+    outbox: &mut Vec<ProjectionEvent>,
 ) -> Result<ObserveResult> {
     if req.workspace_id.is_empty() || req.stream_id.is_empty() {
         return Err(CogMemError::Invalid(
@@ -243,14 +367,19 @@ fn handle_observe(
     hits.dedup();
 
     // >8KB 载荷卸载（铁律 1）
-    let (actual_stored, artifact_sha) = match redact::offload_if_large(artifacts_dir, &actual_red)? {
-        Some((sha, _)) => (String::new(), Some(sha)),
-        None => (actual_red.clone(), None),
-    };
+    let (actual_stored, artifact_sha) =
+        match redact::offload_if_large(artifacts_dir, &actual_red)? {
+            Some((sha, _)) => (String::new(), Some(sha)),
+            None => (actual_red.clone(), None),
+        };
     let offloaded = artifact_sha.is_some();
     // input 超限则截断（DDL 仅一个 artifact 槽位，payload 以 actual_outcome 为准）
     let input_stored = if input_red.len() > OFFLOAD_THRESHOLD {
-        format!("{}...[truncated:{}B]", &input_red[..OFFLOAD_THRESHOLD], input_red.len())
+        format!(
+            "{}...[truncated:{}B]",
+            &input_red[..OFFLOAD_THRESHOLD],
+            input_red.len()
+        )
     } else {
         input_red
     };
@@ -292,6 +421,16 @@ fn handle_observe(
     )?;
     tx.commit()?;
 
+    outbox.push(ProjectionEvent::TraceUpsert {
+        workspace_id: req.workspace_id.clone(),
+        id: id.clone(),
+        content: trace_projection_content(
+            &actual_stored,
+            &expected_red,
+            &input_stored,
+        ),
+    });
+
     Ok(ObserveResult {
         id,
         seq,
@@ -302,7 +441,7 @@ fn handle_observe(
     })
 }
 
-/// 级联擦除：预览（只读，走 read_conn 由上层调用；此处为 commit 实现）。
+/// 级联擦除预览（只读，走 read_conn 由上层调用）。
 pub fn redact_preview(
     conn: &Connection,
     workspace_id: &str,
@@ -351,15 +490,38 @@ fn handle_redact_commit(
     workspace_id: &str,
     stream_id: &str,
     artifacts_dir: &std::path::Path,
+    outbox: &mut Vec<ProjectionEvent>,
 ) -> Result<RedactCommitReport> {
     let preview = redact_preview(conn, workspace_id, stream_id)?;
 
-    // 0) 先收集 artifact 哈希（UPDATE 会清空该字段，必须在打 Tombstone 之前）
+    // 0) 先收集 artifact 哈希与受影响 ID（UPDATE 会清空字段，必须在 Tombstone 前）
     let artifact_shas: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT artifact_sha256 FROM event_traces
              WHERE workspace_id = ?1 AND stream_id = ?2 AND artifact_sha256 != ''
                AND event_type != 'tombstone'",
+        )?;
+        stmt.query_map(params![workspace_id, stream_id], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect()
+    };
+    let event_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM event_traces
+             WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type != 'tombstone'",
+        )?;
+        stmt.query_map(params![workspace_id, stream_id], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect()
+    };
+    let derived_semantic_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT e.to_id FROM cognitive_edges e
+             WHERE e.workspace_id = ?1 AND e.edge_family = 'lineage'
+               AND e.from_id IN (
+                 SELECT id FROM event_traces
+                 WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type != 'tombstone'
+               )",
         )?;
         stmt.query_map(params![workspace_id, stream_id], |r| r.get(0))?
             .filter_map(|r| r.ok())
@@ -391,7 +553,7 @@ fn handle_redact_commit(
         params![workspace_id, stream_id],
     )?;
 
-    let removed_edges = tx.execute(
+    tx.execute(
         "DELETE FROM cognitive_edges
          WHERE workspace_id = ?1 AND from_id IN (
            SELECT id FROM event_traces
@@ -399,16 +561,29 @@ fn handle_redact_commit(
          )",
         params![workspace_id, stream_id],
     )?;
-    let _ = removed_edges;
 
     tx.commit()?;
 
-    // 3) 删除已卸载的 artifact 文件（best-effort；哈希已在步骤 0 收集）
+    // 3) 删除已卸载的 artifact 文件（best-effort）
     let mut artifacts_deleted = 0;
     for sha in &artifact_shas {
         if std::fs::remove_file(artifacts_dir.join(sha)).is_ok() {
             artifacts_deleted += 1;
         }
+    }
+
+    // 4) Outbox：投影同步清除被擦除内容（RYOW）
+    for id in &event_ids {
+        outbox.push(ProjectionEvent::TraceRemove {
+            workspace_id: workspace_id.to_string(),
+            id: id.clone(),
+        });
+    }
+    for id in &derived_semantic_ids {
+        outbox.push(ProjectionEvent::SemanticRemove {
+            workspace_id: workspace_id.to_string(),
+            id: id.clone(),
+        });
     }
 
     Ok(RedactCommitReport {
@@ -419,11 +594,21 @@ fn handle_redact_commit(
     })
 }
 
-fn handle_rebuild(conn: &Connection) -> Result<RebuildReport> {
+fn handle_rebuild(
+    conn: &mut Connection,
+    projections: &mut [Box<dyn ProjectionEngine>],
+) -> Result<RebuildReport> {
+    // 计数口径与全量重建一致
     let rep = super::backup::rebuild(conn)?;
+    let mut names = Vec::new();
+    for p in projections.iter_mut() {
+        p.rebuild_from_truth(conn)?;
+        names.push(p.name().to_string());
+    }
     Ok(RebuildReport {
         semantic_indexed: rep.semantic_units,
         traces_indexed: rep.traces,
+        projections: names,
         rebuilt_at: now_rfc3339(),
     })
 }

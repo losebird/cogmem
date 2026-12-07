@@ -492,6 +492,54 @@ pub fn resolve_intervention(
     })
 }
 
+// ── 技能目录视图（SkillAndWorldPanel / ui-kit 数据源） ─────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillView {
+    pub id: String,
+    pub name: String,
+    pub trigger_description: String,
+    pub target_object_id: String,
+    pub target_action_id: String,
+    /// draft | verified | needs_reverify | deprecated
+    pub state: String,
+    pub success_count: i64,
+    pub failure_count: i64,
+    pub version: i64,
+    pub updated_at: String,
+    pub bound_deps: Vec<serde_json::Value>,
+}
+
+/// 列出工作区技能目录（依赖失效状态由消费端按 bound_deps 与本体对照展示）。
+pub fn list_skills(conn: &Connection, workspace_id: &str) -> Result<Vec<SkillView>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, trigger_description, target_object_id, target_action_id,
+                state, success_count, failure_count, version, bound_deps_json, updated_at
+         FROM procedural_skills
+         WHERE workspace_id = ?1
+         ORDER BY CASE state WHEN 'verified' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END, updated_at DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok(SkillView {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                trigger_description: r.get(2)?,
+                target_object_id: r.get(3)?,
+                target_action_id: r.get(4)?,
+                state: r.get(5)?,
+                success_count: r.get(6)?,
+                failure_count: r.get(7)?,
+                version: r.get(8)?,
+                bound_deps: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+                updated_at: r.get(10)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
 // ── skill_match 严门槛 ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]

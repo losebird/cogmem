@@ -1,0 +1,26 @@
+{
+  "name": "@cogmem/ui-kit",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "CogMem 内置控制台 UI-Kit（SPEC §5.1 六大模块；构建产物焊入 cogmem 二进制 /ui）",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@radix-ui/react-tabs": "^1.1.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}

@@ -61,6 +61,7 @@ pub fn router(state: AppState) -> Router {
         // Phase 4：因果血缘切片 + 内置控制台（/ui 仅静态资产，数据仍走鉴权 API）
         .route("/v1/cognition/causal-trace", get(cognition_causal_trace))
         .route("/ui", get(crate::ui::index))
+        .route("/ui/", get(crate::ui::index))
         .route("/ui/{*path}", get(crate::ui::serve))
         // 批审中心后端（issue #6）：审阅摘要 + 批量裁决
         .route("/v1/digest", get(digest))
@@ -73,6 +74,8 @@ pub fn router(state: AppState) -> Router {
         // 跨区记忆桥接（issue #7）：读列出 / 写治理
         .route("/v1/bridges", get(list_bridges).post(create_bridge))
         .route("/v1/bridges", delete(delete_bridge))
+        // 技能目录（issue #3 ui-kit 数据源）
+        .route("/v1/skills", get(list_skills))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -1278,4 +1281,27 @@ async fn delete_bridge(
         })
     });
     json_task_result(fut).await
+}
+
+// ── 技能目录（issue #3 ui-kit 数据源） ─────────────────────────────────
+
+#[derive(Deserialize)]
+struct SkillsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// `GET /v1/skills` — 技能目录（read_only）。
+async fn list_skills(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        cogmem_core::cognition::arbiter::list_skills(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(rows)) => (StatusCode::OK, Json(serde_json::to_value(&rows).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
 }

@@ -66,6 +66,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         | ("GET", "/v1/proposals")
         | ("GET", "/v1/digest")
         | ("GET", "/v1/bridges")
+        | ("GET", "/v1/skills")
         | ("GET", "/v1/search")
         | ("GET", "/v1/fs/ls")
         | ("GET", "/v1/fs/cat")

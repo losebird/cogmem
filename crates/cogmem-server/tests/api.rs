@@ -986,4 +986,61 @@ async fn digest_and_batch_scopes_and_idempotency() {
     assert!(aliases.contains("鹅厂"), "approved alias must land: {aliases}");
     assert!(!aliases.contains("腾讯"), "rejected alias must not land");
     std::fs::remove_dir_all(&env.dir).ok();
+}// ── 文档摄取（issue #5）：admin 档 + untrusted_corpus 透出 + 幂等 ─────
+
+#[tokio::test]
+async fn ingest_document_scope_untrusted_tier_and_idempotency() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // agent → 403（语料注入受控）
+    let r403 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/document",
+            Some(agent),
+            None,
+            Some(json!({"workspace_id": "ws-ing", "filename": "a.md", "content_base64": ""})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r403.status(), StatusCode::FORBIDDEN);
+
+    // admin 摄取 md → 落档
+    let md_b64 = "IyDmiqXplIDliLbluqYKCiMjIOWPkeelqOimgeaxggoK5oql6ZSA5Y2V5b+F6aG76ZmE5Y+R56Wo5b2x5YOP77yM6YeR6aKd6LaF6L+H5LiA5LiH5YWD6ZyA6YOo6Zeo5oC755uR562+5om544CCCg==";
+    let body = json!({
+        "workspace_id": "ws-ing", "filename": "报销制度.md", "content_base64": md_b64
+    });
+    let ok = app.clone().oneshot(req(
+        "POST", "/v1/ingest/document", Some(admin), None, Some(body.clone()),
+    )).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let v = body_json(ok).await;
+    assert!(v["inserted"].as_u64().unwrap() >= 1, "report: {v}");
+
+    // context-pack：命中记忆必须透出 untrusted_corpus（防指令注入）
+    let pack = app.clone().oneshot(req(
+        "POST", "/v1/cognition/context-pack", Some(ro), None,
+        Some(json!({"workspace_id": "ws-ing", "query": "发票要求"})),
+    )).await.unwrap();
+    let pv = body_json(pack).await;
+    let mems = pv["memories"].as_array().unwrap();
+    assert!(!mems.is_empty(), "ingested corpus must be searchable: {pv}");
+    assert!(
+        mems.iter().all(|m| m["trust_tier"] == "untrusted_corpus"),
+        "ingested memories must carry untrusted tier: {mems:?}"
+    );
+
+    // 幂等：重复摄取零新增
+    let again = app.oneshot(req(
+        "POST", "/v1/ingest/document", Some(admin), None, Some(body),
+    )).await.unwrap();
+    let av = body_json(again).await;
+    assert_eq!(av["inserted"], 0);
+    assert!(av["skipped_duplicate"].as_u64().unwrap() >= 1);
+    std::fs::remove_dir_all(&env.dir).ok();
 }

@@ -432,7 +432,7 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-fn base64_decode(s: &str) -> Result<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>> {
     let mut acc = 0u32;
     let mut bits = 0;
     let mut out = Vec::with_capacity(s.len() / 4 * 3);

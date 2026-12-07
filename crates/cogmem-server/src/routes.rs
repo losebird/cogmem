@@ -64,6 +64,8 @@ pub fn router(state: AppState) -> Router {
         // 批审中心后端（issue #6）：审阅摘要 + 批量裁决
         .route("/v1/digest", get(digest))
         .route("/v1/digest/batch", post(digest_batch))
+        // 文档摄取（issue #5）
+        .route("/v1/ingest/document", post(ingest_document))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -936,6 +938,34 @@ async fn digest(State(state): State<AppState>, Query(q): Query<ProposalsQuery>) 
     });
     match fut.await {
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct IngestBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    filename: String,
+    /// 原始文件内容的 base64（JSON 传输避免 multipart 依赖）
+    content_base64: String,
+}
+
+/// `POST /v1/ingest/document` — 文档摄取（admin；语料强制 untrusted_corpus）。
+async fn ingest_document(
+    State(state): State<AppState>,
+    Json(body): Json<IngestBody>,
+) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine
+            .writer()
+            .ingest_document(&ws, &body.filename, &body.content_base64)
+    });
+    match fut.await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }

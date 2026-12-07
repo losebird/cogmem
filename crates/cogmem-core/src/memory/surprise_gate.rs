@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn routine_repeat_is_zero_new_memory() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let f = GateInputFields::new("evt_1");
         let out = apply_gate(&c, &gate_input(&f), &mut outbox).unwrap();

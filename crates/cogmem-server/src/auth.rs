@@ -41,6 +41,8 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
+        // 语料摄取仅 admin（外部注入受控，SPEC §5.1 防指令注入）
+        ("POST", "/v1/ingest/document") => Some(Scope::Admin),
         ("GET", "/v1/export") | ("POST", "/v1/restore") => Some(Scope::Admin),
         // 本体写路径（连接器/宿主管理员）
         ("POST", "/v1/ontology/sync") | ("POST", "/v1/ontology/instances") => Some(Scope::Admin),

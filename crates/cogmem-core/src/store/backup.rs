@@ -22,6 +22,9 @@ pub struct SearchHit {
     pub workspace_id: String,
     pub snippet: String,
     pub rank: f64,
+    /// 语义记忆的真实信任档（ingest 语料 = untrusted_corpus；
+    /// trace 与自有记忆 = verified_memory）。防指令注入的透出面。
+    pub trust_tier: String,
 }
 
 const FTS_DDL: &str = "
@@ -99,7 +102,13 @@ pub fn search(
     let mut stmt = conn.prepare(
         "SELECT kind, ref_id, workspace_id,
                 snippet(search_fts, 3, '[', ']', '…', 16) AS snip,
-                bm25(search_fts, 0.1, 0.1, 0.1, 1.0) AS rank
+                bm25(search_fts, 0.1, 0.1, 0.1, 1.0) AS rank,
+                CASE WHEN kind = 'semantic'
+                     THEN COALESCE((SELECT s.trust_tier FROM semantic_units s
+                                     WHERE s.id = search_fts.ref_id
+                                       AND s.workspace_id = search_fts.workspace_id),
+                                   'verified_memory')
+                     ELSE 'verified_memory' END
          FROM search_fts
          WHERE search_fts MATCH ?1 AND workspace_id = ?2
          ORDER BY rank
@@ -117,6 +126,7 @@ pub fn search(
                 workspace_id: r.get(2)?,
                 snippet: r.get(3)?,
                 rank: r.get(4)?,
+                trust_tier: r.get(5)?,
             })
         })?
         .filter_map(|r| r.ok())

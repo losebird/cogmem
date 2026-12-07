@@ -140,6 +140,13 @@ enum WriteCmd {
         workspace_id: Option<String>,
         resp: Sender<Result<Vec<CycleReport>>>,
     },
+    /// 文档摄取（解析 → 脱敏 → 分块落档 untrusted_corpus；RYOW Outbox）。
+    IngestDocument {
+        workspace_id: String,
+        filename: String,
+        content_b64: String,
+        resp: Sender<Result<crate::embed::doc_ingest::IngestReport>>,
+    },
     /// 通用串行写命令（Phase 2 本体/认知写路径）：闭包在写者线程内
     /// 独占执行，保证单写者铁律。返回 JSON 值以跨线程传输。
     Closure {
@@ -211,6 +218,21 @@ impl ActorHandle {
     pub fn consolidate(&self, workspace_id: Option<&str>) -> Result<Vec<CycleReport>> {
         self.call(|resp| WriteCmd::Consolidate {
             workspace_id: workspace_id.map(str::to_string),
+            resp,
+        })
+    }
+
+    /// 文档摄取（`content_b64` 为原始文件内容的 base64）。
+    pub fn ingest_document(
+        &self,
+        workspace_id: &str,
+        filename: &str,
+        content_b64: &str,
+    ) -> Result<crate::embed::doc_ingest::IngestReport> {
+        self.call(|resp| WriteCmd::IngestDocument {
+            workspace_id: workspace_id.to_string(),
+            filename: filename.to_string(),
+            content_b64: content_b64.to_string(),
             resp,
         })
     }
@@ -357,6 +379,23 @@ fn actor_loop(
             }
             WriteCmd::Consolidate { workspace_id, resp } => {
                 let r = handle_consolidate(&mut conn, workspace_id.as_deref(), &mut outbox);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::IngestDocument {
+                workspace_id,
+                filename,
+                content_b64,
+                resp,
+            } => {
+                let r = (|| -> Result<crate::embed::doc_ingest::IngestReport> {
+                    let tx = conn.transaction()?;
+                    let rep = crate::embed::doc_ingest::ingest_document_b64(
+                        &tx, &workspace_id, &filename, &content_b64, &now_rfc3339(), &mut outbox,
+                    );
+                    tx.commit()?;
+                    rep
+                })();
                 drain_projections(&mut projections, &conn, &outbox);
                 let _ = resp.send(r);
             }

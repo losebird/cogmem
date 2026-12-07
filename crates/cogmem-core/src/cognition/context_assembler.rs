@@ -51,7 +51,8 @@ pub struct MemoryHit {
     pub kind: &'static str, // "semantic" | "trace"
     pub snippet: String,
     pub match_reason: String,
-    pub trust_tier: &'static str,
+    /// 真相源信任档：自有记忆 verified_memory / 摄取语料 untrusted_corpus
+    pub trust_tier: String,
 }
 
 /// 实体锚点（跨系统 xref 摘要）。
@@ -119,8 +120,8 @@ pub fn assemble(conn: &Connection, intent: &Intent) -> Result<ContextPack> {
                 kind: if h.kind == "semantic" { "semantic" } else { "trace" },
                 snippet: h.snippet,
                 match_reason: format!("bm25:{q}"),
-                // 本工作区自有记忆 = verified_memory；外部语料注入属 Phase 3
-                trust_tier: "verified_memory",
+                // 信任档透出真相源标注（ingest 语料 = untrusted_corpus，防指令注入）
+                trust_tier: h.trust_tier,
             });
         }
     }

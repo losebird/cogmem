@@ -27,15 +27,22 @@ struct Args {
     /// 监听端口（默认 0 = 动态分配，写回 runtime.json）
     #[arg(long, default_value_t = 0)]
     port: u16,
+
+    /// stdio MCP Server 模式（agent_standard 能力面；宿主桥接挂载，SPEC §4.2/§5.2）
+    #[arg(long)]
+    mcp: bool,
 }
 
 #[tokio::main]
 async fn main() -> AnResult<()> {
+    // 日志恒写 stderr：stdio MCP 模式下 stdout 是 JSON-RPC 协议通道，
+    // 任何 stdout 日志都会污染帧流（守护进程模式由宿主重定向收集）。
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,cogmem=debug".into()),
         )
+        .with_writer(std::io::stderr)
         .init();
 
     let args = Args::parse();
@@ -48,6 +55,16 @@ async fn main() -> AnResult<()> {
     let engine = Engine::open(&home).context("open cogmem engine")?;
     let tokens = TokenSet::load_or_create(&home).context("load tokens")?;
     let state = Arc::new(AppState::new(engine, tokens));
+
+    // MCP stdio 模式：不监听端口、不写 runtime.json，进程生命周期 = MCP 会话
+    if args.mcp {
+        cogmem_server::mcp::CogmemMcp::serve_stdio((*state).clone())
+            .await
+            .context("mcp stdio server")?;
+        state.engine.writer().shutdown();
+        tracing::info!("cogmem mcp stopped");
+        return Ok(());
+    }
 
     let app = routes::router((*state).clone());
 

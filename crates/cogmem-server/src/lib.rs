@@ -3,6 +3,7 @@
 //! 二进制入口 `cogmem` 见 `main.rs`。
 
 pub mod auth;
+pub mod mcp;
 pub mod routes;
 pub mod state;
 pub mod ui;

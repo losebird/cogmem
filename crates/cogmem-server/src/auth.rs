@@ -19,6 +19,11 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/ui" || path.starts_with("/ui/") {
         return None;
     }
+    // Streamable HTTP MCP（issue #8）：工具面恒为 agent_standard
+    // （11 工具与 stdio 相同；admin 治理工具永不经 HTTP 暴露，SPEC §4.1）
+    if path == "/mcp" {
+        return Some(Scope::AgentStandard);
+    }
     // redact 全家桶仅 admin（外部 Agent 无权调用 /redact，SPEC §4.1）
     if path.starts_with("/v1/redact/") || path == "/v1/rebuild" {
         return Some(Scope::Admin);

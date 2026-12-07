@@ -1240,3 +1240,41 @@ async fn phase6_bridge_crud_scopes_and_search_integration() {
     assert!(body_json(srch2).await["hits"].as_array().unwrap().is_empty());
     std::fs::remove_dir_all(&env.dir).ok();
 }
+// ── issue #8：Streamable HTTP /mcp 能力档位门 ─────────────────────────
+
+#[tokio::test]
+async fn mcp_http_scope_gate() {
+    let env = test_env();
+    let app = router(env.state.clone());
+
+    // 无 token → 401（/mcp 最低 agent_standard）
+    let resp = app
+        .clone()
+        .oneshot(req("POST", "/mcp", None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // read_only → 403（外部 MCP 面恒为 agent_standard，SPEC §4.1）
+    let ro = env.state.tokens.read_only_token();
+    let resp = app
+        .clone()
+        .oneshot(req("POST", "/mcp", Some(&ro), None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // agent_standard → 通过档位门（完整握手一致性由 adapters/selftest_mcp.py 实机覆盖；
+    // oneshot 无 Host 头，服务层协议校验结果不作断言）
+    let as_ = env.state.tokens.agent_standard_token();
+    let resp = app
+        .oneshot(req("POST", "/mcp", Some(&as_), None, None))
+        .await
+        .unwrap();
+    let code = resp.status().as_u16();
+    assert!(
+        code != 401 && code != 403,
+        "agent_standard must pass the scope gate, got {code}"
+    );
+    std::fs::remove_dir_all(&env.dir).ok();
+}

@@ -27,7 +27,7 @@ axum REST + rust-embed 控制台。设计文档见
 ```bash
 # Windows x86_64-pc-windows-gnu 需完整 MinGW-w64（C:\mingw64）在 PATH
 cargo build --release          # 产出 target/release/cogmem.exe（<50MB）+ cogmem-cli.exe
-cargo test --workspace         # 137 项测试（单元 + 黄金验收 + API + CLI）
+cargo test --workspace         # 148 项测试（单元 + 黄金验收 + API + CLI）
 
 # 控制台前端（改动 packages/ui-kit 后需重新构建再 cargo build，产物焊入二进制）
 cd packages/ui-kit && npm install && npm run build
@@ -50,7 +50,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 
 ## 路线图状态
 
-四阶段串行验收（SPEC §6）**已全部完成**，测试 137 项全绿：
+四阶段串行验收（SPEC §6）**已全部完成**，测试 148 项全绿：
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -71,7 +71,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 | ~~#6~~ | ~~批审中心后端（alias/link/entity_merge + Digest）~~ | ✅ 已交付（digest + batch 幂等；auto_rule 需 LLM 辅助仍开放） |
 | ~~#7~~ | ~~memory_bridges 跨区桥接~~ | ✅ 已交付（`/v1/bridges` CRUD + 桥接感知检索/ContextPack，via_bridge 归因） |
 | ~~#9~~ | ~~OpenTelemetry 导出~~ | ✅ 已交付（optional feature `otlp` 默认关，零依赖零体积影响；启用走 OTLP HTTP protobuf 无 tonic，40.7→45.2MB） |
-| [#8](https://github.com/losebird/cogmem/issues/8) | fde-x-desktop 适配器 + Mac/Win 交叉打包 | 需对应环境 |
+| ~~#8~~ | ~~宿主接入层（重定义：任意 agent harness）~~ | ✅ 已交付（`adapters/` 接入契约 + Streamable HTTP `/mcp` + 一致性自检脚本；fde-x-desktop 留蓝图，Mac 交叉打包需 CI 环境） |
 
 ## 铁律（不可妥协项）
 

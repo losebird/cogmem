@@ -76,6 +76,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/bridges", delete(delete_bridge))
         // 技能目录（issue #3 ui-kit 数据源）
         .route("/v1/skills", get(list_skills))
+        // Streamable HTTP MCP（issue #8）：任意 MCP 宿主免子进程直挂；
+        // 同一 rmcp 服务与工具面，POST/GET(SSE)/DELETE 由服务内部分派
+        .route_service("/mcp", crate::mcp::CogmemMcp::http_service(state.clone()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,

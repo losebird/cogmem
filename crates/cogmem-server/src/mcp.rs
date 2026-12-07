@@ -45,6 +45,13 @@ pub struct CogmemMcp {
     tool_router: ToolRouter<Self>,
 }
 
+/// Streamable HTTP 传输上的 MCP 服务类型（issue #8）。
+pub type McpHttpService =
+    rmcp::transport::streamable_http_server::StreamableHttpService<
+        CogmemMcp,
+        rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+    >;
+
 impl CogmemMcp {
     pub fn new(state: AppState) -> Self {
         Self {
@@ -58,6 +65,22 @@ impl CogmemMcp {
         let server = CogmemMcp::new(state).serve(rmcp::transport::stdio()).await?;
         server.waiting().await?;
         Ok(())
+    }
+
+    /// Streamable HTTP MCP 服务（issue #8，SPEC §1.1：桌面端/远程宿主挂载）。
+    /// 与 stdio 同一 11 工具、同一 agent_standard 能力面；HTTP 层鉴权由
+    /// require_auth 承担（/mcp → AgentStandard，read_only 被档位门拒绝）。
+    /// 默认配置只认 loopback Host（rmcp 内建 DNS-rebinding 防护）。
+    pub fn http_service(state: AppState) -> McpHttpService {
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService,
+            session::local::LocalSessionManager,
+        };
+        StreamableHttpService::new(
+            move || Ok(CogmemMcp::new(state.clone())),
+            std::sync::Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        )
     }
 
     fn ws(&self, requested: Option<String>) -> String {

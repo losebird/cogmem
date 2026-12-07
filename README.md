@@ -66,7 +66,7 @@ cogmem-cli recall              # before_prompt 召回；daemon 挂起 2s 内降�
 | ~~#5~~ | ~~文档摄取 /v1/ingest/document~~ | ✅ 已交付（md/txt/docx/xlsx，untrusted_corpus 强制标） |
 | ~~#6~~ | ~~批审中心后端（alias/link/entity_merge + Digest）~~ | ✅ 已交付（digest + batch 幂等；auto_rule 需 LLM 辅助仍开放） |
 | ~~#7~~ | ~~memory_bridges 跨区桥接~~ | ✅ 已交付（`/v1/bridges` CRUD + 桥接感知检索/ContextPack，via_bridge 归因） |
-| ~~#9~~ | ~~OpenTelemetry 导出~~ | ✅ 已交付（optional feature `otlp` 默认关，零体积影响；启用走 OTLP HTTP protobuf 无 tonic，+8.3MB） |
+| ~~#9~~ | ~~OpenTelemetry 导出~~ | ✅ 已交付（optional feature `otlp` 默认关，零依赖零体积影响；启用走 OTLP HTTP protobuf 无 tonic，40.7→45.2MB） |
 | [#8](https://github.com/losebird/cogmem/issues/8) | fde-x-desktop 适配器 + Mac/Win 交叉打包 | 需对应环境 |
 
 ## 铁律（不可妥协项）

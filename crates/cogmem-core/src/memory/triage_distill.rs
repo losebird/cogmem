@@ -1,7 +1,8 @@
 //! 知识结晶（PRD「多源规律自动合成」、SPEC §3.4 睡眠巩固的白昼部分）。
 //!
 //! 当 ≥3 个**独立来源**（不同 `origin_uri`）的语义记忆反复印证同一主题
-//! （gist 两两 bigram Dice ≥ [`CRYSTAL_CLUSTER_SIMILARITY`]，单链接聚类）时，
+//! （gist 两两 bigram Dice ≥ [`CRYSTAL_CLUSTER_SIMILARITY`]，或共享主题标签
+//! ≥ [`CRYSTAL_LABEL_OVERLAP`]；单链接聚类）时，
 //! 确定性合成一篇结构化总结卡片（`unit_type='crystal'`）+
 //! `cognitive_edges(family='crystal', kind='crystallized_from')` 血缘边。
 //!
@@ -23,6 +24,12 @@ use crate::store::redact::sha256_hex;
 pub const CRYSTAL_CLUSTER_SIMILARITY: f64 = 0.50;
 /// 结晶门槛：独立来源数 ≥ 3（PRD「3 个以上独立来源反复印证」）。
 pub const CRYSTAL_MIN_SOURCES: usize = 3;
+/// 标签重叠结晶门槛：gist 相似度低于 [`CRYSTAL_CLUSTER_SIMILARITY`] 时，
+/// 共享至少该数量的**主题标签**即视为同主题（不同措辞反复印证同一主题，
+/// 小底座上 gist 字面相似度过低导致 0 结晶的修复）。
+/// `auto:` 前缀标签是来源标记（auto:distill / auto:learn），不计入——
+/// 机器生成的泛化标签不得把无关记忆聚成一簇。
+pub const CRYSTAL_LABEL_OVERLAP: usize = 2;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CrystallizationReport {
@@ -37,6 +44,13 @@ struct Unit {
     gist: String,
     origin_uri: String,
     norm: String,
+    /// 主题标签（剔除 `auto:` 来源标记与空串后排序去重）。
+    topics: Vec<String>,
+}
+
+/// 共享主题标签数（双方已排序去重；确定性，无随机/无时间参与）。
+fn shared_topic_count(a: &[String], b: &[String]) -> usize {
+    a.iter().filter(|x| b.contains(x)).count()
 }
 
 /// 结晶扫描（写路径：经 Writer Actor 调用；投影事件推入 outbox）。
@@ -47,17 +61,26 @@ pub fn crystallize_scan(
     outbox: &mut Vec<ProjectionEvent>,
 ) -> Result<CrystallizationReport> {
     let mut stmt = conn.prepare(
-        "SELECT id, gist, origin_uri FROM semantic_units
+        "SELECT id, gist, origin_uri, labels_json FROM semantic_units
          WHERE workspace_id = ?1 AND lifecycle_state = 'active' AND muted = 0
            AND unit_type IN ('learning','fact')",
     )?;
     let units: Vec<Unit> = stmt
         .query_map(params![workspace_id], |r| {
+            let labels_json: String = r.get(3)?;
+            let labels: Vec<String> = serde_json::from_str(&labels_json).unwrap_or_default();
+            let mut topics: Vec<String> = labels
+                .into_iter()
+                .filter(|l| !l.is_empty() && !l.starts_with("auto:"))
+                .collect();
+            topics.sort();
+            topics.dedup();
             Ok(Unit {
                 id: r.get(0)?,
                 gist: r.get(1)?,
                 origin_uri: r.get(2)?,
                 norm: String::new(),
+                topics,
             })
         })?
         .filter_map(|r| r.ok())
@@ -67,13 +90,15 @@ pub fn crystallize_scan(
         })
         .collect();
 
-    // 单链接贪心聚类（O(n²)，n 为活跃学习/事实记忆规模，底座定位下可接受）
+    // 单链接贪心聚类（O(n²)，n 为活跃学习/事实记忆规模，底座定位下可接受）：
+    // gist 相似度或主题标签重叠任一成立即同簇
     let mut clusters: Vec<Vec<usize>> = Vec::new();
     for (i, u) in units.iter().enumerate() {
         let mut placed = false;
         for cluster in clusters.iter_mut() {
             if cluster.iter().any(|&j| {
                 bigram_dice(&u.norm, &units[j].norm) >= CRYSTAL_CLUSTER_SIMILARITY
+                    || shared_topic_count(&u.topics, &units[j].topics) >= CRYSTAL_LABEL_OVERLAP
             }) {
                 cluster.push(i);
                 placed = true;
@@ -248,5 +273,65 @@ mod tests {
         let mut outbox = Vec::new();
         let rep = crystallize_scan(&mut c, "ws", "t", &mut outbox).unwrap();
         assert_eq!(rep.crystals_created, 0);
+    }
+
+    fn seed_labeled(c: &mut Connection, id: &str, gist: &str, labels: &str, origin: &str) {
+        c.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, labels_json, content_sha256, origin_uri,
+              lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES (?1, 'ws', 'learning', ?2, ?3, 'x', ?4, 'active', 't', 't', 't')",
+            params![id, gist, labels, origin],
+        )
+        .unwrap();
+    }
+
+    /// 标签重叠聚类：gist 两两相似度低于结晶阈值（只有标签路径能聚拢），
+    /// 共享主题标签 + ≥3 独立来源 → 结晶；再扫幂等。
+    #[test]
+    fn shared_topic_labels_crystallize_below_gist_threshold() {
+        let mut c = conn();
+        let gists = [
+            "报销需要发票才能走流程",
+            "发票是核销的关键凭证",
+            "财务审核先看票据齐不齐",
+            "缺票的单据一律退回补交",
+            "票据归档保留十年备查",
+        ];
+        let origins = ["doc://a", "doc://b", "turn://c", "doc://d", "turn://e"];
+        for (i, (g, o)) in gists.iter().zip(origins.iter()).enumerate() {
+            seed_labeled(&mut c, &format!("su_l{i}"), g, "[\"财务\",\"票据\"]", o);
+        }
+        // 前提自证：两两 bigram Dice 低于结晶阈值——聚类只能走标签重叠路径
+        for i in 0..gists.len() {
+            for j in (i + 1)..gists.len() {
+                let d = bigram_dice(&normalize_name(gists[i]), &normalize_name(gists[j]));
+                assert!(
+                    d < CRYSTAL_CLUSTER_SIMILARITY,
+                    "gist 对 ({i},{j}) dice={d:.2} 不低于阈值，前提不成立"
+                );
+            }
+        }
+
+        let mut outbox = Vec::new();
+        let rep = crystallize_scan(&c, "ws", "t2", &mut outbox).unwrap();
+        assert!(rep.crystals_created >= 1, "标签重叠应结晶: {rep:?}");
+
+        // 幂等：再扫不重复结晶
+        let rep2 = crystallize_scan(&c, "ws", "t3", &mut outbox).unwrap();
+        assert_eq!(rep2.crystals_created, 0);
+        assert_eq!(rep2.skipped_existing, rep.crystals_created);
+    }
+
+    /// `auto:` 来源标记不构成主题重叠：仅共享 auto 标签的无关记忆不聚簇。
+    #[test]
+    fn auto_labels_never_cluster_unrelated_memories() {
+        let mut c = conn();
+        seed_labeled(&mut c, "su_a1", "客户偏好 PDF 报表", "[\"auto:distill\"]", "thread://t1");
+        seed_labeled(&mut c, "su_a2", "构建产物一律放 dist 目录", "[\"auto:distill\"]", "thread://t2");
+        seed_labeled(&mut c, "su_a3", "周报每周五下午发送", "[\"auto:distill\"]", "thread://t3");
+        let mut outbox = Vec::new();
+        let rep = crystallize_scan(&c, "ws", "t", &mut outbox).unwrap();
+        assert_eq!(rep.crystals_created, 0, "auto 来源标记不得聚出无关结晶: {rep:?}");
     }
 }

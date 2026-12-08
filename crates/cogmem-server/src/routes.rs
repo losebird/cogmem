@@ -76,6 +76,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/bridges", delete(delete_bridge))
         // 技能目录（issue #3 ui-kit 数据源）
         .route("/v1/skills", get(list_skills))
+        // 首页只读聚合（P1b）：统计磁贴 + 按日活动日历
+        .route("/v1/stats", get(stats))
+        .route("/v1/activity", get(activity))
         // Streamable HTTP MCP（issue #8）：任意 MCP 宿主免子进程直挂；
         // 同一 rmcp 服务与工具面，POST/GET(SSE)/DELETE 由服务内部分派
         .route_service("/mcp", crate::mcp::CogmemMcp::http_service(state.clone()))
@@ -1433,6 +1436,38 @@ async fn list_skills(State(state): State<AppState>, Query(q): Query<SkillsQuery>
     });
     match fut.await {
         Ok(Ok(rows)) => (StatusCode::OK, Json(serde_json::to_value(&rows).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+// ── 首页只读聚合（P1b） ────────────────────────────────────────────────
+
+/// `GET /v1/stats` — 统计磁贴计数（read_only）。
+async fn stats(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        crate::stats::stats(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// `GET /v1/activity` — 按日活动日历（read_only）。
+async fn activity(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        crate::stats::activity(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }

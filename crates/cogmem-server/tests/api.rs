@@ -1304,3 +1304,65 @@ async fn propose_memory_is_searchable_as_draft_ryow() {
     assert_eq!(hits[0].lifecycle, "draft");
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+// ── P1b 首页只读聚合（stats / activity） ───────────────────────────────
+
+#[tokio::test]
+async fn stats_and_activity_endpoints_readonly() {
+    let env = test_env();
+    let app = router(env.state.clone());
+    let ro = env.state.tokens.read_only_token();
+
+    // 无 token → 401
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/v1/stats", None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // read_only → 200，空库如实零
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/v1/stats?workspace_id=ws", Some(ro), None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["memories"], 0);
+    assert_eq!(v["keywords"], 0);
+    assert_eq!(v["crystals"], 0);
+    assert_eq!(v["wiki_topics"], 0);
+
+    // 日历：91 天零填充序列
+    let resp = app
+        .clone()
+        .oneshot(req("GET", "/v1/activity?workspace_id=ws", Some(ro), None, None))
+        .await
+        .unwrap();
+    let v = body_json(resp).await;
+    let days = v["days"].as_array().unwrap();
+    assert_eq!(days.len(), 91);
+    assert!(days.iter().all(|d| d["count"] == 0));
+
+    // observe（agent 档）后今日 +1，总计 1
+    let as_ = env.state.tokens.agent_standard_token();
+    let resp = app
+        .clone()
+        .oneshot(req("POST", "/v1/observe", Some(&as_), None, Some(json!({
+            "workspace_id": "ws", "stream_id": "s1", "event_type": "turn"
+        }))))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .oneshot(req("GET", "/v1/activity?workspace_id=ws", Some(ro), None, None))
+        .await
+        .unwrap();
+    let v = body_json(resp).await;
+    let days = v["days"].as_array().unwrap();
+    let total: i64 = days.iter().map(|d| d["count"].as_i64().unwrap()).sum();
+    assert_eq!(total, 1);
+    assert_eq!(days.last().unwrap()["count"], 1);
+    std::fs::remove_dir_all(&env.dir).ok();
+}

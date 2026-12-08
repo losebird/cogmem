@@ -1,113 +1,244 @@
-import { useEffect, useState } from "react";
-import * as Tabs from "@radix-ui/react-tabs";
-import { api, getBase, getToken, getWs, saveCfg } from "./api";
+import { useEffect, useRef, useState } from "react";
+import { api, getWs } from "./api";
 import ContextChips from "./components/ContextChips";
 import ImpasseCard from "./components/ImpasseCard";
 import ActionAdvicesBanner from "./components/ActionAdvicesBanner";
 import DigestReviewPanel from "./components/DigestReviewPanel";
 import ExtendedMindWorkspace from "./components/ExtendedMindWorkspace";
 import SkillWorldPanel from "./components/SkillWorldPanel";
+import { I18nProvider, useI18n } from "./i18n";
+import { useShellPrefs, type ShellPrefs } from "./prefs";
+import { ALL_ENTRIES, PLACEHOLDER_KEYS, type ViewId } from "./shell/nav";
+import { CommandPalette, type PaletteItem } from "./shell/CommandPalette";
+import { EmptyState } from "./shell/EmptyState";
+import { Home } from "./shell/Home";
+import { Sidebar } from "./shell/Sidebar";
+import { TopBar } from "./shell/TopBar";
 
-/**
- * CogMem 控制台（SPEC §5.1 六大模块）：
- * ContextChips / ImpasseCard / ActionAdvicesBanner /
- * DigestReviewPanel / ExtendedMindWorkspace / SkillAndWorld+CognitiveSettings。
- */
-export default function App() {
-  const [base, setBase] = useState(getBase());
-  const [token, setToken] = useState(getToken());
-  const [ws, setWs] = useState(getWs());
-  const [health, setHealth] = useState<string>("○ 未连接");
+/** 六大既有模块（SPEC §5.1）保留为路由目标，不做替换。 */
+const MODULE_VIEWS: ViewId[] = [
+  "context",
+  "skills",
+  "workspace",
+  "digest",
+  "advice",
+  "impasse",
+];
+
+function Shell({
+  prefs,
+  patch,
+}: {
+  prefs: ShellPrefs;
+  patch: (p: Partial<ShellPrefs>) => void;
+}) {
+  const { t, lang } = useI18n();
+  const [view, setView] = useState<ViewId>("home");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number>(0);
+  const [health, setHealth] = useState({ ok: false, detail: "" });
 
   useEffect(() => {
+    let live = true;
     api
       .get("/v1/health")
-      .then((h) => setHealth(`● 已连接 v${h.version}`))
-      .catch((e) => setHealth(`○ ${e.message ?? e}`));
-  }, [base, token]);
+      .then((h) => live && setHealth({ ok: true, detail: String(h.version) }))
+      .catch((e) =>
+        live && setHealth({ ok: false, detail: String(e.message ?? e) }),
+      );
+    return () => {
+      live = false;
+    };
+  }, []);
 
-  const save = () => {
-    saveCfg(base, token, ws);
-    location.reload();
+  useEffect(() => {
+    document.title = t("app.title");
+  }, [lang, t]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2500);
   };
 
-  const inputCls =
-    "bg-[#1a212b] border border-[#2c3641] rounded-md px-2 py-1 text-sm";
+  const go = (v: ViewId) => {
+    setView(v);
+    setPaletteOpen(false);
+  };
+
+  const rebuild = () => {
+    api
+      .post("/v1/rebuild")
+      .then(() => showToast(t("toast.rebuild.ok")))
+      .catch(() => showToast(t("toast.rebuild.fail")));
+  };
+
+  const mute = () => {
+    const id = window.prompt(t("action.mute.prompt"));
+    if (!id) return;
+    api
+      .post(`/v1/memories/${encodeURIComponent(id)}/mute`, {
+        workspace_id: getWs(),
+        mute: true,
+      })
+      .then(() => showToast(t("toast.mute.ok")))
+      .catch(() => showToast(t("toast.mute.fail")));
+  };
+
+  const items: PaletteItem[] = [
+    {
+      id: "home",
+      label: t("nav.home"),
+      icon: "home",
+      group: "pages",
+      run: () => go("home"),
+    },
+    ...ALL_ENTRIES.map((e) => ({
+      id: e.id,
+      label: t(e.labelKey),
+      icon: e.icon,
+      group: "pages" as const,
+      run: () => go(e.id),
+    })),
+    {
+      id: "act-theme",
+      label: t("action.theme"),
+      icon: prefs.theme === "dark" ? "sun" : "moon",
+      group: "actions",
+      run: () => patch({ theme: prefs.theme === "dark" ? "light" : "dark" }),
+    },
+    {
+      id: "act-density",
+      label: t("action.density"),
+      icon: "settings",
+      group: "actions",
+      run: () =>
+        patch({
+          density: prefs.density === "compact" ? "comfortable" : "compact",
+        }),
+    },
+    {
+      id: "act-rail",
+      label: t("action.rail"),
+      icon: "rail",
+      group: "actions",
+      run: () => patch({ rail: !prefs.rail }),
+    },
+    {
+      id: "act-lang",
+      label: t("action.lang"),
+      icon: "globe",
+      group: "actions",
+      run: () => patch({ lang: lang === "zh" ? "en" : "zh" }),
+    },
+    {
+      id: "act-settings",
+      label: t("action.settings"),
+      icon: "settings",
+      group: "actions",
+      run: () => setSettingsOpen(true),
+    },
+    {
+      id: "act-rebuild",
+      label: t("action.rebuild"),
+      icon: "rebuild",
+      group: "actions",
+      run: rebuild,
+    },
+    { id: "act-mute", label: t("action.mute"), icon: "mute", group: "actions", run: mute },
+  ];
+
+  const renderView = () => {
+    switch (view) {
+      case "home":
+        return (
+          <Home onNavigate={go} onOpenSearch={() => setPaletteOpen(true)} />
+        );
+      case "context":
+        return <ContextChips />;
+      case "skills":
+        return <SkillWorldPanel />;
+      case "workspace":
+        return <ExtendedMindWorkspace />;
+      case "digest":
+        return <DigestReviewPanel />;
+      case "advice":
+        return <ActionAdvicesBanner />;
+      case "impasse":
+        return <ImpasseCard />;
+      default: {
+        const k = PLACEHOLDER_KEYS[view];
+        const e = ALL_ENTRIES.find((x) => x.id === view);
+        return (
+          <EmptyState
+            icon={e?.icon ?? "box"}
+            title={t(k.title)}
+            desc={t(k.desc)}
+          />
+        );
+      }
+    }
+  };
 
   return (
-    <div className="min-h-screen">
-      <header className="flex flex-wrap items-center gap-2 border-b border-[#232a33] px-5 py-3">
-        <h1 className="mr-3 text-base font-semibold">CogMem 控制台</h1>
-        <input
-          className={inputCls}
-          size={26}
-          placeholder="http://127.0.0.1:PORT"
-          value={base}
-          onChange={(e) => setBase(e.target.value)}
+    <div className="flex h-screen overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
+      <Sidebar
+        view={view}
+        rail={prefs.rail}
+        onNavigate={go}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <TopBar
+          rail={prefs.rail}
+          prefs={prefs}
+          patch={patch}
+          health={health}
+          settingsOpen={settingsOpen}
+          setSettingsOpen={setSettingsOpen}
+          onToggleRail={() => patch({ rail: !prefs.rail })}
+          onOpenPalette={() => setPaletteOpen(true)}
         />
-        <input
-          className={inputCls}
-          size={34}
-          type="password"
-          placeholder="Bearer Token"
-          value={token}
-          onChange={(e) => setToken(e.target.value)}
-        />
-        <input
-          className={inputCls}
-          size={12}
-          placeholder="workspace_id"
-          value={ws}
-          onChange={(e) => setWs(e.target.value)}
-        />
-        <button
-          className="rounded-md bg-[#24466e] px-3 py-1 text-sm hover:bg-[#2d5788]"
-          onClick={save}
-        >
-          保存
-        </button>
-        <span className="text-xs text-[#7c8794]">{health}</span>
-      </header>
+        <main className="flex-1 overflow-auto">
+          <div className={MODULE_VIEWS.includes(view) ? "p-6" : "h-full"}>
+            {renderView()}
+          </div>
+        </main>
+      </div>
 
-      <Tabs.Root defaultValue="chips" className="px-5 py-4">
-        <Tabs.List className="mb-4 flex flex-wrap gap-1 border-b border-[#232a33]">
-          {[
-            ["chips", "上下文胶囊"],
-            ["impasse", "中断卡片"],
-            ["advice", "行动建议"],
-            ["digest", "批量审阅"],
-            ["mind", "工作区"],
-            ["world", "技能与设置"],
-          ].map(([value, label]) => (
-            <Tabs.Trigger
-              key={value}
-              value={value}
-              className="rounded-t-md px-3 py-1.5 text-sm text-[#8b96a5] data-[state=active]:border-b-2 data-[state=active]:border-[#5b8dd9] data-[state=active]:text-[#d7dee8]"
-            >
-              {label}
-            </Tabs.Trigger>
-          ))}
-        </Tabs.List>
+      <CommandPalette
+        open={paletteOpen}
+        items={items}
+        onClose={() => setPaletteOpen(false)}
+      />
 
-        <Tabs.Content value="chips">
-          <ContextChips />
-        </Tabs.Content>
-        <Tabs.Content value="impasse">
-          <ImpasseCard />
-        </Tabs.Content>
-        <Tabs.Content value="advice">
-          <ActionAdvicesBanner />
-        </Tabs.Content>
-        <Tabs.Content value="digest">
-          <DigestReviewPanel />
-        </Tabs.Content>
-        <Tabs.Content value="mind">
-          <ExtendedMindWorkspace />
-        </Tabs.Content>
-        <Tabs.Content value="world">
-          <SkillWorldPanel />
-        </Tabs.Content>
-      </Tabs.Root>
+      {toast && (
+        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-md border border-[var(--border)] bg-[var(--panel)] px-4 py-2 text-sm shadow-lg">
+          {toast}
+        </div>
+      )}
     </div>
+  );
+}
+
+export default function App() {
+  const [prefs, patch] = useShellPrefs();
+  return (
+    <I18nProvider lang={prefs.lang}>
+      <Shell prefs={prefs} patch={patch} />
+    </I18nProvider>
   );
 }

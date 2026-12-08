@@ -7,5 +7,6 @@ pub mod events;
 pub mod mcp;
 pub mod routes;
 pub mod state;
+pub mod stats;
 pub mod telemetry;
 pub mod ui;

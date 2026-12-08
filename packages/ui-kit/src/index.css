@@ -1,12 +1,80 @@
 @import "tailwindcss";
 
+/* 应用壳设计令牌：暗色为默认，[data-theme] 在 <html> 上切换。
+   六大既有模块与首页共用同一组令牌（P1b 起无硬编码调试配色）。 */
 :root {
   color-scheme: dark;
+  --bg: #10141a;
+  --fg: #d7dee8;
+  --muted: #7c8794;
+  --border: #232a33;
+  --panel: #161c24;
+  --hover: #1a212b;
+  --accent: #5b8dd9;
+  --accent-soft: #24466e;
+  --accent-fg: #8fb4e3;
+  --success-fg: #b8dcb8;
+  --success-bg: #2a4a2a;
+  --success-border: #356035;
+  --warn-fg: #f0e2b6;
+  --warn-bg: #4a3d1e;
+  --warn-border: #6e5a24;
+  --danger-fg: #e8b4b4;
+  --danger-bg: #472525;
+  --danger-border: #6e3a3a;
+  --code-bg: #0c1015;
+  --input-bg: #1a212b;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f6f8;
+  --fg: #1d242e;
+  --muted: #66707c;
+  --border: #dfe3e8;
+  --panel: #ffffff;
+  --hover: #e9edf1;
+  --accent: #2f62b0;
+  --accent-soft: #dce7f5;
+  --accent-fg: #24508f;
+  --success-fg: #22683a;
+  --success-bg: #e2f2e6;
+  --success-border: #bcdcbc;
+  --warn-fg: #7c5c14;
+  --warn-bg: #fbf3da;
+  --warn-border: #e8d5a0;
+  --danger-fg: #a63a32;
+  --danger-bg: #fbeae8;
+  --danger-border: #eec4bf;
+  --code-bg: #f4f6f8;
+  --input-bg: #ffffff;
+}
+
+/* 首页大标题：衬线展示字（系统衬线栈，无外部字体依赖） */
+.font-display {
+  font-family: "Songti SC", "Noto Serif CJK SC", "Noto Serif SC", SimSun,
+    Georgia, "Times New Roman", serif;
+}
+
+/* 密度：rem 级缩放，壳与模块一起生效 */
+html[data-density="comfortable"] {
+  font-size: 16px;
+}
+html[data-density="compact"] {
+  font-size: 14px;
 }
 
 body {
   margin: 0;
   font-family: system-ui, "Microsoft YaHei", sans-serif;
-  background: #10141a;
-  color: #d7dee8;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* Tauri 窗口拖拽（浏览器中无副作用） */
+.drag-region {
+  -webkit-app-region: drag;
+}
+.no-drag {
+  -webkit-app-region: no-drag;
 }

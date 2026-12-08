@@ -1,0 +1,204 @@
+# CogMem × Nowledge Mem 功能对齐与全平台客户端计划
+
+**目标**：以 Nowledge Mem 0.10.130 的逆向产物（`E:\Download\rea-webdist-analysis.json`、680 个 i18n 命名空间、328 条路由、48 张真机截图）作为功能规格书，独立实现 CogMem 缺失的功能/UI/UX，最终交付可安装的全平台桌面客户端。**不复制对方代码，不隐匿来源；功能与交互对齐，实现全部自写。**
+
+许可边界：对方代码许可证未确认（搜索无结果）。本计划所有 PR 只写 CogMem 自己的代码；若日后确认对方开源且许可宽松，复用须带署名，另行立项。
+
+## 差距地图（Nowledge 有 → CogMem 现状 → 落点 PR）
+
+| Nowledge Mem 能力 | CogMem 现状（SPEC v1.2） | 落点 |
+|---|---|---|
+| 可安装桌面客户端（Tauri+WebView2） | 仅 daemon + 内嵌 `/ui` 控制台 + fde-x-desktop 适配器 | P0、P10 |
+| 应用壳：侧边栏/顶 tab/命令面板/密度/主题/i18n | ui-kit 六模块，无应用壳 | P1 |
+| 记忆列表/详情/搜索/筛选/排序/批量（带 preview）/静音 | search+mute REST 有，无列表/批量 UX | P2 |
+| 会话 threads：导入/导出/分享/watcher/转录/minimap | 仅 observe() 摄取，无 thread 模型 | P3 |
+| 蒸馏队列/分诊/逐条蒸馏/后台面板 | triage_distill+sleep_worker 在内核，无用户面 | P4 |
+| 知识图谱：2D/3D/总览/探索/边检查器/社区/重要度 | HawDB 图在内核，无可视化/社区检测 | P5 |
+| Wiki 生成/摘要/导出 + 知识树浏览 | VFS 浏览有，无 wiki/树集合 | P6 |
+| AI 对话助手（AI Now）+ 建议 + 工具条 | context-pack 有，无对话面 | P7 |
+| 技能：列表/ builder/curator/outcome/eval | skill 存储+dry-run 在内核，无 UX | P8 |
+| 全局搜索 Ctrl+K | 无 | P1 |
+| onboarding 向导/实验室隔离/诊断恢复 UX | rebuild/restore 有，无向导与恢复面 | P9 |
+| 设置：服务商验证/取模型/预算/模型健康 | model_router 有，设置 UX 半 | P9 |
+| 首页 feed/活动日历/journal/简报 | today.md+ai_brief 有，无 feed UI | P9（并入） |
+
+**明确不做（初版范围外，理由）**：团队/SSO/成员目录（本地-first 铁律 0.1，企业特性另立项）；云隧道/远程访问/QR 连接（违反铁律 7 本地回环）；Nowledge Bridge 跨 Agent 消息箱（新协议面，另立项）；GitHub/Notion/Obsidian 等连接器套件（仅保留 MCP 与 ontology/sync）；移动端分享收件箱。
+
+**保留的 CogMem 差异化（不因对齐而削弱）**：单调严格规则合并 + `compileChecked`、precheck/Impasse 顾问、entity_xref 消歧、级联擦除、RYOW、三重持久性分离、Surprise+Novelty 双门控、skill dry-run 晋升、OKF 加密导出。
+
+## 依赖图
+
+```
+P0 ─┬─ P1 ─┬─ P2 ──────── P7
+    │      ├─ P3 ─ P4     │
+    │      ├─ P5 ─ P6     │
+    │      ├─ P8          │
+    │      └─ P9          │
+    └────────────────── P10（需 P0,P1,P2,P9）
+```
+
+P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 等 P3，P6 等 P5，P7 等 P2，P9 等 P1，P10 收尾。
+
+## PR 清单（落地顺序）
+
+### P0 客户端壳脚手架：Tauri 侧车托管 daemon
+**Why**：目标是可安装全平台客户端；先把 daemon 生命周期与 webview 加载这条主干打通，后续所有 UI PR 才有宿主。
+- 依赖：无（从 trunk 分支）
+- 文件：`apps/desktop/`（新）、`Cargo.toml`（workspace member）、`scripts/build-desktop.sh`
+- 变更：Tauri v2 应用 crate，启动时 spawn `cogmem` 侧车、读 `~/.cogmem/runtime.json` 拿端口与 token、webview 加载 `http://127.0.0.1:<port>/ui`；退出时级联停止侧车
+- 结果：Windows 本机 `cargo tauri dev` 起窗，内嵌控制台加载
+- 验证：
+  - [x] unit：runtime.json 解析与端口探测测试（`cargo test -p cogmem-desktop` 2 passed，父会话复跑）
+  - [x] live：P0-desktop.png / P0-desktop-spawn.png 读回确认；attach 与 spawn 两条路径均起窗加载 /ui；级联停 ≤1s 且只杀自spawn侧车
+  - [x] perf：attach 155–247ms、release spawn 468ms，< 500ms 门禁 PASS；trunk 基线即「无壳直接起 daemon」不适用，改用门禁本身
+- 已知缺口（记录不阻塞）：daemon 起不来时无用户态错误对话框（仅 stderr+exit 1）；级联停为硬 kill，优雅退出延后；debug 构建 cogmem.exe ~60s hawdb-checkpoint 栈溢出为存量 bug（根因：hawdb 0.44 自动 checkpoint 线程默认 1MB 栈 + 默认配置开 BackgroundMaintenance），修复在途：显式关 capability + 自驱 16MB 栈 checkpoint 线程
+- 状态：已 commit（apps/、Cargo.toml、Cargo.lock、scripts/build-desktop.sh）
+
+### P1 应用壳与设计系统
+**Why**：Nowledge 的导航骨架（侧边栏/顶 tab/命令面板/密度/i18n）是其 UX 的承载结构；先立壳，功能才有位置。
+- 依赖：P0
+- 文件：`packages/ui-kit/**`
+- 变更：侧边栏（知识/AI 分组）、顶 tab、Ctrl+K 命令面板、主题与密度、zh/en i18n 骨架、空态组件
+- 结果：空数据下完整应用壳渲染
+- 验证：
+  - [x] unit：i18n key 完整性测试（`npm run test`：65 keys zh/en complete，父会话复跑通过）
+  - [x] live：截图 P1-shell / P1-palette / P1-module-skills / P1-dark-empty；持久化 reload 后 dark+compact 保持（p1-ui-check.cjs）
+  - [x] perf：FCP 中位 56ms、DCL 22ms（p1-perf.cjs 3 次中位，谓词 <1000ms PASS）。trunk 基线未单独测：旧控制台产物已被 P1 重建覆盖，改为记录 build gzip 61KB 作对照
+- 评审门控：是（交互变更）——待操作者审阅 P1 diff 与截图后合并
+
+### P1b 设计语言统一 + 首页对齐（操作者反馈插单）
+**Why**：操作者对比 Nowledge 后指出首页过薄、且旧控制台模块以调试暗色塞进浅色壳（技能页最明显）。壳合格但内容区视觉语言分裂，后续 PR 会在错误语言上继续盖楼。
+- 依赖：P1；P2/P7/P8 的内容页改在 P1b 的设计语言上做
+- 文件：`packages/ui-kit/**`、`crates/cogmem-server`（仅新增 stats/calendar 两个只读 REST）、重建 embed 产物
+- 变更：(a) 六个存量模块与工作台视图全部改用设计 token 重绘（浅/暗双主题），去掉硬编码调试配色；(b) 首页对齐 Nowledge 结构：大标题、统计磁贴（记忆/关键词/悟晶/wiki 主题）、活动日历网格、通知行、时间线 tab+搜索、底部提问条（P7 前禁用态并如实标注）；(c) 内容区设计原语：卡片/分区头/tab/主 CTA/通知条
+- 结果：技能页与工作台在两种主题下均为产品级视觉；首页结构对齐参考图
+- 验证：
+  - [x] unit：i18n 95 keys zh/en 绿（父会话复跑）；`cargo test -p cogmem-server` 28 passed 含 stats/activity 只读端点测试
+  - [x] live：P1b-home-light/dark、P1b-skills-light/dark、P1b-workspace-light 读回确认；暗色调试控制台消失；首页结构与 08-home.png 对照成立
+  - [x] perf：FCP 中位 72ms、DCL 23ms（p1-perf.cjs，<1000ms PASS）
+- 评审门控：是（交互与视觉变更）——待操作者审阅 P1b 截图后与 P1 一并合并
+
+### P2 记忆视图
+**Why**：记忆是一等公民；列表/搜索/批量是用户最高频路径。
+- 依赖：P1
+- 文件：`packages/ui-kit/**`、`crates/cogmem-server`（memories list/filter/bulk REST）、`crates/cogmem-core`
+- 变更：全部/活跃/已归档 tab、搜索、筛选排序、批量移动/删除（先 preview 再执行）、静音、详情抽屉
+- 结果：seed 数据下记忆可浏览可批量操作
+- 验证：
+  - [ ] unit：bulk preview/commit 幂等测试（`409` 刷新）
+  - [ ] live：seed 50 条记忆走完整批量流程
+  - [ ] perf：`search_fast_p95_ms` < 100ms @ 10k 记忆；先测 trunk 基线
+- 评审门控：是
+
+### P3 会话 threads 模型与导入
+**Why**：Nowledge 的 watcher+导入是其数据入口；CogMem 只有 observe()，没有会话资产。
+- 依赖：P1
+- 文件：`crates/cogmem-core`（thread 模型+watcher）、`crates/cogmem-server`（threads REST）、`packages/ui-kit/**`
+- 变更：扫描本地 AI 工具会话目录（Claude Code/Codex）、watcher 增量同步、转录视图、导入/导出
+- 结果：导入真实会话fixture，转录渲染，导出 roundtrip 一致
+- 验证：
+  - [ ] unit：watcher 增量去重测试
+  - [ ] live：导入 fixture 会话 + 导出 roundtrip sha256 一致
+  - [ ] perf：1000 消息会话导入 p95 < 5s；先测 trunk 基线
+- 评审门控：是
+
+### P4 蒸馏队列与分诊 UX
+**Why**：内核已有 triage_distill/sleep_worker，缺用户面队列与分诊审阅；这是记忆质量的闸门。
+- 依赖：P3
+- 文件：`crates/cogmem-server`、`packages/ui-kit/**`、`crates/cogmem-core`（队列状态暴露）
+- 变更：蒸馏队列面板、分诊三选一、逐消息蒸馏、后台进度、SSE 推送
+- 结果：seed 会话触发蒸馏，队列消费后产出记忆
+- 验证：
+  - [ ] unit：队列重试与幂等（idempotency_key）
+  - [ ] live：e2e 导入→蒸馏→记忆出现（复用 Nowledge 验证过的场景）
+  - [ ] perf：单会话蒸馏墙钟 < 2min @ 161 消息；先测 trunk 基线
+- 评审门控：否（内核行为不变，仅新增面）
+
+### P5 知识图谱可视化
+**Why**：图是 Nowledge 的核心卖点；HawDB 图已在内核，缺可视化与社区检测。
+- 依赖：P1（后端部分可与 P1 并行）
+- 文件：`crates/cogmem-core`（community detect/importance 作业）、`crates/cogmem-server`（graph REST）、`packages/ui-kit/**`
+- 变更：2D canvas 视图（总览/探索）、边检查器、社区检测作业、重要度；3D 留 P5b 可选
+- 结果：seed 图渲染节点簇，检查器可读边
+- 验证：
+  - [ ] unit：community detect 纯函数测试
+  - [ ] live：seed 10k 节点渲染 + 点击检查器
+  - [ ] perf：图查询 p95 < 200ms @ 10k 节点；先测 trunk 基线
+- 评审门控：否
+
+### P6 Wiki 生成与知识树
+**Why**：Nowledge 把图整理成主题页；CogMem 的 crystals/ontology 可直接喂给同一生成器。
+- 依赖：P5
+- 文件：`crates/cogmem-core`（wiki 生成）、`crates/cogmem-server`、`packages/ui-kit/**`
+- 变更：wiki 主题页生成/摘要/导出、知识树集合浏览（按日期/标签/类型）
+- 结果：seed 数据生成 wiki 页并可导出
+- 验证：
+  - [ ] unit：生成器确定性测试
+  - [ ] live：seed→wiki 页渲染→导出 md
+  - [ ] perf：不适用（离线作业）
+- 评审门控：否
+
+### P7 对话助手（AI Now 对齐）
+**Why**：对话面是记忆的消费入口；context-pack 已备，缺聊天壳与建议条。
+- 依赖：P2
+- 文件：`crates/cogmem-server`（chat 端点 over context-pack）、`packages/ui-kit/**`
+- 变更：聊天界面、记忆引用标注、建议 chips、零 LLM 降级提示
+- 结果：提问返回带记忆引用的回答；无 Key 时降级到 today.md
+- 验证：
+  - [ ] unit：context-pack 注入完整性测试
+  - [ ] live：seed 记忆后提问命中引用
+  - [ ] perf：首 token p95 < 2s（有 LLM）；先测 trunk 基线
+- 评审门控：是
+
+### P8 技能 UX
+**Why**：内核有 skill 存储/dry-run/晋升，缺 builder/curator/outcome 面。
+- 依赖：P1
+- 文件：`crates/cogmem-server`（skills REST）、`packages/ui-kit/**`
+- 变更：技能列表/详情、手动创建、curator 提案审阅、outcome 记录、依赖失效提示
+- 结果：UI 创建技能并看到 dry-run 记录
+- 验证：
+  - [ ] unit：bound_deps 失效判定测试
+  - [ ] live：UI 创建→dry-run→verified 晋升路径
+  - [ ] perf：不适用
+- 评审门控：否
+
+### P9 onboarding/设置/实验室/诊断/首页
+**Why**：Nowledge 的首启向导与恢复 UX 是其工程成熟度体现；CogMem 的 rebuild/restore/降级状态需要用户面。
+- 依赖：P1
+- 文件：`packages/ui-kit/**`、`crates/cogmem-server`（settings/labs/diagnostics REST）
+- 变更：首启向导、服务商配置（验证/取模型）、实验室开关隔离、存储诊断与恢复入口、首页 feed/活动日历/简报
+- 结果：全新 profile 走完 onboarding 进入主界面
+- 验证：
+  - [ ] unit：labs 开关隔离测试（实验功能不污染默认面）
+  - [ ] live：fresh profile e2e onboarding
+  - [ ] perf：不适用
+- 评审门控：是
+
+### P10 全平台打包
+**Why**：最终交付物是可安装客户端。
+- 依赖：P0、P1、P2、P9
+- 文件：`apps/desktop/` bundler 配置、CI workflow
+- 变更：NSIS（win-x64）、dmg（mac arm64/x64）、AppImage+deb（linux x64）；图标/元数据；侧车二进制随包分发
+- 结果：Windows 本机安装→启动→主界面截图
+- 验证：
+  - [ ] unit：不适用
+  - [ ] live：安装后启动截图 + 导入→蒸馏 smoke
+  - [ ] perf：安装包 < 150MB；先测 trunk 基线
+- 评审门控：否
+
+## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
+
+- P2：悬停浮现行操作；导航 digest 徽标；低风险批量批准 + 类型过滤 pills；右侧常驻检查器 vs 详情抽屉二选一；**红线规则实时试跑器**（precheck 零 LLM 试跑面）；**制度文档替代链列表**（active/superseded + 已提取红线数 + 自动屏蔽说明）；ContextChips 公司级锁图标 + 逐 chip 跳过/静音
+- P3：线程行**结果 chips**（僵局求证次数/已验证技能/结晶贡献/偏好提取）+ 接入端过滤 + 增量扫描按钮
+- P5：图谱**社区椭圆底色 + 节点类型着色 + 悬停高亮**；子 tab：社区图谱/业务对象词表/跨系统实体消歧；重算社区聚类与同步连接器结构动作
+- P3：文档摄取后 feed  prepend 一条的模式
+- P5：图谱选中 dim 非邻接节点（focus+context）
+- P7：omni 捕获条三模式（记一笔/问知识库/导入文档）；试一问样例 chip
+- P9：首页 feed 阅读列 max-width 排版
+- 全局：Enter 提交一律带输入法合成态守卫（`!event.isComposing`）
+
+## 未证明事项
+
+- mac/linux 打包仅能在 CI 验证，本机无该两平台运行时
+- 3D 图谱（WebGL）未排入初版（P5b 可选）
+- 对方许可证状态未确认，复用路径保持关闭

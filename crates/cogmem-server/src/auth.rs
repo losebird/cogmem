@@ -77,6 +77,8 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         | ("GET", "/v1/fs/cat")
         | ("GET", "/v1/fs/grep")
         | ("GET", "/v1/metrics")
+        | ("GET", "/v1/stats")
+        | ("GET", "/v1/activity")
         | ("GET", "/v1/projection/status")
         | ("GET", "/v1/cognition/causal-trace")
         | ("GET", "/v1/ontology/inspect")
@@ -189,6 +191,9 @@ mod tests {
         assert_eq!(min_scope_for(&Method::POST, "/v1/memories/su_1/mute"), Some(Scope::Admin));
         assert_eq!(min_scope_for(&Method::POST, "/v1/proposals/prop_1/approve"), Some(Scope::Admin));
         assert_eq!(min_scope_for(&Method::GET, "/v1/proposals"), Some(Scope::ReadOnly));
+        // P1b 首页只读聚合
+        assert_eq!(min_scope_for(&Method::GET, "/v1/stats"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/activity"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::POST, "/v1/sleep/run"), Some(Scope::Admin));
     }
 

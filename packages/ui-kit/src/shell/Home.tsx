@@ -1,0 +1,224 @@
+import { useEffect, useState, type ReactElement } from "react";
+import { api, getWs } from "../api";
+import { useI18n } from "../i18n";
+import type { ViewId } from "./nav";
+import { Icon } from "./icons";
+import { Btn, Card, NotificationStrip, StatTile, TabRow } from "./ui";
+
+interface Stats {
+  memories: number;
+  keywords: number;
+  crystals: number;
+  wiki_topics: number;
+}
+interface ActivityDay {
+  date: string;
+  count: number;
+}
+
+/** 与服务端 /v1/activity 的 13 周窗口一致。 */
+const CAL_DAYS = 91;
+
+/** 首页（P1b 对齐参考结构）：大标题 → 统计磁贴+活动日历 → 通知行 →
+   时间线 tab+搜索 → 底部提问条（P7 前禁用态，如实标注）。 */
+export function Home({
+  onNavigate,
+  onOpenSearch,
+}: {
+  onNavigate: (v: ViewId) => void;
+  onOpenSearch: () => void;
+}): ReactElement {
+  const { t } = useI18n();
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [days, setDays] = useState<ActivityDay[] | null>(null);
+  const [digest, setDigest] = useState<any>(null);
+  const [tab, setTab] = useState("all");
+
+  useEffect(() => {
+    let live = true;
+    const ws = encodeURIComponent(getWs());
+    // 无后端时静默失败：磁贴/日历/通知行按零数据如实渲染
+    api
+      .get(`/v1/stats?workspace_id=${ws}`)
+      .then((s) => live && setStats(s))
+      .catch(() => {});
+    api
+      .get(`/v1/activity?workspace_id=${ws}`)
+      .then((a) => live && setDays(Array.isArray(a?.days) ? a.days : []))
+      .catch(() => {});
+    api
+      .get(`/v1/digest?workspace_id=${ws}`)
+      .then((d) => live && setDigest(d))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const cells: ActivityDay[] =
+    days && days.length === CAL_DAYS
+      ? days
+      : Array.from({ length: CAL_DAYS }, () => ({ date: "", count: 0 }));
+  const hasActivity = cells.some((c) => c.count > 0);
+
+  const p = digest?.pending_proposals?.length ?? 0;
+  const i = digest?.pending_interventions ?? 0;
+  const s = digest?.skills_needs_reverify ?? 0;
+  const pending = p + i + s;
+
+  const intensity = (count: number) => {
+    if (count <= 2) return "color-mix(in srgb, var(--accent) 35%, transparent)";
+    if (count <= 6) return "color-mix(in srgb, var(--accent) 65%, transparent)";
+    return "var(--accent)";
+  };
+
+  const timelineEmpty =
+    tab === "all"
+      ? t("home.timeline.empty.all")
+      : tab === "memories"
+        ? t("home.timeline.empty.memories")
+        : t("home.timeline.empty.activity");
+
+  return (
+    <div className="mx-auto flex min-h-full w-full max-w-5xl flex-col gap-6 px-8 py-8">
+      <div>
+        <h1 className="font-display text-3xl font-semibold tracking-wide">
+          {t("home.hello")}
+        </h1>
+        <p className="mt-2 text-sm text-[var(--muted)]">{t("home.desc")}</p>
+      </div>
+
+      <Card className="flex flex-col gap-6 lg:flex-row lg:items-center">
+        <div className="grid flex-1 grid-cols-2 gap-6 sm:grid-cols-4">
+          <StatTile value={stats?.memories ?? 0} label={t("home.stat.memories")} />
+          <StatTile value={stats?.keywords ?? 0} label={t("home.stat.keywords")} />
+          <StatTile value={stats?.crystals ?? 0} label={t("home.stat.crystals")} />
+          <StatTile value={stats?.wiki_topics ?? 0} label={t("home.stat.wiki")} />
+        </div>
+        <div className="shrink-0">
+          <div
+            className="grid grid-flow-col grid-rows-7 gap-1"
+            role="img"
+            aria-label={t("home.calendar.title")}
+          >
+            {cells.map((c, idx) => (
+              <span
+                key={idx}
+                title={c.date || undefined}
+                className={
+                  "h-3 w-3 rounded-[3px] " +
+                  (c.count > 0
+                    ? ""
+                    : "border border-[var(--border)]")
+                }
+                style={c.count > 0 ? { background: intensity(c.count) } : undefined}
+              />
+            ))}
+          </div>
+          {!hasActivity && (
+            <div className="mt-2 text-xs text-[var(--muted)]">
+              {t("home.calendar.empty")}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      <NotificationStrip
+        icon="bell"
+        action={
+          pending > 0 ? (
+            <Btn variant="secondary" onClick={() => onNavigate("digest")}>
+              {t("home.notif.action")}
+            </Btn>
+          ) : undefined
+        }
+      >
+        {pending > 0
+          ? t("home.notif.summary", { p, i, s })
+          : t("home.notif.empty")}
+      </NotificationStrip>
+
+      <div>
+        <div className="flex flex-wrap items-center gap-3">
+          <TabRow
+            label="timeline"
+            active={tab}
+            onChange={setTab}
+            items={[
+              { id: "all", label: t("home.tabs.all") },
+              { id: "memories", label: t("home.tabs.memories") },
+              { id: "activity", label: t("home.tabs.activity") },
+            ]}
+          />
+          <button
+            onClick={onOpenSearch}
+            title={t("home.search.title")}
+            className="ml-auto flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-sm text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--fg)]"
+          >
+            <Icon name="search" size={14} />
+            {t("home.search")}
+          </button>
+        </div>
+        <Card className="mt-3">
+          <p className="text-sm text-[var(--muted)]">{timelineEmpty}</p>
+        </Card>
+      </div>
+
+      {/* 底部提问条：P7 对话面落地前为禁用态，标注如实 */}
+      <div className="mt-auto flex flex-col gap-3 pt-2">
+        <svg
+          viewBox="0 0 200 90"
+          className="mx-auto h-20 w-auto"
+          aria-hidden="true"
+          fill="none"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M100 78V50" stroke="var(--accent)" strokeWidth="2.5" />
+          <path
+            d="M100 58c-14 0-22-8-22-20 12 0 22 8 22 20z"
+            fill="var(--accent-soft)"
+            stroke="var(--accent)"
+            strokeWidth="2"
+          />
+          <path
+            d="M100 50c14 0 22-8 22-20-12 0-22 8-22 20z"
+            fill="var(--accent-soft)"
+            stroke="var(--accent)"
+            strokeWidth="2"
+          />
+          <path
+            d="M70 30l2 5 5 2-5 2-2 5-2-5-5-2 5-2z"
+            stroke="var(--accent-fg)"
+            strokeWidth="1.5"
+          />
+          <path
+            d="M132 22l1.5 4 4 1.5-4 1.5-1.5 4-1.5-4-4-1.5 4-1.5z"
+            stroke="var(--accent-fg)"
+            strokeWidth="1.5"
+          />
+          <circle cx="86" cy="16" r="1.6" fill="var(--accent-fg)" />
+          <circle cx="120" cy="40" r="1.6" fill="var(--accent-fg)" />
+          <path d="M78 78h44" stroke="var(--muted)" strokeWidth="2" />
+        </svg>
+        <div className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--panel)] px-4 py-2.5 shadow-sm">
+          <span className="text-[var(--muted)]">
+            <Icon name="search" size={16} />
+          </span>
+          <input
+            disabled
+            placeholder={t("home.ask.disabled")}
+            className="flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--muted)]"
+          />
+          <button
+            disabled
+            title={t("home.ask.disabled")}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white opacity-50"
+          >
+            <Icon name="send" size={15} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

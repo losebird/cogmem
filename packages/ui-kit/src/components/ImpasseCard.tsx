@@ -1,12 +1,16 @@
 import { useState } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
+import { useI18n } from "../i18n";
+import { PageHeader } from "../shell/ui";
 
 /**
  * 模块 2 `ImpasseCard`（SPEC §5.1）：从 /v1/cognition/pending 断点恢复，
  * options 点选 + 「以后同类照此处理」（remember_rule → 规则提案），
  * idempotency_key 幂等；异键重复裁决 409 → 自动刷新。
+ * P1b：重绘到设计令牌，行为不变。
  */
 export default function ImpasseCard() {
+  const { t } = useI18n();
   const [caller, setCaller] = useState("console");
   const [session, setSession] = useState("s-console");
   const [items, setItems] = useState<any[] | null>(null);
@@ -52,32 +56,33 @@ export default function ImpasseCard() {
   };
 
   return (
-    <section className="space-y-3">
+    <section className="space-y-4">
+      <PageHeader title={t("nav.impasse")} subtitle={t("impasse.subtitle")} />
       <div className="flex flex-wrap gap-2">
         <input
-          className="w-32 rounded-md border border-[#2c3641] bg-[#1a212b] px-2 py-1 text-sm"
+          className="w-32 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]"
           placeholder="caller_id"
           value={caller}
           onChange={(e) => setCaller(e.target.value)}
         />
         <input
-          className="w-32 rounded-md border border-[#2c3641] bg-[#1a212b] px-2 py-1 text-sm"
+          className="w-32 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]"
           placeholder="session_id"
           value={session}
           onChange={(e) => setSession(e.target.value)}
         />
         <button
-          className="rounded-md bg-[#24466e] px-3 py-1 text-sm hover:bg-[#2d5788]"
+          className="rounded-md bg-[var(--accent)] px-3 py-1 text-sm text-white hover:opacity-90"
           onClick={load}
         >
           加载待裁决
         </button>
-        {error && <span className="text-sm text-[#c07070]">{error}</span>}
-        {notice && <span className="text-sm text-[#7fbf7f]">{notice}</span>}
+        {error && <span className="text-sm text-[var(--danger-fg)]">{error}</span>}
+        {notice && <span className="text-sm text-[var(--success-fg)]">{notice}</span>}
       </div>
 
       {(items ?? []).length === 0 && items !== null && (
-        <div className="text-xs text-[#7c8794]">（无待裁决中断）</div>
+        <div className="text-xs text-[var(--muted)]">（无待裁决中断）</div>
       )}
 
       {(items ?? []).map((it: any) => {
@@ -88,27 +93,27 @@ export default function ImpasseCard() {
         return (
           <div
             key={it.id}
-            className="rounded-lg border border-[#5a4a24] bg-[#1c1a12] p-3"
+            className="rounded-xl border border-[var(--warn-border)] bg-[var(--warn-bg)] p-4"
           >
             <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
-              <span className="rounded bg-[#6e5a24] px-2 py-0.5 text-[#f0e2b6]">
+              <span className="rounded bg-[var(--warn-border)] px-2 py-0.5 text-[var(--warn-fg)]">
                 {it.kind} / {it.mode}
               </span>
-              <span className="text-[#7c8794]">{it.id}</span>
+              <span className="text-[var(--muted)]">{it.id}</span>
               {payload?.confidence !== undefined && (
-                <span className="text-[#7c8794]">
+                <span className="text-[var(--muted)]">
                   confidence {Number(payload.confidence).toFixed(2)} ·
                   probes {payload.probe_hops_used}
                 </span>
               )}
             </div>
             {payload?.request && (
-              <pre className="mb-2 overflow-auto rounded bg-[#0c1015] p-2 text-[11px]">
+              <pre className="mb-2 overflow-auto rounded bg-[var(--code-bg)] p-2 text-[11px] text-[var(--fg)]/90">
                 {JSON.stringify(payload.request, null, 2)}
               </pre>
             )}
             {(payload?.citations ?? []).length > 0 && (
-              <div className="mb-2 text-[11px] text-[#8fb4e3]">
+              <div className="mb-2 text-[11px] text-[var(--accent-fg)]">
                 制度引文：
                 {payload.citations.map((c: any, i: number) => (
                   <div key={i}>
@@ -123,8 +128,8 @@ export default function ImpasseCard() {
                   key={o.id}
                   className={`rounded-md px-3 py-1 text-xs ${
                     pick === o.id
-                      ? "bg-[#2d5788] text-white"
-                      : "bg-[#2c3641] hover:bg-[#3a4652]"
+                      ? "bg-[var(--accent)] text-white"
+                      : "bg-[var(--hover)] text-[var(--fg)]/80 hover:text-[var(--fg)]"
                   }`}
                   onClick={() =>
                     setPicks((s) => ({
@@ -137,7 +142,7 @@ export default function ImpasseCard() {
                 </button>
               ))}
               {payload?.remember_choice_slot && (
-                <label className="flex items-center gap-1 text-xs text-[#8b96a5]">
+                <label className="flex items-center gap-1 text-xs text-[var(--muted)]">
                   <input
                     type="checkbox"
                     checked={picks[it.id]?.remember ?? false}
@@ -155,7 +160,7 @@ export default function ImpasseCard() {
                 </label>
               )}
               <button
-                className="rounded-md bg-[#24466e] px-3 py-1 text-xs hover:bg-[#2d5788]"
+                className="rounded-md bg-[var(--accent)] px-3 py-1 text-xs text-white hover:opacity-90"
                 onClick={() => resolve(it.id)}
               >
                 提交裁决

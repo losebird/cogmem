@@ -152,8 +152,9 @@ export const zh = {
   "empty.wiki.desc": "主题页生成与知识树浏览将在后续版本交付。",
   "empty.chat.title": "助手视图",
   "empty.chat.desc": "带记忆引用的对话将在后续版本交付。",
-  "empty.identity.title": "身份视图",
-  "empty.identity.desc": "身份档案与偏好设置将在后续版本交付。",
+  "empty.identity.title": "身份（此面尚未完成）",
+  "empty.identity.desc":
+    "身份档案计划聚合睡眠巩固生成的结晶（悟晶）与蒸馏分诊提取的偏好。当前可在「记忆」页按类型 crystal 筛选查看结晶；结晶由「技能 → 运行与运维 → Dry-run 沙箱回放」（/v1/sleep/run）生成。",
 
   /* ── P2 记忆视图追加区（并发合并：新键只加在本块内） ── */
   "memories.title": "记忆",
@@ -491,6 +492,22 @@ export const zh = {
   "graph.hint": "滚轮缩放 · 拖拽平移 · 点击节点或边查看详情 · 双击复位",
   /* ── FX 可读性修复追加块（ISSUE 4/6；并发合并：新键只加在本块内） ── */
   "home.feed.raw": "原始内容",
+  /* ── FX 七视图首跑引导追加块（GUIDE；并发合并：新键只加在本块内） ── */
+  "context.guide.title": "上下文包：注入宿主 agent 的制度与记忆",
+  "context.guide.body":
+    "点「组装上下文」按查询词实时组装。记忆经 /v1/observe 写入，或在「会话」页对会话点「提炼记忆」蒸馏入库；制度经本体提案在「批量审阅」批准后生效。",
+  "workspace.guide.title": "分节工作记忆 today.md 与 VFS 文件",
+  "workspace.guide.body":
+    "AI 晨报区由睡眠巩固写入：到「技能 → 运行与运维」点「Dry-run 沙箱回放」（/v1/sleep/run）生成。人工置顶区经 REST PUT /v1/working-memory 维护；/traces 与 /beliefs 下的文件来自 /v1/observe 摄取的事件。",
+  "digest.guide.title": "待审提案的批量裁决",
+  "digest.guide.body":
+    "提案来源：本体提案（REST /v1/ontology/propose 或 MCP）、技能提案（POST /v1/skills/proposals）、跨系统链接提案，以及「中断卡片」裁决时勾选「以后同类照此处理」生成的规则提案。点「加载审阅队列」拉取，勾选后批量批准/驳回。",
+  "advice.guide.title": "动作预检的手动试跑台",
+  "advice.guide.body":
+    "填 object_id / action_id / 参数点「预检」，返回裁决模式（advisory / blocked / breakdown）、制度引文与经验提示；引文来自已批准生效的本体提案。裁决不确定（breakdown）时生成中断卡片，到「中断卡片」页裁决。",
+  "impasse.guide.title": "预检熔断僵局的人工裁决",
+  "impasse.guide.body":
+    "中断由「行动建议」预检或宿主 agent 调 /v1/cognition/precheck 无法确定裁决时产生。列表按 caller_id + session_id 过滤，须与产生中断的调用一致才可见。点「加载待裁决」拉取。",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -648,8 +665,9 @@ export const en: Record<MsgKey, string> = {
   "empty.wiki.desc": "Topic-page generation and knowledge-tree browsing ship in a later release.",
   "empty.chat.title": "Assistant",
   "empty.chat.desc": "Chat with memory citations ships in a later release.",
-  "empty.identity.title": "Identity",
-  "empty.identity.desc": "Identity profile and preferences ship in a later release.",
+  "empty.identity.title": "Identity (not yet complete)",
+  "empty.identity.desc":
+    "The identity profile will aggregate crystals from nightly consolidation and preferences from distill triage. Crystals are already browsable in Memories filtered by type crystal; they are produced by sleep consolidation (Skills → Runtime & ops → Dry-run replay, or /v1/sleep/run).",
 
   /* ── P2 memories view append block (concurrent-merge safe) ── */
   "memories.title": "Memories",
@@ -995,4 +1013,20 @@ export const en: Record<MsgKey, string> = {
   "graph.hint": "Scroll to zoom · drag to pan · click a node or edge · double-click to reset",
   /* ── FX readability fix append block (ISSUE 4/6; concurrent-merge safe) ── */
   "home.feed.raw": "Raw content",
+  /* ── FX seven-view first-run guidance append block (GUIDE; concurrent-merge safe) ── */
+  "context.guide.title": "Context pack: policies and memories injected into the host agent",
+  "context.guide.body":
+    "Click the assemble button to build the pack from a query term. Memories are written via /v1/observe or distilled from threads on the Threads page; policies become active when ontology proposals are approved in Digest Review.",
+  "workspace.guide.title": "Sectioned working memory (today.md) and VFS files",
+  "workspace.guide.body":
+    "The AI brief section is written by sleep consolidation (Skills → Runtime & ops → Dry-run replay, i.e. /v1/sleep/run). The human-pinned section is maintained via REST PUT /v1/working-memory. /traces and /beliefs files come from /v1/observe ingestion.",
+  "digest.guide.title": "Batch adjudication of pending proposals",
+  "digest.guide.body":
+    "Proposals come from ontology proposals (/v1/ontology/propose or MCP), skill proposals (POST /v1/skills/proposals), cross-system link proposals, and rule proposals created when “以后同类照此处理” is checked while resolving an Impasse. Load the queue, select rows, then approve or reject in batch.",
+  "advice.guide.title": "Manual dry-run bench for action precheck",
+  "advice.guide.body":
+    "Fill object_id / action_id / params and run precheck to get the verdict mode (advisory / blocked / breakdown), policy citations and advisories; citations come from approved ontology proposals. An undecidable verdict (breakdown) creates an Impasse to resolve on the Impasse page.",
+  "impasse.guide.title": "Human adjudication of precheck-breakdown impasses",
+  "impasse.guide.body":
+    "Impasses are created when the Advice-page precheck or a host agent's /v1/cognition/precheck cannot decide. The list filters by caller_id + session_id, which must match the originating call. Load pending items to adjudicate.",
 };

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
 import { useI18n } from "../i18n";
-import { PageHeader } from "../shell/ui";
+import { Card, PageHeader, SectionHeader } from "../shell/ui";
 
 /**
  * 模块 2 `ImpasseCard`（SPEC §5.1）：从 /v1/cognition/pending 断点恢复，
@@ -80,6 +80,16 @@ export default function ImpasseCard() {
         {error && <span className="text-sm text-[var(--danger-fg)]">{error}</span>}
         {notice && <span className="text-sm text-[var(--success-fg)]">{notice}</span>}
       </div>
+
+      {/* FX 七视图引导追加块：首跑（未加载过）时说明中断从哪来、caller/session 过滤规则 */}
+      {items === null && (
+        <Card>
+          <SectionHeader title={t("impasse.guide.title")} />
+          <p className="max-w-3xl text-xs leading-relaxed text-[var(--muted)]">
+            {t("impasse.guide.body")}
+          </p>
+        </Card>
+      )}
 
       {(items ?? []).length === 0 && items !== null && (
         <div className="text-xs text-[var(--muted)]">（无待裁决中断）</div>

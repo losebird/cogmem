@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
-import { PageHeader } from "../shell/ui";
+import { Card, PageHeader, SectionHeader } from "../shell/ui";
 
 /**
  * 模块 3 `ActionAdvicesBanner`（SPEC §5.1）：确认抽屉顶部的建议横幅——
@@ -112,6 +112,16 @@ export default function ActionAdvicesBanner() {
         </button>
         {error && <span className="text-sm text-[var(--danger-fg)]">{error}</span>}
       </div>
+
+      {/* FX 七视图引导追加块：首跑（未预检过）时说明此面用途、数据来源与中断去向 */}
+      {!result && (
+        <Card>
+          <SectionHeader title={t("advice.guide.title")} />
+          <p className="max-w-3xl text-xs leading-relaxed text-[var(--muted)]">
+            {t("advice.guide.body")}
+          </p>
+        </Card>
+      )}
 
       {result && (
         <div

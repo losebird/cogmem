@@ -22,6 +22,14 @@ export function saveCfg(base: string, token: string, ws: string) {
   localStorage.setItem(K_WS, ws.trim() || "default");
 }
 
+/** 清除手动覆盖，回到自动连接：base 回落 location.origin（桌面壳每次
+   启动经初始化脚本重种 token），ws 回落 default。 */
+export function clearCfg() {
+  localStorage.removeItem(K_BASE);
+  localStorage.removeItem(K_TOKEN);
+  localStorage.removeItem(K_WS);
+}
+
 export class ApiError extends Error {
   status: number;
   body: unknown;

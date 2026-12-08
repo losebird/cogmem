@@ -1,5 +1,5 @@
 import { useState, type ReactElement } from "react";
-import { getBase, getToken, getWs, saveCfg } from "../api";
+import { clearCfg, getBase, getToken, getWs, saveCfg } from "../api";
 import { useI18n } from "../i18n";
 import type { ShellPrefs } from "../prefs";
 import { Icon } from "./icons";
@@ -97,24 +97,28 @@ export function TopBar({
 
       <button
         className={btn}
-        title={t("action.settings")}
-        aria-label={t("action.settings")}
+        title={t("action.settings.advanced")}
+        aria-label={t("action.settings.advanced")}
         onClick={() => setSettingsOpen(!settingsOpen)}
       >
         <Icon name="settings" />
       </button>
 
       <span
-        className="no-drag ml-1 max-w-40 truncate text-xs text-[var(--muted)]"
+        className={
+          "no-drag ml-1 max-w-40 truncate text-xs " +
+          (health.ok ? "text-[var(--muted)]" : "text-[var(--danger-fg)]")
+        }
         title={health.detail}
       >
-        {health.ok ? `● ${t("settings.connected")}` : `○ ${t("settings.disconnected")}`}
+        {health.ok ? `● ${t("settings.connected")}` : `○ ${t("settings.connection.failed")}`}
         {health.ok && health.detail ? ` v${health.detail}` : ""}
       </span>
 
       {settingsOpen && (
         <div className="no-drag absolute right-2 top-12 z-20 w-80 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-3 shadow-xl">
           <div className="flex flex-col gap-2 text-sm">
+            <p className="text-xs text-[var(--muted)]">{t("settings.advanced.note")}</p>
             <label className="flex flex-col gap-1">
               <span className="text-xs text-[var(--muted)]">{t("settings.base")}</span>
               <input className={inputCls} value={base} onChange={(e) => setBase(e.target.value)} />
@@ -132,15 +136,26 @@ export function TopBar({
               <span className="text-xs text-[var(--muted)]">{t("settings.ws")}</span>
               <input className={inputCls} value={ws} onChange={(e) => setWs(e.target.value)} />
             </label>
-            <button
-              className="rounded-md bg-[var(--accent-soft)] px-3 py-1.5 text-sm text-[var(--accent-fg)] hover:opacity-90"
-              onClick={() => {
-                saveCfg(base, token, ws);
-                location.reload();
-              }}
-            >
-              {t("settings.save")}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                className="rounded-md bg-[var(--accent-soft)] px-3 py-1.5 text-sm text-[var(--accent-fg)] hover:opacity-90"
+                onClick={() => {
+                  saveCfg(base, token, ws);
+                  location.reload();
+                }}
+              >
+                {t("settings.save")}
+              </button>
+              <button
+                className="rounded-md border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--muted)] hover:text-[var(--fg)]"
+                onClick={() => {
+                  clearCfg();
+                  location.reload();
+                }}
+              >
+                {t("settings.advanced.reset")}
+              </button>
+            </div>
           </div>
         </div>
       )}

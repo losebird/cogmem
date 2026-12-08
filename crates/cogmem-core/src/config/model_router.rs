@@ -9,6 +9,8 @@ use crate::error::{CogMemError, Result};
 
 enum Backend {
     DeepSeek(rig_core::providers::openai::OpenAI),
+    /// 用户自建 OpenAI 兼容网关：chat completions 方言 + 显式 base_url（Bearer 认证）。
+    Custom(rig_core::providers::openai::OpenAI),
     /// Messages 方言；`bearer_auth` 时走 `Authorization: Bearer`（AUTH_TOKEN 型网关）。
     Anthropic(rig_core::providers::anthropic::Anthropic),
 }
@@ -58,6 +60,15 @@ impl LlmRouter {
                 };
                 Backend::Anthropic(config.client())
             }
+            "custom" => {
+                use rig_core::providers::openai::wire::{OPENAI, OpenAIConfig};
+                // validated() 已保证 base_url 非空；OpenAI 兼容网关统一
+                // Bearer 认证 + {base}/chat/completions（OPENAI 方言默认）
+                let base = c.base_url.as_deref().unwrap_or("");
+                let config =
+                    OpenAIConfig::with_key(&OPENAI, c.api_key.clone()).with_base_url(base);
+                Backend::Custom(config.client())
+            }
             other => {
                 return Err(CogMemError::Invalid(format!(
                     "unsupported llm provider: {other}"
@@ -80,7 +91,7 @@ impl LlmRouter {
             self.reflex_model.clone()
         };
         let resp = match &self.backend {
-            Backend::DeepSeek(c) => c
+            Backend::DeepSeek(c) | Backend::Custom(c) => c
                 .chat(model)
                 .call(rig_core::completion::CompletionRequest::new(prompt))
                 .await,
@@ -115,6 +126,7 @@ mod tests {
             rerank: true,
             base_url: None,
             bearer_auth: false,
+            label: None,
         }
     }
 
@@ -134,5 +146,96 @@ mod tests {
     #[test]
     fn rejects_unsupported_provider() {
         assert!(LlmRouter::from_credentials(&creds("openai")).is_err());
+    }
+
+    #[test]
+    fn custom_requires_base_url_and_constructs_with_it() {
+        // 无 base_url：validated() 拒绝（无默认根地址可回落）
+        assert!(LlmRouter::from_credentials(&creds("custom")).is_err());
+        let mut c = creds("custom");
+        c.base_url = Some("https://gw.example.com/v1".into());
+        c.label = Some("内部网关".into());
+        let r = LlmRouter::from_credentials(&c).expect("construct");
+        assert_eq!(r.reflex_model, "m-reflex");
+        assert!(r.rerank);
+    }
+
+    /// 真实线形验证：mock OpenAI 兼容网关，断言请求路径 `{base}/chat/completions`、
+    /// Bearer 认证头与模型字段，并解析 chat completions 应答。
+    #[tokio::test]
+    async fn custom_backend_speaks_openai_chat_completions() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // 读到空行为止的请求头，再按 content-length 读体
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap() == 0 {
+                    panic!("client closed early");
+                }
+                head.push(byte[0]);
+            }
+            let head_str = String::from_utf8_lossy(&head).to_string();
+            let content_length: usize = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; content_length];
+            stream.read_exact(&mut body).unwrap();
+            let body_str = String::from_utf8(body).unwrap();
+
+            assert!(
+                head_str.starts_with("POST /v1/chat/completions "),
+                "head: {head_str}"
+            );
+            assert!(head_str
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-unit-test"));
+            let req: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+            assert_eq!(req["model"], "m-reflex");
+            assert!(req["messages"].is_array());
+
+            let resp = serde_json::json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m-reflex",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "OK" },
+                    "finish_reason": "stop",
+                }],
+                "usage": { "prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4 },
+            });
+            let resp_bytes = serde_json::to_vec(&resp).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                resp_bytes.len()
+            )
+            .unwrap();
+            stream.write_all(&resp_bytes).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut c = creds("custom");
+        c.base_url = Some(format!("http://{addr}/v1"));
+        let router = LlmRouter::from_credentials(&c).expect("construct");
+        let reply = router.complete("ping", false).await.expect("complete");
+        assert_eq!(reply.text, "OK");
+        assert_eq!(reply.input_tokens, 3);
+        server.join().unwrap();
     }
 }

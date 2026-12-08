@@ -10,6 +10,7 @@ export function ProviderPanel(): ReactElement {
   const [status, setStatus] = useState<any>(null);
   const [provider, setProvider] = useState("deepseek");
   const [apiKey, setApiKey] = useState("");
+  const [label, setLabel] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [reflex, setReflex] = useState("");
   const [synthesis, setSynthesis] = useState("");
@@ -18,6 +19,11 @@ export function ProviderPanel(): ReactElement {
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [models, setModels] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const isCustom = provider === "custom";
+  // custom（OpenAI 兼容）无默认根地址与模型可回落：base_url 与两个模型名必填
+  const missingRequired =
+    !apiKey.trim() ||
+    (isCustom && (!baseUrl.trim() || !reflex.trim() || !synthesis.trim()));
 
   useEffect(() => {
     let live = true;
@@ -33,6 +39,7 @@ export function ProviderPanel(): ReactElement {
   const body = () => ({
     provider,
     api_key: apiKey,
+    ...(label.trim() ? { label: label.trim() } : {}),
     ...(baseUrl ? { base_url: baseUrl } : {}),
     ...(reflex ? { reflex_model: reflex } : {}),
     ...(synthesis ? { synthesis_model: synthesis } : {}),
@@ -49,6 +56,7 @@ export function ProviderPanel(): ReactElement {
       setStatus({
         configured: true,
         provider: r.provider,
+        label: label.trim() || null,
         reflex_model: reflex || "deepseek-flash",
         synthesis_model: synthesis || "deepseek-v4-pro",
         bearer_auth: bearer,
@@ -101,7 +109,9 @@ export function ProviderPanel(): ReactElement {
       <p className="text-sm text-[var(--muted)]">{t("settings.provider.desc")}</p>
       <p className="text-xs text-[var(--muted)]">
         {status?.configured
-          ? t("settings.provider.configured", { provider: status.provider })
+          ? t("settings.provider.configured", {
+              provider: status.label || status.provider,
+            })
           : t("settings.provider.notconfigured")}
       </p>
       <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
@@ -109,8 +119,15 @@ export function ProviderPanel(): ReactElement {
         <select className={inputCls} value={provider} onChange={(e) => setProvider(e.target.value)}>
           <option value="deepseek">DeepSeek</option>
           <option value="anthropic">Anthropic</option>
+          <option value="custom">{t("settings.provider.custom")}</option>
         </select>
       </label>
+      {isCustom && (
+        <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+          {t("settings.provider.label")}
+          <input className={inputCls} value={label} onChange={(e) => setLabel(e.target.value)} />
+        </label>
+      )}
       <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
         {t("settings.provider.key")}
         <input
@@ -126,6 +143,9 @@ export function ProviderPanel(): ReactElement {
         {t("settings.provider.base")}
         <input className={inputCls} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
       </label>
+      {isCustom && (
+        <p className="text-xs text-[var(--muted)]">{t("settings.provider.custom.base.hint")}</p>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
           {t("settings.provider.reflex")}
@@ -145,7 +165,7 @@ export function ProviderPanel(): ReactElement {
         {t("settings.provider.rerank")}
       </label>
       <div className="flex flex-wrap items-center gap-2">
-        <Btn variant="primary" onClick={save} disabled={busy || !apiKey.trim()}>
+        <Btn variant="primary" onClick={save} disabled={busy || missingRequired}>
           {t("settings.provider.save")}
         </Btn>
         <Btn onClick={validate} disabled={busy || (!apiKey.trim() && !status?.configured)}>

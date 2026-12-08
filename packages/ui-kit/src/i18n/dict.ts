@@ -518,6 +518,68 @@ export const zh = {
   "impasse.guide.title": "预检熔断僵局的人工裁决",
   "impasse.guide.body":
     "中断由「行动建议」预检或宿主 agent 调 /v1/cognition/precheck 无法确定裁决时产生。列表按 caller_id + session_id 过滤，须与产生中断的调用一致才可见。点「加载待裁决」拉取。",
+
+  /* ── FX2 原型对齐追加块（并发合并：新键只加在本块内） ── */
+  "context.anatomy.title": "上下文包的内容与消费方",
+  "context.anatomy.body":
+    "上下文包是每轮注入宿主 agent 的认知上下文：制度 100% 全量注入（company 级红线锁定、不可剔除）+ 带归因标签的记忆命中 + 实体锚点 + 围栏预算。消费方：MCP 工具 context_pack 与本页面是同一套组装；fs_recall 返回今日工作记忆全文（before_prompt）；precheck 引用 active 制度。数据来源：记忆经 /v1/observe 写入或在「会话」页提炼，制度经本体提案在「批量审阅」批准后生效。",
+  "context.query.placeholder": "查询词（FTS5 词元）",
+  "context.assemble": "组装上下文",
+  "context.assembling": "组装中…",
+  "context.sources.title": "本次组装",
+  "context.sources.query": "查询词",
+  "context.sources.query_none": "无查询词（仅制度与实体锚点）",
+  "context.sources.counts": "制度 {p} · 记忆 {m} · 实体锚点 {e}",
+  "context.sources.at": "组装于 {time}",
+  "context.policies.title": "制度注入（100% 全量，company 级锁定不可剔除）",
+  "context.policies.none": "（无 active 制度）",
+  "context.memories.title": "记忆胶囊（{n} 条命中）",
+  "context.memories.none": "（无记忆命中：输入查询词再组装可得命中）",
+  "context.entities.title": "实体锚点",
+  "context.entities.none": "（无实体锚点）",
+  "context.entities.xrefs": "{n} 个跨系统编号",
+  "context.fence":
+    "围栏：read_budget {bytes}B · max_memories {max} · trusted_policy_locked {locked}",
+  "skills.empty.title": "暂无技能。技能有两个来源：",
+  "skills.empty.source.auto":
+    "夜间巩固：反复成功的工具链经 Dry-run 沙箱回放后，自动沉淀为技能候选。",
+  "skills.empty.source.manual":
+    "手动创建：把成熟做法写成 SKILL.md 草稿，Dry-run 通过后晋升。",
+  "skills.empty.create": "手动创建技能",
+  "skills.form.recipe": "配方类型",
+  "skills.form.recipe.steps": "确定性步骤（deterministic_steps）",
+  "skills.form.recipe.playbook": "提示 playbook（prompt_playbook）",
+  "skills.proposals.go_digest": "到批量审阅统一处理",
+  "skills.detail.source": "来源",
+  "skills.detail.source.auto": "夜间巩固沉淀（{n} 条轨迹）",
+  "skills.detail.source.manual": "手动创建",
+  "skills.toast.created_detail": "技能已创建（draft），已打开详情",
+  "workspace.refresh": "重新加载",
+  "workspace.wm.title": "分节工作记忆 today.md",
+  "workspace.wm.pinned": "人工置顶区（AI 禁改）",
+  "workspace.wm.brief": "AI 简报区",
+  "workspace.wm.loading": "加载工作记忆中…",
+  "workspace.wm.pinned_note": "仅人工可写（AI 禁改）；上限 800 字。",
+  "workspace.wm.save": "保存置顶区",
+  "workspace.wm.save_ok": "置顶区已保存",
+  "workspace.wm.save_fail": "保存失败",
+  "workspace.wm.conflict":
+    "工作记忆已被其他端更新（revision 冲突），已重新加载最新内容。",
+  "workspace.wm.brief_note":
+    "AI 简报区由夜间巩固写入；也可在「技能 → 运行与运维」手动触发 Dry-run 沙箱回放生成。",
+  "workspace.wm.loaded_at": "数据时间 {time}",
+  "workspace.traces.title": "原始轨迹（/traces）",
+  "workspace.traces.hint": "来自 /v1/observe 摄取的事件；点流查看事件序列。",
+  "workspace.traces.none": "（暂无轨迹：经 /v1/observe 或会话提炼写入）",
+  "workspace.beliefs.title": "信念（/beliefs）",
+  "workspace.beliefs.hint": "门控沉淀的语义记忆；点击查看内容。",
+  "workspace.beliefs.none": "（暂无信念）",
+  "workspace.vfs": "VFS 浏览器",
+  "workspace.lines": "行",
+  "workspace.open": "打开",
+  "workspace.ls": "列目录",
+  "workspace.grep_placeholder": "grep 查询",
+  "workspace.search": "搜索",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -1049,4 +1111,70 @@ export const en: Record<MsgKey, string> = {
   "impasse.guide.title": "Human adjudication of precheck-breakdown impasses",
   "impasse.guide.body":
     "Impasses are created when the Advice-page precheck or a host agent's /v1/cognition/precheck cannot decide. The list filters by caller_id + session_id, which must match the originating call. Load pending items to adjudicate.",
+
+  /* ── FX2 prototype-alignment append block (concurrent-merge safe: new keys only here) ── */
+  "context.anatomy.title": "What a context pack contains and who consumes it",
+  "context.anatomy.body":
+    "The context pack is the cognitive context injected into the host agent every turn: policies injected 100% in full (company-tier red lines locked, never removable) + memory hits with attribution labels + entity anchors + fence budget. Consumers: the MCP tool context_pack runs the same assembly as this page; fs_recall returns the full today's working memory (before_prompt); precheck cites active policies. Data sources: memories are written via /v1/observe or distilled on the Threads page; policies become active when ontology proposals are approved in Digest Review.",
+  "context.query.placeholder": "Query terms (FTS5 tokens)",
+  "context.assemble": "Assemble context",
+  "context.assembling": "Assembling…",
+  "context.sources.title": "This assembly",
+  "context.sources.query": "Query",
+  "context.sources.query_none": "No query terms (policies and entity anchors only)",
+  "context.sources.counts": "policies {p} · memories {m} · entity anchors {e}",
+  "context.sources.at": "Assembled at {time}",
+  "context.policies.title":
+    "Policy injection (100% in full; company tier locked, never removable)",
+  "context.policies.none": "(No active policies)",
+  "context.memories.title": "Memory chips ({n} hits)",
+  "context.memories.none":
+    "(No memory hits: enter query terms and assemble again to get hits)",
+  "context.entities.title": "Entity anchors",
+  "context.entities.none": "(No entity anchors)",
+  "context.entities.xrefs": "{n} cross-system ids",
+  "context.fence":
+    "Fence: read_budget {bytes}B · max_memories {max} · trusted_policy_locked {locked}",
+  "skills.empty.title": "No skills yet. Skills come from two sources:",
+  "skills.empty.source.auto":
+    "Nightly consolidation: repeatedly successful tool chains are distilled into skill candidates after Dry-run sandbox replay.",
+  "skills.empty.source.manual":
+    "Manual create: write a mature routine as a SKILL.md draft; it is promoted once a Dry-run passes.",
+  "skills.empty.create": "Create a skill manually",
+  "skills.form.recipe": "Recipe kind",
+  "skills.form.recipe.steps": "Deterministic steps (deterministic_steps)",
+  "skills.form.recipe.playbook": "Prompt playbook (prompt_playbook)",
+  "skills.proposals.go_digest": "Handle in Digest Review",
+  "skills.detail.source": "Source",
+  "skills.detail.source.auto": "Nightly consolidation ({n} traces)",
+  "skills.detail.source.manual": "Created manually",
+  "skills.toast.created_detail": "Skill created (draft); detail opened",
+  "workspace.refresh": "Reload",
+  "workspace.wm.pinned_note":
+    "Human-writable only (AI must not modify); 800-char cap.",
+  "workspace.wm.save": "Save pinned section",
+  "workspace.wm.save_ok": "Pinned section saved",
+  "workspace.wm.save_fail": "Save failed",
+  "workspace.wm.conflict":
+    "Working memory was updated elsewhere (revision conflict); reloaded the latest content.",
+  "workspace.wm.brief_note":
+    "The AI brief section is written by nightly consolidation; you can also trigger it manually via Skills → Runtime & ops → Dry-run replay.",
+  "workspace.wm.loaded_at": "Data time {time}",
+  "workspace.traces.title": "Raw traces (/traces)",
+  "workspace.traces.hint":
+    "Events ingested via /v1/observe; click a stream to see its event sequence.",
+  "workspace.traces.none": "(No traces yet: written via /v1/observe or thread distill)",
+  "workspace.beliefs.title": "Beliefs (/beliefs)",
+  "workspace.beliefs.hint": "Semantic memories distilled by the gate; click to view.",
+  "workspace.beliefs.none": "(No beliefs yet)",
+  "workspace.wm.title": "Sectioned working memory (today.md)",
+  "workspace.wm.pinned": "Human-pinned section (AI must not modify)",
+  "workspace.wm.brief": "AI brief section",
+  "workspace.wm.loading": "Loading working memory…",
+  "workspace.vfs": "VFS browser",
+  "workspace.lines": "lines",
+  "workspace.open": "Open",
+  "workspace.ls": "List dir",
+  "workspace.grep_placeholder": "grep query",
+  "workspace.search": "Search",
 };

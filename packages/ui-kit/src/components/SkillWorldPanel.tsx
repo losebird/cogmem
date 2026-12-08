@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { api, getWs, downloadExport } from "../api";
 import { useI18n, type MsgKey } from "../i18n";
+import type { ViewId } from "../shell/nav";
 import {
   Btn,
   Card,
@@ -9,6 +10,7 @@ import {
   SectionHeader,
   TabRow,
 } from "../shell/ui";
+import { viewCache } from "../viewCache";
 
 /**
  * 模块 6 `SkillAndWorldPanel & CognitiveSettings`（SPEC §5.1）+ P8 技能 UX：
@@ -18,6 +20,10 @@ import {
  * 行为红线：verified 不等于上手态。ready_to_hand 需 skill_match 四门槛
  * （语义 ≥0.88 + 对象/动作精确 + 必填参数齐备 + 依赖全有效）同时成立，
  * 界面只如实展示门槛材料，不暗示结论。
+ *
+ * FX2 原型对齐追加：空态点名两个数据来源并给出创建入口；提案审阅联动
+ * 批量审阅（onNavigate）；详情补来源（巩固沉淀 vs 手动创建）；目录与
+ * 提案队列走模块级缓存，重进视图即时打开。
  */
 
 const STATE_STYLE: Record<string, string> = {
@@ -171,16 +177,28 @@ function StateBadge({ state }: { state: string }): ReactElement {
   );
 }
 
-export default function SkillWorldPanel(): ReactElement {
+export default function SkillWorldPanel({
+  onNavigate,
+}: {
+  /** FX2：联动批量审阅（App 注入；缺省时不渲染跳转按钮）。 */
+  onNavigate?: (v: ViewId) => void;
+} = {}): ReactElement {
   const { t } = useI18n();
   const [tab, setTab] = useState("skills");
-  const [skills, setSkills] = useState<SkillRow[] | null>(null);
+  // FX2 缓存键：目录与提案队列按工作区存模块级缓存，重进视图即时打开
+  const skillsKey = `skills:${getWs()}`;
+  const proposalsKey = `skills-proposals:${getWs()}`;
+  const skillsCached = viewCache.get<SkillRow[]>(skillsKey);
+  const proposalsCached = viewCache.get<SkillProposal[]>(proposalsKey);
+  const [skills, setSkills] = useState<SkillRow[] | null>(skillsCached?.data ?? null);
   const [world, setWorld] = useState<any>(null);
   const [metrics, setMetrics] = useState<any>(null);
   const [health, setHealth] = useState<any>(null);
   const [projection, setProjection] = useState<any>(null);
   const [bridges, setBridges] = useState<any[] | null>(null);
-  const [proposals, setProposals] = useState<SkillProposal[] | null>(null);
+  const [proposals, setProposals] = useState<SkillProposal[] | null>(
+    proposalsCached?.data ?? null,
+  );
   const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
@@ -218,18 +236,23 @@ export default function SkillWorldPanel(): ReactElement {
       .get(`/v1/skills?workspace_id=${p}`)
       .then((rows: SkillRow[]) => {
         setSkills(rows);
+        viewCache.set(skillsKey, rows);
         setError("");
       })
       .catch((e) => setError(String((e as Error).message ?? e)));
-  }, [ws]);
+  }, [ws, skillsKey]);
 
   const loadProposals = useCallback(() => {
     const p = encodeURIComponent(ws);
     api
       .get(`/v1/skills/proposals?workspace_id=${p}`)
-      .then((v: { proposals: SkillProposal[] }) => setProposals(v.proposals ?? []))
+      .then((v: { proposals: SkillProposal[] }) => {
+        const rows = v.proposals ?? [];
+        setProposals(rows);
+        viewCache.set(proposalsKey, rows);
+      })
       .catch((e) => setError(String((e as Error).message ?? e)));
-  }, [ws]);
+  }, [ws, proposalsKey]);
 
   const loadWorld = useCallback(() => {
     const p = encodeURIComponent(ws);
@@ -259,7 +282,16 @@ export default function SkillWorldPanel(): ReactElement {
       .catch((e) => setError(String((e as Error).message ?? e)));
   }, [loadSkills, loadProposals, loadWorld, ws]);
 
-  useEffect(loadAll, [loadAll]);
+  // FX2：首访（无缓存）全量加载；缓存命中即时渲染，不自动重发请求
+  //（数据新鲜度由「加载目录」按钮与写路径刷新保证）
+  const bootstrapped = useRef(skillsCached !== null && proposalsCached !== null);
+  useEffect(() => {
+    if (!bootstrapped.current) {
+      bootstrapped.current = true;
+      loadAll();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const openDetail = (id: string) => {
     api
@@ -317,8 +349,9 @@ export default function SkillWorldPanel(): ReactElement {
       };
       if (form.target_object_id) body.target_object_id = form.target_object_id;
       if (form.target_action_id) body.target_action_id = form.target_action_id;
-      await api.post("/v1/skills", body);
-      showToast(t("skills.toast.created"));
+      // FX2：创建成功即打开详情——用户当场看到可用的 draft 技能
+      const v = await api.post("/v1/skills", body);
+      showToast(t("skills.toast.created_detail"));
       setCreateOpen(false);
       setForm({
         name: "",
@@ -329,6 +362,7 @@ export default function SkillWorldPanel(): ReactElement {
         target_action_id: "",
       });
       loadSkills();
+      if (v?.skill_id) openDetail(v.skill_id);
     } catch (e) {
       showToast(String((e as Error).message ?? e));
     } finally {
@@ -395,8 +429,20 @@ export default function SkillWorldPanel(): ReactElement {
             }
           />
           <p className="mb-3 max-w-2xl text-sm text-[var(--muted)]">{t("skills.intro.desc")}</p>
+          {/* FX2 追加块：空态点名两个数据来源，创建按钮直达表单 */}
           {(skills ?? []).length === 0 && skills !== null && (
-            <p className="text-xs text-[var(--muted)]">{t("skills.empty")}</p>
+            <div className="rounded-lg border border-dashed border-[var(--border)] p-4">
+              <p className="text-sm font-medium">{t("skills.empty.title")}</p>
+              <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-[var(--muted)]">
+                <li>· {t("skills.empty.source.auto")}</li>
+                <li>· {t("skills.empty.source.manual")}</li>
+              </ul>
+              <div className="mt-3">
+                <Btn variant="primary" onClick={() => setCreateOpen(true)}>
+                  {t("skills.empty.create")}
+                </Btn>
+              </div>
+            </div>
           )}
           <div className="space-y-1.5">
             {(skills ?? []).map((s) => (
@@ -547,6 +593,15 @@ export default function SkillWorldPanel(): ReactElement {
             <dd className="truncate">
               {detail.target_object_id || "—"} / {detail.target_action_id || "—"}
             </dd>
+            {/* FX2 追加块：来源行（接口早已返回 source_trace_ids，此前未展示） */}
+            <dt className="text-[var(--muted)]">{t("skills.detail.source")}</dt>
+            <dd>
+              {(detail.source_trace_ids ?? []).length > 0
+                ? t("skills.detail.source.auto", {
+                    n: (detail.source_trace_ids ?? []).length,
+                  })
+                : t("skills.detail.source.manual")}
+            </dd>
             <dt className="text-[var(--muted)]">{t("skills.detail.updated")}</dt>
             <dd>{detail.updated_at}</dd>
           </dl>
@@ -623,6 +678,24 @@ export default function SkillWorldPanel(): ReactElement {
                 </select>
               </label>
             </div>
+            {/* FX2 追加块：配方类型选择（API/状态早有此字段，表单补齐入口） */}
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="text-[var(--muted)]">{t("skills.form.recipe")}</span>
+              <select
+                className={inputCls}
+                value={form.recipe_kind}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, recipe_kind: e.target.value }))
+                }
+              >
+                <option value="deterministic_steps">
+                  {t("skills.form.recipe.steps")}
+                </option>
+                <option value="prompt_playbook">
+                  {t("skills.form.recipe.playbook")}
+                </option>
+              </select>
+            </label>
             <label className="flex flex-col gap-1 text-xs">
               <span className="text-[var(--muted)]">{t("skills.form.markdown")}</span>
               <textarea
@@ -655,6 +728,14 @@ export default function SkillWorldPanel(): ReactElement {
       <SectionHeader
         title={t("skills.proposals.title")}
         hint={`${(proposals ?? []).length}`}
+        // FX2 追加块：技能提案同样汇入批量审阅队列，给出统一处理入口
+        action={
+          onNavigate ? (
+            <Btn onClick={() => onNavigate("digest")}>
+              {t("skills.proposals.go_digest")}
+            </Btn>
+          ) : undefined
+        }
       />
       {(proposals ?? []).length === 0 && proposals !== null && (
         <p className="text-xs text-[var(--muted)]">{t("skills.proposals.empty")}</p>
@@ -856,7 +937,18 @@ export default function SkillWorldPanel(): ReactElement {
           <Btn
             variant="success"
             onClick={() =>
-              run("Dry-run 巩固", () => api.post("/v1/sleep/run", { workspace_id: ws }))
+              run("Dry-run 巩固", () =>
+                api.post("/v1/sleep/run", { workspace_id: ws }),
+              ).then((r) => {
+                if (r === null) return r;
+                // FX2 追加块：巩固会写 AI 晨报 / 结晶 / 新技能，
+                // 失效工作区与上下文缓存并重拉目录，保持跨视图新鲜
+                viewCache.removePrefix("workspace");
+                viewCache.removePrefix("context");
+                loadSkills();
+                loadProposals();
+                return r;
+              })
             }
             title="睡眠巩固：结晶 + 技能录像回放晋升 + AI 晨报（admin）"
           >

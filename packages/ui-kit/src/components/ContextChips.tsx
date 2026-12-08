@@ -1,46 +1,81 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { Icon } from "../shell/icons";
-import { Card, PageHeader, SectionHeader } from "../shell/ui";
+import { Btn, Card, PageHeader, SectionHeader } from "../shell/ui";
+import { viewCache } from "../viewCache";
 
 /**
- * 模块 1 `ContextChips`（SPEC §5.1）：
- * 归因标签（match_reason / trust_tier / via_bridge）、[TRUSTED_POLICY]
- * 锁定不可剔除、每条记忆「本轮跳过」（本地）与「不再召回 /mute」（API）。
- * P1b：重绘到设计令牌，行为不变。
+ * 模块 1 `ContextChips`（SPEC §5.1）→ FX2 原型对齐：
+ * 用途自明（内容与消费方常显说明）+「组装上下文」即时预览组装结果
+ * （来源摘要 / 制度锁定 chips / 记忆 chips / 实体锚点 / 围栏），
+ * 不再是裸计数。归因标签（match_reason / trust_tier / via_bridge）、
+ * [TRUSTED_POLICY] 锁定不可剔除、每条记忆「本轮跳过」（本地）与
+ * 「不再召回 /mute」（API）保持不变。
+ *
+ * 缓存：最近一次组装按 `context:{ws}` 存模块级缓存，重进视图即时还原。
  */
+interface CachedPack {
+  pack: any;
+  query: string;
+}
+
 export default function ContextChips() {
   const { t } = useI18n();
+  const ws = getWs();
+  const cacheKey = `context:${ws}`;
   const lockedTitle = t("chips.locked.title");
-  const [query, setQuery] = useState("");
-  const [pack, setPack] = useState<any>(null);
+
+  const cached = viewCache.get<CachedPack>(cacheKey);
+  const [query, setQuery] = useState(cached?.data.query ?? "");
+  const [pack, setPack] = useState<any>(cached?.data.pack ?? null);
+  const [packAt, setPackAt] = useState<number | null>(cached?.at ?? null);
+  const [assembling, setAssembling] = useState(false);
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
   const [error, setError] = useState("");
+  // 首访自动组装一次（缓存命中则跳过）：让本页打开即展示包的样貌
+  const autoDone = useRef(cached !== null);
 
-  const assemble = async () => {
+  const assemble = async (q: string) => {
+    setAssembling(true);
     setError("");
     try {
       const p = await api.post("/v1/cognition/context-pack", {
-        workspace_id: getWs(),
-        query: query || null,
+        workspace_id: ws,
+        query: q || null,
       });
       setPack(p);
+      setPackAt(Date.now());
       setSkipped(new Set());
+      viewCache.set(cacheKey, { pack: p, query: q } satisfies CachedPack);
     } catch (e: any) {
       setError(String(e.message ?? e));
+    } finally {
+      setAssembling(false);
     }
   };
+
+  useEffect(() => {
+    if (!autoDone.current) {
+      autoDone.current = true;
+      assemble(query);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const mute = async (id: string) => {
     try {
       await api.post(`/v1/memories/${encodeURIComponent(id)}/mute`, {
-        workspace_id: getWs(),
+        workspace_id: ws,
         mute: true,
       });
-      setPack((p: any) =>
-        p ? { ...p, memories: p.memories.filter((m: any) => m.id !== id) } : p,
-      );
+      setPack((p: any) => {
+        const next = p
+          ? { ...p, memories: p.memories.filter((m: any) => m.id !== id) }
+          : p;
+        if (next) viewCache.set(cacheKey, { pack: next, query } satisfies CachedPack);
+        return next;
+      });
     } catch (e: any) {
       setError(`静音失败: ${e.message ?? e}`);
     }
@@ -53,37 +88,62 @@ export default function ContextChips() {
   return (
     <section className="space-y-4">
       <PageHeader title={t("nav.context")} subtitle={t("context.subtitle")} />
+
+      {/* FX2 原型对齐追加块：用途常显说明（内容与消费方），替代首跑引导 */}
+      <Card>
+        <SectionHeader title={t("context.anatomy.title")} />
+        <p className="max-w-3xl text-xs leading-relaxed text-[var(--muted)]">
+          {t("context.anatomy.body")}
+        </p>
+      </Card>
+
       <div className="flex gap-2">
         <input
           className="w-64 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]"
-          placeholder="查询词（FTS5 词元）"
+          placeholder={t("context.query.placeholder")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") assemble(query);
+          }}
         />
-        <button
-          className="rounded-md bg-[var(--accent)] px-3 py-1 text-sm text-white hover:opacity-90"
-          onClick={assemble}
-        >
-          组装上下文
-        </button>
+        <Btn variant="primary" disabled={assembling} onClick={() => assemble(query)}>
+          {assembling ? t("context.assembling") : t("context.assemble")}
+        </Btn>
         {error && <span className="text-sm text-[var(--danger-fg)]">{error}</span>}
       </div>
 
-      {/* FX 七视图引导追加块：首跑（未组装过）时说明此面用途与数据来源 */}
-      {!pack && (
-        <Card>
-          <SectionHeader title={t("context.guide.title")} />
-          <p className="max-w-3xl text-xs leading-relaxed text-[var(--muted)]">
-            {t("context.guide.body")}
-          </p>
-        </Card>
-      )}
-
       {pack && (
         <>
+          {/* FX2 追加块：本次组装的来源摘要（替代原底部裸计数行） */}
+          <Card>
+            <SectionHeader title={t("context.sources.title")} />
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
+              <span>
+                {query
+                  ? `${t("context.sources.query")}: ${query}`
+                  : t("context.sources.query_none")}
+              </span>
+              <span>
+                {t("context.sources.counts", {
+                  p: (pack.policies ?? []).length,
+                  m: (pack.memories ?? []).length,
+                  e: (pack.entities ?? []).length,
+                })}
+              </span>
+              {packAt !== null && (
+                <span>
+                  {t("context.sources.at", {
+                    time: new Date(packAt).toLocaleTimeString(),
+                  })}
+                </span>
+              )}
+            </div>
+          </Card>
+
           <div className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
             <h2 className="mb-2 text-sm font-semibold text-[var(--accent-fg)]">
-              制度注入（100% 全量，company 级锁定不可剔除）
+              {t("context.policies.title")}
             </h2>
             <div className="flex flex-wrap gap-2">
               {(pack.policies ?? []).map((p: any) => (
@@ -106,14 +166,16 @@ export default function ContextChips() {
                 </span>
               ))}
               {(pack.policies ?? []).length === 0 && (
-                <span className="text-xs text-[var(--muted)]">（无 active 制度）</span>
+                <span className="text-xs text-[var(--muted)]">
+                  {t("context.policies.none")}
+                </span>
               )}
             </div>
           </div>
 
           <div className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
             <h2 className="mb-2 text-sm font-semibold text-[var(--accent-fg)]">
-              记忆胶囊（{memories.length} 条命中）
+              {t("context.memories.title", { n: memories.length })}
             </h2>
             <div className="space-y-2">
               {memories.map((m: any) => (
@@ -143,9 +205,7 @@ export default function ContextChips() {
                   <span className="ml-auto flex gap-1">
                     <button
                       className="rounded bg-[var(--hover)] px-2 py-0.5 text-[10px] text-[var(--fg)]/80 hover:text-[var(--fg)]"
-                      onClick={() =>
-                        setSkipped((s) => new Set(s).add(m.id))
-                      }
+                      onClick={() => setSkipped((s) => new Set(s).add(m.id))}
                       title="仅本轮不注入（宿主侧行为）"
                     >
                       本轮跳过
@@ -163,16 +223,47 @@ export default function ContextChips() {
                 </div>
               ))}
               {memories.length === 0 && (
-                <span className="text-xs text-[var(--muted)]">（无记忆命中）</span>
+                <span className="text-xs text-[var(--muted)]">
+                  {t("context.memories.none")}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* FX2 追加块：实体锚点从裸计数升级为 chips */}
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
+            <h2 className="mb-2 text-sm font-semibold text-[var(--accent-fg)]">
+              {t("context.entities.title")}
+            </h2>
+            <div className="flex flex-wrap gap-2">
+              {(pack.entities ?? []).map((e: any) => (
+                <span
+                  key={e.canonical_entity_id}
+                  className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-xs text-[var(--accent-fg)]"
+                  title={`${e.object_type} · ${e.canonical_entity_id}`}
+                >
+                  {e.canonical_name}
+                  <span className="ml-1 text-[10px] opacity-70">
+                    {t("context.entities.xrefs", {
+                      n: (e.xrefs ?? []).length,
+                    })}
+                  </span>
+                </span>
+              ))}
+              {(pack.entities ?? []).length === 0 && (
+                <span className="text-xs text-[var(--muted)]">
+                  {t("context.entities.none")}
+                </span>
               )}
             </div>
           </div>
 
           <div className="text-xs text-[var(--muted)]">
-            围栏：read_budget {pack.fence?.read_budget_bytes}B · max_memories{" "}
-            {pack.fence?.max_memories} · trusted_policy_locked{" "}
-            {String(pack.fence?.trusted_policy_locked)} · 实体锚点{" "}
-            {(pack.entities ?? []).length} 个
+            {t("context.fence", {
+              bytes: pack.fence?.read_budget_bytes ?? "—",
+              max: pack.fence?.max_memories ?? "—",
+              locked: String(pack.fence?.trusted_policy_locked ?? false),
+            })}
           </div>
         </>
       )}

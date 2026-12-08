@@ -17,11 +17,17 @@ export default defineConfig({
       "/v1": { target: "http://127.0.0.1:8787", changeOrigin: true },
     },
   },
-  // vite preview 与 dev 同一代理（预览验证走同一数据面）
+  // preview 验证与 dev 同源代理同一守护进程端口（本地回环，铁律 7）；
+  // 目标端口可经 COGMEM_PREVIEW_TARGET 覆盖（隔离验证实例不用默认 8787）
   preview: {
     port: 4173,
     proxy: {
-      "/v1": { target: "http://127.0.0.1:8787", changeOrigin: true },
+      "/v1": {
+        target:
+          (globalThis as { process?: { env?: Record<string, string> } }).process
+            ?.env?.COGMEM_PREVIEW_TARGET || "http://127.0.0.1:8787",
+        changeOrigin: true,
+      },
     },
   },
 });

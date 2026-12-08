@@ -1,16 +1,29 @@
 //! 知识图谱分析作业（P5）：社区检测 + 重要度评分。
 //!
-//! 图口径与 HawDB 投影（[`super::projection::hawdb`]）一致：
+//! 图视图口径（唯一定义见 [`GRAPH_EDGE_FAMILIES`]）：
 //! 节点 = `semantic_units` 中 active/draft 且未静音；边 = `cognitive_edges`
-//! lineage/evolves 家族且两端点都在节点集内。真相源是 SQLite（投影可丢弃
-//! 重建，铁律 1），作业输出落 `graph_node_stats` 派生表，REST 图视图直读
-//! （cogmem-server::graph），重算动作经写者 Actor 串行执行。
+//! lineage/evolves/crystal 家族且两端点都在节点集内。HawDB 投影
+//! （[`super::projection::hawdb`]）保持 Phase-1 的 lineage/evolves 不变；
+//! 图视图在其上追加 crystal，因为它是生产中唯一两端点都存活的边家族。
+//! 真相源是 SQLite（投影可丢弃重建，铁律 1），作业输出落 `graph_node_stats`
+//! 派生表，REST 图视图直读（cogmem-server::graph），重算动作经写者 Actor
+//! 串行执行。
 
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, params};
 
 use crate::error::Result;
+
+/// 图视图边口径：`cognitive_edges.edge_family` 白名单（SQL 片段）。
+///
+/// 图视图 = HawDB 投影的 Phase-1 lineage/evolves + crystal。理由：lineage
+/// 的 from 端是 trace 事件（非 semantic_unit），evolves 的旧单位端会变为
+/// SemanticRemoved，两端点都会离开 active/draft 节点集；唯 crystal
+/// （源单位 → 结晶单位）两端点在生产中始终存活，是唯一能点亮图视图的家族。
+/// 总览、重算（本文件）与节点详情三处查询共用此常量，防止口径漂移；
+/// 投影本身不受影响（仍为 Phase-1 口径）。
+pub const GRAPH_EDGE_FAMILIES: &str = "'lineage','evolves','crystal'";
 
 /// 社区检测：同步标签传播（确定性； clique 类结构一轮收敛）。
 ///
@@ -103,10 +116,10 @@ pub fn recompute(conn: &mut Connection, workspace_id: &str) -> Result<GraphRecom
 
     let mut edges: Vec<(usize, usize)> = Vec::new();
     {
-        let mut s = conn.prepare(
+        let mut s = conn.prepare(&format!(
             "SELECT from_id, to_id FROM cognitive_edges
-             WHERE workspace_id = ?1 AND edge_family IN ('lineage','evolves')",
-        )?;
+             WHERE workspace_id = ?1 AND edge_family IN ({GRAPH_EDGE_FAMILIES})",
+        ))?;
         let rows = s.query_map(
             params![workspace_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
@@ -226,11 +239,11 @@ mod tests {
         .unwrap();
     }
 
-    fn insert_edge(conn: &Connection, from: &str, to: &str) {
+    fn insert_edge(conn: &Connection, from: &str, to: &str, family: &str) {
         conn.execute(
             "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
-             VALUES (?1, 'ws', ?2, ?3, 'lineage', 'confirms', 't')",
-            params![format!("ce_{from}_{to}"), from, to],
+             VALUES (?1, 'ws', ?2, ?3, ?4, 'confirms', 't')",
+            params![format!("ce_{from}_{to}"), from, to, family],
         )
         .unwrap();
     }
@@ -242,12 +255,12 @@ mod tests {
         for id in ["n0", "n1", "n2", "n3", "n4", "n5", "n9"] {
             insert_unit(&conn, id);
         }
-        insert_edge(&conn, "n0", "n1");
-        insert_edge(&conn, "n1", "n2");
-        insert_edge(&conn, "n0", "n2");
-        insert_edge(&conn, "n3", "n4");
-        insert_edge(&conn, "n4", "n5");
-        insert_edge(&conn, "n3", "n5");
+        insert_edge(&conn, "n0", "n1", "lineage");
+        insert_edge(&conn, "n1", "n2", "lineage");
+        insert_edge(&conn, "n0", "n2", "lineage");
+        insert_edge(&conn, "n3", "n4", "lineage");
+        insert_edge(&conn, "n4", "n5", "lineage");
+        insert_edge(&conn, "n3", "n5", "lineage");
 
         let rep = recompute(&mut conn, "ws").unwrap();
         assert_eq!(rep.nodes, 7);
@@ -279,5 +292,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 7);
+    }
+
+    /// crystal 边两端都是 active 单位 → 计入重算（度/社区联动）；
+    /// 一端不在节点集（removed）→ 仍被两端点规则排除。
+    #[test]
+    fn recompute_includes_crystal_family_edges() {
+        let mut conn = conn_with_schema();
+        insert_unit(&conn, "src");
+        insert_unit(&conn, "crys");
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+              lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES ('old', 'ws', 'fact', 'old', 'x', 't', 'removed', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        insert_edge(&conn, "src", "crys", "crystal");
+        insert_edge(&conn, "old", "crys", "crystal");
+
+        let rep = recompute(&mut conn, "ws").unwrap();
+        assert_eq!(rep.edges, 1, "crystal 边应计入，removed 端点边应排除");
+
+        let stats = |id: &str| -> (i64, i64) {
+            conn.query_row(
+                "SELECT community_id, degree FROM graph_node_stats
+                 WHERE workspace_id = 'ws' AND node_id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(stats("src"), stats("crys"), "两端点应同社区");
+        assert!(stats("src").0 >= 0, "应已聚类");
+        assert_eq!(stats("src").1, 1);
+        assert_eq!(stats("crys").1, 1);
     }
 }

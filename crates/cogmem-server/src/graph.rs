@@ -2,7 +2,11 @@
 //! 业务对象词表与跨系统实体消歧读取，以及两个动作触发器
 //! （重算社区聚类 / 同步连接器结构）。
 //!
-//! 图口径与 HawDB 投影一致（active/draft 非静音节点 + lineage/evolves 边）；
+//! 图视图口径 = HawDB 投影的 Phase-1 lineage/evolves + crystal，唯一定义在
+//! [`cogmem_core::store::graph::GRAPH_EDGE_FAMILIES`]（总览/重算/节点详情
+//! 共用，防止漂移）：active/draft 非静音节点 + 两端点都在节点集内的边。
+//! crystal 是追加项：生产中它是唯一两端点都存活的边家族（源单位 → 结晶
+//! 单位），投影本身保持 Phase-1 口径不变。
 //! 社区与重要度读 `graph_node_stats` 派生表（由 [`cogmem_core::store::graph::recompute`]
 //! 作业经写者 Actor 写入）。未重算时 community = -1，视图如实显示未聚类。
 
@@ -90,16 +94,17 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
         let nodes = nodes?;
         let truncated = (nodes.len() as i64) >= limit;
 
-        let mut es = conn.prepare(
+        let mut es = conn.prepare(&format!(
             "SELECT e.from_id, e.to_id, e.edge_family, e.edge_kind, e.confidence
              FROM cognitive_edges e
              JOIN semantic_units a ON a.id = e.from_id AND a.workspace_id = e.workspace_id
              JOIN semantic_units b ON b.id = e.to_id AND b.workspace_id = e.workspace_id
              WHERE e.workspace_id = ?1
-               AND e.edge_family IN ('lineage','evolves')
+               AND e.edge_family IN ({})
                AND a.lifecycle_state IN ('active','draft') AND a.muted = 0
                AND b.lifecycle_state IN ('active','draft') AND b.muted = 0",
-        )?;
+            cogmem_core::store::graph::GRAPH_EDGE_FAMILIES,
+        ))?;
         let edges: std::result::Result<Vec<Value>, _> = es
             .query_map(params![ws], |r| {
                 Ok(json!({
@@ -195,7 +200,10 @@ async fn node_detail(
                 other => other.into(),
             })?;
 
-        // filter_col = 本节点所在边端（from = 出边，to = 入边）；peer = 对端
+        // filter_col = 本节点所在边端（from = 出边，to = 入边）；peer = 对端。
+        // 与总览同口径：边家族白名单 + 对端 active/draft 非静音，保证本节点
+        // 在图中时详情边集与总览关联边集一致（本节点自身状态不过滤：详情
+        // 接口允许检查任意节点，含已移除节点）。
         let edges = |filter_col: &str| -> Result<Vec<Value>> {
             let peer = if filter_col == "from" { "to" } else { "from" };
             let sql = format!(
@@ -204,7 +212,10 @@ async fn node_detail(
                  FROM cognitive_edges e
                  JOIN semantic_units s ON s.id = e.{peer}_id AND s.workspace_id = e.workspace_id
                  WHERE e.workspace_id = ?1 AND e.{filter_col}_id = ?2
-                 ORDER BY e.id"
+                   AND e.edge_family IN ({})
+                   AND s.lifecycle_state IN ('active','draft') AND s.muted = 0
+                 ORDER BY e.id",
+                cogmem_core::store::graph::GRAPH_EDGE_FAMILIES
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![ws, id, GIST_CHARS as i64], |r| {

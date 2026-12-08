@@ -194,3 +194,136 @@ async fn graph_recompute_overview_and_detail() {
     assert_eq!(v["links"], 0);
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+/// 口径统一（直接 SQL 播种 fixture）：crystal 边计入总览；节点详情的家族集
+/// 与总览一致；白名单外家族与 removed 对端边两处都不可见。
+#[tokio::test]
+async fn graph_caliber_unified_across_overview_and_detail() {
+    let env = test_env();
+    let conn = env.state.engine.read_conn().unwrap();
+    let unit = |id: &str, state: &str| {
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+              lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES (?1, 'default', 'fact', ?1, 'x', 't', ?2, 't', 't', 't')",
+            rusqlite::params![id, state],
+        )
+        .unwrap();
+    };
+    unit("u_src", "active");
+    unit("u_crys", "active");
+    unit("u_l1", "active");
+    unit("u_l2", "active");
+    unit("u_old", "removed");
+    let edge = |eid: &str, f: &str, t: &str, family: &str| {
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+             VALUES (?1, 'default', ?2, ?3, ?4, 'confirms', 't')",
+            rusqlite::params![eid, f, t, family],
+        )
+        .unwrap();
+    };
+    edge("ce_c1", "u_src", "u_crys", "crystal"); // 可见：两端 active
+    edge("ce_l1", "u_l1", "u_l2", "lineage"); // 可见
+    edge("ce_e1", "u_l1", "u_old", "evolves"); // 隐藏：对端 removed
+    edge("ce_o1", "u_crys", "u_l1", "ontology_anchor"); // 隐藏：白名单外
+    drop(conn);
+
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token();
+
+    // 重算：只计可见的 2 条
+    let r = app
+        .clone()
+        .oneshot(post_json("/v1/graph/communities/recompute", Some(admin)))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["edges"], 2, "crystal 边应计入重算");
+
+    // 总览：2 条边，家族 = {lineage, crystal}
+    let r = app.clone().oneshot(req("GET", "/v1/graph/overview", Some(admin))).await.unwrap();
+    let v = body_json(r).await;
+    let ov_edges = v["edges"].as_array().unwrap();
+    assert_eq!(ov_edges.len(), 2);
+    let mut families: Vec<&str> = ov_edges.iter().map(|e| e["family"].as_str().unwrap()).collect();
+    families.sort_unstable();
+    assert_eq!(families, vec!["crystal", "lineage"]);
+
+    // 节点详情与总览同节点家族集相等（口径不漂移）
+    let overview_families = |id: &str| -> Vec<String> {
+        let mut out: Vec<String> = ov_edges
+            .iter()
+            .filter(|e| e["source"] == id || e["target"] == id)
+            .map(|e| e["family"].as_str().unwrap().to_string())
+            .collect();
+        out.sort();
+        out
+    };
+    let detail_families = |v: &Value| -> Vec<String> {
+        let mut out: Vec<String> = v["outgoing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(v["incoming"].as_array().unwrap())
+            .map(|e| e["family"].as_str().unwrap().to_string())
+            .collect();
+        out.sort();
+        out
+    };
+
+    for node in ["u_src", "u_crys", "u_l1"] {
+        let r = app
+            .clone()
+            .oneshot(req("GET", &format!("/v1/graph/node/{node}"), Some(admin)))
+            .await
+            .unwrap();
+        let v = body_json(r).await;
+        assert_eq!(
+            detail_families(&v),
+            overview_families(node),
+            "节点 {node} 详情家族集应与总览一致"
+        );
+    }
+
+    // u_src 详情：唯一出边是 crystal
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/node/u_src", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["outgoing"].as_array().unwrap().len(), 1);
+    assert_eq!(v["outgoing"][0]["family"], "crystal");
+    assert_eq!(v["incoming"].as_array().unwrap().len(), 0);
+
+    // u_l1 详情：evolves→removed 对端不可见，只剩 lineage
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/node/u_l1", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let fams: Vec<&str> = v["outgoing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["family"].as_str().unwrap())
+        .collect();
+    assert_eq!(fams, vec!["lineage"], "removed 对端的 evolves 边应被口径排除");
+
+    // u_crys 详情：ontology_anchor 白名单外不可见
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/node/u_crys", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["outgoing"].as_array().unwrap().len(), 0);
+    assert_eq!(v["incoming"].as_array().unwrap().len(), 1);
+    assert_eq!(v["incoming"][0]["family"], "crystal");
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}

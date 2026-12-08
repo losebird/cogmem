@@ -3,7 +3,8 @@
 //! 启动：经 `~/.cogmem/runtime.json` 发现守护进程（pid 存活且 `/v1/health` 应答）；
 //! 缺失或陈旧（pid 已死或端口不应答）则 spawn cogmem 二进制
 //! （解析顺序：`COGMEM_BIN` > 本 exe 同目录（安装包随附侧车）> 相对 exe 的
-//! `../target/release/cogmem` > PATH），
+//! `../target/release/cogmem` > PATH；Windows 无窗口启动，stdout/stderr
+//! 重定向 `<home>/daemon.log`，不继承/新建任何控制台），
 //! 等待新 runtime.json 与健康检查就绪；webview 加载 `http://127.0.0.1:<port>/ui`，
 //! 初始化脚本在页面脚本前把 admin token 写入 localStorage（`cogmem.token`，
 //! 即 `packages/ui-kit/src/api.ts` 的唯一取 token 途径）。
@@ -14,11 +15,19 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+/// Windows `CREATE_NO_WINDOW`：控制台子进程不新分配控制台窗口
+/// （GUI 子系统壳无控制台继承，否则 Windows 为侧车新建窗口显示守护进程日志）。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `daemon.log` 体积上限：超过即截断重写（append-rotate 的最小形态）。
+const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 /// SPEC §1.3.2 runtime.json 的本壳关心字段子集（多余字段忽略）。
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -112,7 +121,7 @@ fn discover_or_spawn() -> Result<(RuntimeInfo, Option<Child>)> {
     }
 
     let bin = resolve_cogmem_bin().context("未找到 cogmem 二进制（可设 COGMEM_BIN）")?;
-    let mut child = Command::new(&bin)
+    let mut child = sidecar_command(&bin, &home)
         .spawn()
         .with_context(|| format!("spawn 侧车 {}", bin.display()))?;
     let child_pid = child.id();
@@ -136,6 +145,44 @@ fn discover_or_spawn() -> Result<(RuntimeInfo, Option<Child>)> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// 侧车启动配置（issue：启动弹出控制台窗口显示守护进程日志）。
+/// Windows 加 `CREATE_NO_WINDOW`，守护进程 stdout/stderr 重定向
+/// `<home>/daemon.log`（超 `DAEMON_LOG_MAX_BYTES` 截断重写，否则追加）；
+/// 日志文件打不开则退 null stdio——日志丢失好过阻塞启动。
+fn sidecar_command(bin: &Path, home: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let log_path = home.join("daemon.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > DAEMON_LOG_MAX_BYTES {
+            let _ = std::fs::write(&log_path, []);
+        }
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        // 守护进程日志恒写 stderr（cogmem main.rs）；两路各持独立句柄追加同一文件
+        Ok(f) => match f.try_clone() {
+            Ok(err) => {
+                cmd.stdout(Stdio::from(f)).stderr(Stdio::from(err));
+            }
+            Err(_) => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        },
+        Err(_) => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    cmd
 }
 
 fn read_runtime(home: &Path) -> Option<RuntimeInfo> {
@@ -167,8 +214,12 @@ fn health_ok(port: u16) -> bool {
 fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         // CSV 行形如 "cogmem.exe","2440",...；不存在时输出 "INFO: 没有运行的任务..."
-        let Ok(out) = Command::new("tasklist")
+        // 同侧车：CREATE_NO_WINDOW，探测也不闪出控制台窗口
+        let mut cmd = Command::new("tasklist");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let Ok(out) = cmd
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
         else {
@@ -257,6 +308,40 @@ mod tests {
                 auth_token: "cgm_abc123".into()
             }
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sidecar_child_output_lands_in_daemon_log() {
+        // 真实行为：经 sidecar_command 启动控制台子进程（cmd.exe），
+        // 输出落 <home>/daemon.log 而非继承控制台；超限文件被截断重写。
+        let dir = std::env::temp_dir().join(format!(
+            "cogmem-sidecar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cmd = sidecar_command(Path::new("cmd.exe"), &dir);
+        cmd.args(["/C", "echo sidecar-log-probe"]);
+        let status = cmd.spawn().expect("spawn").wait().expect("wait");
+        assert!(status.success());
+        let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
+        assert!(log.contains("sidecar-log-probe"), "log: {log}");
+
+        // 体积门禁：伪造超限文件 → 下次启动截断，新输出从头写
+        std::fs::write(dir.join("daemon.log"), vec![b'x'; DAEMON_LOG_MAX_BYTES as usize + 1])
+            .unwrap();
+        let mut cmd2 = sidecar_command(Path::new("cmd.exe"), &dir);
+        cmd2.args(["/C", "echo second-launch"]);
+        cmd2.spawn().expect("spawn 2").wait().expect("wait 2");
+        let log2 = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
+        assert!(log2.starts_with("second-launch"), "log2 head: {}", &log2[..20.min(log2.len())]);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

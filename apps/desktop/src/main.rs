@@ -1,0 +1,270 @@
+//! CogMem 桌面壳（PARITY-PLAN P0）：Tauri v2 侧车托管 cogmem 守护进程。
+//!
+//! 启动：经 `~/.cogmem/runtime.json` 发现守护进程（pid 存活且 `/v1/health` 应答）；
+//! 缺失或陈旧（pid 已死或端口不应答）则 spawn cogmem 二进制
+//! （解析顺序：`COGMEM_BIN` > 相对 exe 的 `../target/release/cogmem` > PATH），
+//! 等待新 runtime.json 与健康检查就绪；webview 加载 `http://127.0.0.1:<port>/ui`，
+//! 初始化脚本在页面脚本前把 admin token 写入 localStorage（`cogmem.token`，
+//! 即 `packages/ui-kit/src/api.ts` 的唯一取 token 途径）。
+//! 退出：级联停止本壳 spawn 的侧车；attach 来的既有守护进程绝不动它。
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+/// SPEC §1.3.2 runtime.json 的本壳关心字段子集（多余字段忽略）。
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct RuntimeInfo {
+    port: u16,
+    pid: u32,
+    auth_token: String,
+}
+
+fn main() {
+    let t0 = Instant::now();
+    let (daemon, sidecar) = match discover_or_spawn() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[cogmem-desktop] 守护进程不可用: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!(
+        "[cogmem-desktop] daemon ready in {} ms (pid={}, port={}, {})",
+        t0.elapsed().as_millis(),
+        daemon.pid,
+        daemon.port,
+        if sidecar.is_some() {
+            "spawned"
+        } else {
+            "attached"
+        }
+    );
+
+    let port = daemon.port;
+    let token = daemon.auth_token;
+
+    let mut sidecar = sidecar;
+    tauri::Builder::default()
+        .setup(move |app| {
+            let url = url::Url::parse(&format!("http://127.0.0.1:{port}/ui"))
+                .context("构造控制台 URL")?;
+            // token 交接：控制台 api.ts 从 localStorage 读 `cogmem.token`；
+            // 初始化脚本先于页面脚本执行，把 runtime.json 的 admin token 种进去。
+            let token_js = serde_json::to_string(&token).expect("token 序列化为 JSON 字符串");
+            let script =
+                format!("try{{localStorage.setItem('cogmem.token',{token_js});}}catch(_){{}}");
+            tauri::webview::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::External(url),
+            )
+            .title("CogMem")
+            .inner_size(1200.0, 800.0)
+            .initialization_script(script)
+            .build()
+            .context("创建主窗口")?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("tauri build 失败")
+        .run(move |_app, event| {
+            // 级联停止：只杀本壳 spawn 的侧车（sidecar 为 None 即 attach 模式，不动）
+            if let tauri::RunEvent::Exit = event {
+                if let Some(mut child) = sidecar.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!("[cogmem-desktop] 侧车已停止");
+                }
+            }
+        });
+}
+
+/// 数据目录：镜像 cogmem-core `resolve_home`（COGMEM_HOME 覆盖，否则 ~\.cogmem）。
+fn cogmem_home() -> Result<PathBuf> {
+    if let Ok(h) = std::env::var("COGMEM_HOME") {
+        if !h.is_empty() {
+            return Ok(PathBuf::from(h));
+        }
+    }
+    let base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .context("无法解析用户主目录；请设置 COGMEM_HOME")?;
+    Ok(Path::new(&base).join(".cogmem"))
+}
+
+/// 发现可用守护进程；缺失/陈旧则 spawn 侧车并等待就绪。
+/// 返回 (runtime 信息, 本壳 spawn 的子进程；attach 模式为 None)。
+fn discover_or_spawn() -> Result<(RuntimeInfo, Option<Child>)> {
+    let home = cogmem_home()?;
+    if let Some(rt) = read_runtime(&home) {
+        if pid_alive(rt.pid) && health_ok(rt.port) {
+            return Ok((rt, None));
+        }
+    }
+
+    let bin = resolve_cogmem_bin().context("未找到 cogmem 二进制（可设 COGMEM_BIN）")?;
+    let mut child = Command::new(&bin)
+        .spawn()
+        .with_context(|| format!("spawn 侧车 {}", bin.display()))?;
+    let child_pid = child.id();
+
+    // 等待新 runtime.json（pid 等于子进程）且 /v1/health 应答；陈旧文件会被新进程覆写
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(rt) = read_runtime(&home) {
+            if rt.pid == child_pid && health_ok(rt.port) {
+                return Ok((rt, Some(child)));
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => bail!("侧车提前退出: {status}"),
+            Ok(None) => {}
+            Err(e) => bail!("等待侧车失败: {e}"),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            bail!("侧车 30s 内未就绪");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn read_runtime(home: &Path) -> Option<RuntimeInfo> {
+    let raw = std::fs::read_to_string(home.join("runtime.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 手写最小 HTTP 探测（零依赖）：/v1/health 是唯一公开端点，200 即存活。
+fn health_ok(port: u16) -> bool {
+    let Ok(addr) = format!("127.0.0.1:{port}").parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let req = format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    matches!(
+        stream.read(&mut buf),
+        Ok(n) if String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200")
+    )
+}
+
+/// 进程存活判定：Windows 用 tasklist 过滤（零依赖），Unix 用 `kill -0`。
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        // CSV 行形如 "cogmem.exe","2440",...；不存在时输出 "INFO: 没有运行的任务..."
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+        else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+/// 侧车二进制解析（PARITY-PLAN P0）：COGMEM_BIN > 相对 exe 的 ../target/release/cogmem > PATH。
+fn resolve_cogmem_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("COGMEM_BIN") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // Windows 实际产物是 cogmem.exe，两名都探
+            for name in ["../target/release/cogmem", "../target/release/cogmem.exe"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["cogmem.exe", "cogmem"]
+    } else {
+        &["cogmem"]
+    };
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn runtime_json_parses_contract_subset() {
+        // SPEC §1.3.2 契约：port/pid/auth_token 必有，version/started_at 忽略
+        let raw = r#"{
+            "auth_token": "cgm_abc123",
+            "pid": 2440,
+            "port": 8787,
+            "started_at": "2026-12-07T14:14:45.951Z",
+            "version": "0.1.0"
+        }"#;
+        let rt: RuntimeInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            rt,
+            RuntimeInfo {
+                port: 8787,
+                pid: 2440,
+                auth_token: "cgm_abc123".into()
+            }
+        );
+    }
+
+    #[test]
+    fn health_probe_accepts_200_and_rejects_dead_port() {
+        // 正向：mock 应答 200
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+            }
+        });
+        assert!(health_ok(port));
+
+        // 负向：另一个刚释放的端口，无人应答
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        assert!(!health_ok(dead_port));
+    }
+}

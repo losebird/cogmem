@@ -1,0 +1,425 @@
+import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
+import { api, getBase, getToken, getWs } from "../api";
+import { useI18n, type MsgKey } from "../i18n";
+import { EmptyState } from "../shell/EmptyState";
+import { Btn, Card, PageHeader, TabRow } from "../shell/ui";
+
+/** P6 Wiki 视图：主题页（生成/列表/详情/Markdown 导出）+ 知识树（按类型/标签/日期）。
+   零 LLM：页面由服务端确定性作业生成，本视图只做触发与呈现。 */
+
+interface TopicRow {
+  slug: string;
+  kind: string;
+  title: string;
+  summary: string;
+  source_count: number;
+  generated_at: string;
+}
+
+interface TopicDetail extends TopicRow {
+  body_md: string;
+}
+
+interface TreeGroup {
+  key: string;
+  count: number;
+}
+
+interface TreeResp {
+  total: number;
+  by_type: TreeGroup[];
+  by_tag: TreeGroup[];
+  by_date: TreeGroup[];
+}
+
+interface MemberRow {
+  id: string;
+  unit_type: string;
+  gist: string;
+  created_at: string;
+  labels: string[];
+}
+
+const KIND_KEY: Record<string, MsgKey> = {
+  crystal: "wiki.kind.crystal",
+  label: "wiki.kind.label",
+  community: "wiki.kind.community",
+  object: "wiki.kind.object",
+};
+
+/** 极简 Markdown 渲染：只覆盖生成器会产出的语法（# / ## / - 列表）。
+   React 默认转义文本，无注入面。 */
+function Md({ text }: { text: string }): ReactElement {
+  return (
+    <div className="space-y-0.5 text-sm leading-6">
+      {text.split("\n").map((ln, i) => {
+        if (ln.startsWith("## ")) {
+          return (
+            <h4
+              key={i}
+              className="mt-3 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]"
+            >
+              {ln.slice(3)}
+            </h4>
+          );
+        }
+        if (ln.startsWith("# ")) {
+          return (
+            <h3 key={i} className="text-base font-semibold">
+              {ln.slice(2)}
+            </h3>
+          );
+        }
+        if (ln.startsWith("- ")) {
+          return (
+            <div key={i} className="flex gap-2 pl-1 text-[var(--fg)]/90">
+              <span className="text-[var(--muted)]">•</span>
+              <span className="min-w-0">{ln.slice(2)}</span>
+            </div>
+          );
+        }
+        if (ln.trim() === "") return <div key={i} className="h-1.5" />;
+        return (
+          <p key={i} className="text-[var(--fg)]/90">
+            {ln}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+export default function WikiView(): ReactElement {
+  const { t } = useI18n();
+  const [tab, setTab] = useState<"topics" | "tree">("topics");
+  const [toast, setToast] = useState("");
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(""), 2500);
+  };
+
+  // ── 主题页 ──
+  const [topics, setTopics] = useState<TopicRow[] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [detail, setDetail] = useState<TopicDetail | null>(null);
+  const [q, setQ] = useState("");
+  const [generating, setGenerating] = useState(false);
+
+  const refreshTopics = useCallback(() => {
+    api
+      .get(`/v1/wiki/topics?workspace_id=${encodeURIComponent(getWs())}`)
+      .then((d: { topics: TopicRow[] }) => {
+        setTopics(d.topics);
+        setLoadError("");
+      })
+      .catch((e) => setLoadError(String((e as Error).message ?? e)));
+  }, []);
+
+  useEffect(refreshTopics, [refreshTopics]);
+
+  useEffect(() => {
+    if (!selected) {
+      setDetail(null);
+      return;
+    }
+    let live = true;
+    api
+      .get(
+        `/v1/wiki/topic/${encodeURIComponent(selected)}?workspace_id=${encodeURIComponent(getWs())}`,
+      )
+      .then((d: TopicDetail) => live && setDetail(d))
+      .catch((e) => live && setLoadError(String((e as Error).message ?? e)));
+    return () => {
+      live = false;
+    };
+  }, [selected]);
+
+  const filtered = useMemo(() => {
+    if (!topics) return [];
+    const needle = q.trim().toLowerCase();
+    if (!needle) return topics;
+    return topics.filter(
+      (x) =>
+        x.title.toLowerCase().includes(needle) ||
+        x.summary.toLowerCase().includes(needle),
+    );
+  }, [topics, q]);
+
+  const generate = () => {
+    setGenerating(true);
+    api
+      .post("/v1/wiki/generate", { workspace_id: getWs() })
+      .then((d: { topics: number }) => {
+        showToast(t("wiki.generate.ok", { n: d.topics }));
+        refreshTopics();
+      })
+      .catch((e) => showToast(`${t("wiki.generate.fail")}: ${String((e as Error).message ?? e)}`))
+      .finally(() => setGenerating(false));
+  };
+
+  const exportMd = async () => {
+    try {
+      const resp = await fetch(`${getBase()}/v1/wiki/export`, {
+        headers: { authorization: `Bearer ${getToken()}` },
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `cogmem-${getWs()}-wiki.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      showToast(`${t("wiki.export.fail")}: ${String((e as Error).message ?? e)}`);
+    }
+  };
+
+  // ── 知识树 ──
+  const [tree, setTree] = useState<TreeResp | null>(null);
+  const [open, setOpen] = useState<Record<string, boolean>>({
+    type: true,
+    tag: false,
+    date: false,
+  });
+  const [group, setGroup] = useState<string | null>(null);
+  const [members, setMembers] = useState<MemberRow[] | null>(null);
+
+  const refreshTree = useCallback(() => {
+    api
+      .get(`/v1/wiki/tree?workspace_id=${encodeURIComponent(getWs())}`)
+      .then((d: TreeResp) => setTree(d))
+      .catch((e) => setLoadError(String((e as Error).message ?? e)));
+  }, []);
+
+  useEffect(() => {
+    if (tab === "tree" && !tree) refreshTree();
+  }, [tab, tree, refreshTree]);
+
+  useEffect(() => {
+    if (!group) {
+      setMembers(null);
+      return;
+    }
+    let live = true;
+    api
+      .get(
+        `/v1/wiki/tree?workspace_id=${encodeURIComponent(getWs())}&group=${encodeURIComponent(group)}`,
+      )
+      .then((d: { members: MemberRow[] }) => live && setMembers(d.members))
+      .catch((e) => live && setLoadError(String((e as Error).message ?? e)));
+    return () => {
+      live = false;
+    };
+  }, [group]);
+
+  const pick = (kind: "type" | "tag" | "date", key: string) => {
+    const g = `${kind}:${key}`;
+    setGroup(g === group ? null : g);
+  };
+
+  const treeSection = (
+    id: "type" | "tag" | "date",
+    label: string,
+    rows: TreeGroup[],
+  ): ReactElement => (
+    <div>
+      <button
+        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-sm hover:bg-[var(--hover)]"
+        onClick={() => setOpen((o) => ({ ...o, [id]: !o[id] }))}
+      >
+        <span className="text-[var(--muted)]">{open[id] ? "▾" : "▸"}</span>
+        <span className="font-medium">{label}</span>
+      </button>
+      {open[id] && (
+        <div className="ml-4 mt-0.5 flex flex-col gap-0.5 border-l border-[var(--border)] pl-2">
+          {rows.length === 0 && (
+            <span className="px-1 py-0.5 text-xs text-[var(--muted)]">—</span>
+          )}
+          {rows.map((r) => (
+            <button
+              key={r.key}
+              className={
+                "flex items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-sm " +
+                (group === `${id}:${r.key}`
+                  ? "bg-[var(--accent)]/10 text-[var(--fg)]"
+                  : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--fg)]")
+              }
+              onClick={() => pick(id, r.key)}
+            >
+              <span className="min-w-0 truncate">{r.key}</span>
+              <span className="shrink-0 text-xs tabular-nums">
+                {t("wiki.tree.count", { n: r.count })}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="flex h-full flex-col p-6">
+      <PageHeader title={t("wiki.page.title")} subtitle={t("wiki.subtitle")} />
+
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <TabRow
+          items={[
+            { id: "topics", label: t("wiki.tab.topics") },
+            { id: "tree", label: t("wiki.tab.tree") },
+          ]}
+          active={tab}
+          onChange={(id) => setTab(id as "topics" | "tree")}
+          label={t("wiki.page.title")}
+        />
+        {tab === "topics" && (
+          <>
+            <input
+              className="w-56 rounded-md border border-[var(--border)] bg-[var(--panel)] px-3 py-1 text-sm outline-none placeholder:text-[var(--muted)]"
+              placeholder={t("wiki.search")}
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+            <span className="text-xs text-[var(--muted)]">
+              {t("wiki.results.n", { n: filtered.length })}
+            </span>
+            <div className="ml-auto flex items-center gap-2">
+              <Btn variant="primary" onClick={generate} disabled={generating}>
+                {t("wiki.action.generate")}
+              </Btn>
+              <Btn onClick={exportMd}>{t("wiki.action.export")}</Btn>
+            </div>
+          </>
+        )}
+      </div>
+
+      {loadError && (
+        <div className="mb-3 rounded-md border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3 py-2 text-sm text-[var(--danger-fg)]">
+          {t("wiki.load.fail")}: {loadError}
+        </div>
+      )}
+
+      {tab === "topics" ? (
+        !topics || topics.length === 0 ? (
+          <EmptyState
+            icon="wiki"
+            title={t("wiki.empty.title")}
+            desc={t("wiki.empty.desc")}
+            action={<Btn variant="primary" onClick={generate} disabled={generating}>{t("wiki.action.generate")}</Btn>}
+          />
+        ) : (
+          <div className="grid min-h-0 flex-1 grid-cols-[18rem_1fr] gap-4">
+            <div className="min-h-0 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--panel)]">
+              {filtered.map((x) => (
+                <button
+                  key={x.slug}
+                  className={
+                    "flex w-full flex-col gap-0.5 border-b border-[var(--border)] px-3 py-2 text-left last:border-b-0 " +
+                    (selected === x.slug
+                      ? "bg-[var(--hover)]"
+                      : "hover:bg-[var(--hover)]")
+                  }
+                  onClick={() => setSelected(x.slug)}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="rounded border border-[var(--border)] bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                      {t(KIND_KEY[x.kind] ?? "wiki.kind.label")}
+                    </span>
+                    <span className="min-w-0 truncate text-sm font-medium">{x.title}</span>
+                  </span>
+                  <span className="text-xs text-[var(--muted)]">
+                    {x.summary} · {t("wiki.topic.sources", { n: x.source_count })}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="min-h-0 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
+              {detail ? (
+                <>
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
+                    <span className="rounded border border-[var(--border)] bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                      {t(KIND_KEY[detail.kind] ?? "wiki.kind.label")}
+                    </span>
+                    <span className="text-xs text-[var(--muted)]">
+                      {t("wiki.topic.generated", { time: detail.generated_at })}
+                    </span>
+                  </div>
+                  <Md text={detail.body_md} />
+                </>
+              ) : (
+                <span className="text-sm text-[var(--muted)]">…</span>
+              )}
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="grid min-h-0 flex-1 grid-cols-[18rem_1fr] gap-4">
+          <div className="min-h-0 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--panel)] p-2">
+            <div className="flex items-center justify-between rounded-md px-2 py-1">
+              <span className="text-sm font-medium">{t("wiki.tree.total")}</span>
+              <span className="text-xs tabular-nums text-[var(--muted)]">
+                {tree ? t("wiki.tree.count", { n: tree.total }) : "…"}
+              </span>
+            </div>
+            {tree && (
+              <>
+                {treeSection("type", t("wiki.tree.by_type"), tree.by_type)}
+                {treeSection("tag", t("wiki.tree.by_tag"), tree.by_tag)}
+                {treeSection("date", t("wiki.tree.by_date"), tree.by_date)}
+              </>
+            )}
+          </div>
+          <div className="min-h-0 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
+            {group ? (
+              members ? (
+                <>
+                  <div className="mb-2 text-sm font-medium">
+                    {t("wiki.tree.members", { n: members.length })}
+                  </div>
+                  {members.length === 0 ? (
+                    <span className="text-sm text-[var(--muted)]">{t("wiki.tree.empty")}</span>
+                  ) : (
+                    <div className="flex flex-col gap-1.5">
+                      {members.map((m) => (
+                        <Card key={m.id} className="py-2">
+                          <div className="flex items-center gap-2">
+                            <span className="rounded border border-[var(--border)] bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                              {m.unit_type}
+                            </span>
+                            <span className="text-xs text-[var(--muted)]">
+                              {m.created_at.slice(0, 10)}
+                            </span>
+                            {m.labels.map((l) => (
+                              <span
+                                key={l}
+                                className="rounded bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]"
+                              >
+                                {l}
+                              </span>
+                            ))}
+                          </div>
+                          <div className="mt-1 text-sm text-[var(--fg)]/90">{m.gist}</div>
+                        </Card>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <span className="text-sm text-[var(--muted)]">…</span>
+              )
+            ) : (
+              <span className="text-sm text-[var(--muted)]">{t("wiki.tree.by_type")} · {t("wiki.tree.by_tag")} · {t("wiki.tree.by_date")}</span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-md border border-[var(--border)] bg-[var(--panel)] px-4 py-2 text-sm shadow-lg">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

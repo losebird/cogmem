@@ -14,4 +14,5 @@ pub mod skills;
 pub mod threads;
 pub mod vfs;
 pub mod watcher;
+pub mod wiki;
 pub mod working_memory;

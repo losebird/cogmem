@@ -103,6 +103,13 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
             _ => Scope::Admin,
         });
     }
+    // Wiki（P6）：生成为治理动作仅 admin；列表/详情/导出/树为 read_only 档
+    if path == "/v1/wiki/generate" {
+        return Some(Scope::Admin);
+    }
+    if path.starts_with("/v1/wiki/") {
+        return Some(Scope::ReadOnly);
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -313,6 +320,19 @@ mod tests {
         );
         // P7 对话助手：只读检索聚合，read_only 档
         assert_eq!(min_scope_for(&Method::POST, "/v1/chat"), Some(Scope::ReadOnly));
+    }
+
+    // P6 Wiki：生成 admin 档；读路径 read_only 档（追加测试）
+    #[test]
+    fn wiki_scopes() {
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/wiki/generate"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/topics"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/topic/label:x"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/export"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/tree"), Some(Scope::ReadOnly));
     }
 
     #[test]

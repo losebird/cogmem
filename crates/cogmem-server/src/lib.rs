@@ -18,3 +18,4 @@ pub mod stats;
 pub mod telemetry;
 pub mod threads;
 pub mod ui;
+pub mod wiki;

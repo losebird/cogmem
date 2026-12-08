@@ -138,10 +138,12 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 变更：wiki 主题页生成/摘要/导出、知识树集合浏览（按日期/标签/类型）
 - 结果：seed 数据生成 wiki 页并可导出
 - 验证：
-  - [ ] unit：生成器确定性测试
-  - [ ] live：seed→wiki 页渲染→导出 md
+  - [x] unit：生成器确定性测试（core wiki：四类源覆盖 + 重跑内容一致；server wiki_api：401/403 能力分级、generate→list→detail→export→tree、空工作区如实降级）
+  - [x] live：seed（threads import→distill accept→sleep/run 结晶→ontology sync）→ 4 主题生成 → WikiView 主题页/详情/知识树/成员四张 P6-* 截图读回 → md 导出读回
   - [ ] perf：不适用（离线作业）
 - 评审门控：否
+- 实现：迁移 005_wiki_topics（wiki_topics 派生表，generate 全量 DELETE+INSERT 幂等，零 LLM）；core store::wiki 四类主题源（label/crystal/community/object）+ render_markdown；server /v1/wiki（generate admin，余 read_only）+ /v1/wiki/tree 按类型/标签/日期集合；stats.wiki_topics 改读真实计数；UI WikiView（主题页/知识树双 tab + 导出按钮），wiki 移出 PLACEHOLDER_VIEWS。
+- 遗留：community 主题需先重算社区聚类（未重算如实无此主题）；结晶主题标题含多行 gist（UI 列表截断显示）；generate 不发 SSE（与 P5 recompute 先例一致）。
 
 ### P7 对话助手（AI Now 对齐）
 **Why**：对话面是记忆的消费入口；context-pack 已备，缺聊天壳与建议条。

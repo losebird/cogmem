@@ -219,9 +219,10 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 根因诊断：home 库被管道污染——会话导入→蒸馏把工具 stdout 原文抽成记忆（机器形态 gist 聚不了类 → sleep 结晶 0 → 图谱 0 边）；操作员点 Dry-run 沙箱回放有效但数据撑不起结晶。原型 ai_studio_code.html（96KB，微信文件）被操作员指定为本波权威设计规格（界面/交互/功能清单/视觉语言），独立实现不拷代码不引依赖。
 
 - 管道质量（已合并 04ba513，三提交 c87f0f0/c566fe2/04ba513）：`textshape.rs` 共享机器形态检测（wiki sanitize 同源因子化）；`extract()` 唯一咽喉点过滤机器形态消息（显式单条蒸馏同样受控）；crystallize_scan 加共享主题标签聚类（bigram Dice ≥0.5 OR 标签重叠 ≥2，排除 auto: 来源标签）；cleanup REST：GET /v1/digest/machine-scan（read_only+）、POST /v1/digest/cleanup/apply（admin，mute 可逆 / delete 软删，idempotency_key 重放收敛，≤500 ids，batch_runs 审计）
-- 原型改造一（在跑）：助手会话历史（迁移 006）、批量审阅做全（清理面板接契约 + 入档/矛盾按原型补或如实标）、行动建议一键样例、中断卡片可操作化
-- 原型改造二（在跑）：技能创建流程与可发现性、上下文打包预览、工作区丰富化 + 修"每次打开重新加载"
-- 波二遗留：存量污染行靠 cleanup 面板人工选 id 清理（不做自动迁移）；P2 memories/bulk/commit 不发投影事件（既存，cleanup 未复制该缺口）；入档/矛盾三选一后端待原型改造一结论
+- 原型改造一（已合并 cdaeb57）：助手会话历史（迁移 006_chat_sessions，GET/DELETE sessions，切换视图与 daemon 重启存活）、批量审阅四队列自动加载 + 入档/矛盾三选一最小后端（digest_review.rs，WriteCmd::DigestDecide RYOW）+ 清理面板接并行契约、行动建议双样例一键裁决（advisory 1.00 / breakdown 0.70+impasse 跳转）、中断卡片全量视图（/v1/cognition/pending-all）+ 选项必选 + remember 规则提案
+- 原型改造二（已合并 3f56100）：技能创建流程收尾（创建后开详情、来源徽章、配方类型选择器、提案 tab 跳转）、上下文用途卡 + 组装预览（制度锁 chip/记忆 chip 跳过静音/实体锚点）、工作区分节（置顶焦点乐观锁 PUT/独立 AI brief/traces/beliefs/VFS）+ viewCache 模块缓存修"每次打开重新加载"（复开 0 请求 CDP 证明）+ 修 /v1/fs/ls 解包崩溃
+- 合并修复记录（cdaeb57）：两代理独立创建的 digest.rs 手工整合为单 router（machine-scan/cleanup + drafts/decide）；actor.rs DigestCleanup 变体/方法/match 臂尾补齐；auth.rs 测试闭括号；lib.rs 重复 mod、routes.rs 重复 merge 去重；dict.ts 孤儿 impasse.guide.body 补键并删旧定义
+- 波二遗留：存量污染行靠 cleanup 面板人工选 id 清理（不做自动迁移）；P2 memories/bulk/commit 不发投影事件（既存，cleanup 未复制该缺口）；批量审阅"一键批准全部低风险"与混合列表 pills 未做（队列异源，TabRow 为诚实形态）；技能因果血缘切片/历史沙箱回归表未做（需 event_id 与评测列表端点）；验证基线：cargo test 12 套件绿、tsc 干净、i18n 574 键、资产重建 1a05d2c（376kB/gzip 108kB）
 
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 

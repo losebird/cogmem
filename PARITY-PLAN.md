@@ -211,8 +211,17 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 | 7 | 七视图不知怎么用 | 逐个审计：六 SHIPPED 补首跑引导卡（点名真实数据生产者），身份如实 STUB | aeead9c |
 
 - 顺带结构修复：rust-embed 不发 rerun-if-changed 致 ui/ 产物变化不重编译 cogmem-server（嵌入包静默过期）→ cogmem-server/build.rs 监听 ui/，f82ddbd，touch 验证触发重编译
-- 波内遗留：批量审阅三子流（入档/矛盾三选一/低风险清理）无后端，面板脚注如实说明；身份视图无后端（ crystals 现可在记忆按 type 过滤浏览）；引导卡跨视图跳转是文字点名非按钮（侧栏一次点击可达）；五视图硬编码 zh 按钮标签未 i18n；/favicon.ico 在 auth 门后 401（既存cosmetic）；图谱 10k 客户端布局未实测
+- 波内遗留：批量审阅"低风险清理"后端已接（04ba513，见波二）；入档/矛盾三选一仍无后端；身份视图无后端（crystals 现可在记忆按 type 过滤浏览）；引导卡跨视图跳转是文字点名非按钮（侧栏一次点击可达）；五视图硬编码 zh 按钮标签未 i18n；/favicon.ico 在 auth 门后 401（既存cosmetic）；图谱 10k 客户端布局未实测
 - 验证基线：每合并后 cargo test 全绿（14–15 套件）、tsc 干净、i18n 466 键 zh/en 完整、内嵌资产合并后重建（8689e1e，344kB/gzip 100.7kB）
+
+## parity 后修复波二（2026-12-08 夜操作者二轮真机测试，十一条）
+
+根因诊断：home 库被管道污染——会话导入→蒸馏把工具 stdout 原文抽成记忆（机器形态 gist 聚不了类 → sleep 结晶 0 → 图谱 0 边）；操作员点 Dry-run 沙箱回放有效但数据撑不起结晶。原型 ai_studio_code.html（96KB，微信文件）被操作员指定为本波权威设计规格（界面/交互/功能清单/视觉语言），独立实现不拷代码不引依赖。
+
+- 管道质量（已合并 04ba513，三提交 c87f0f0/c566fe2/04ba513）：`textshape.rs` 共享机器形态检测（wiki sanitize 同源因子化）；`extract()` 唯一咽喉点过滤机器形态消息（显式单条蒸馏同样受控）；crystallize_scan 加共享主题标签聚类（bigram Dice ≥0.5 OR 标签重叠 ≥2，排除 auto: 来源标签）；cleanup REST：GET /v1/digest/machine-scan（read_only+）、POST /v1/digest/cleanup/apply（admin，mute 可逆 / delete 软删，idempotency_key 重放收敛，≤500 ids，batch_runs 审计）
+- 原型改造一（在跑）：助手会话历史（迁移 006）、批量审阅做全（清理面板接契约 + 入档/矛盾按原型补或如实标）、行动建议一键样例、中断卡片可操作化
+- 原型改造二（在跑）：技能创建流程与可发现性、上下文打包预览、工作区丰富化 + 修"每次打开重新加载"
+- 波二遗留：存量污染行靠 cleanup 面板人工选 id 清理（不做自动迁移）；P2 memories/bulk/commit 不发投影事件（既存，cleanup 未复制该缺口）；入档/矛盾三选一后端待原型改造一结论
 
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 

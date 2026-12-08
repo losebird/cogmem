@@ -111,10 +111,11 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 变更：蒸馏队列面板、分诊三选一、逐消息蒸馏、后台进度、SSE 推送
 - 结果：seed 会话触发蒸馏，队列消费后产出记忆
 - 验证：
-  - [ ] unit：队列重试与幂等（idempotency_key）
-  - [ ] live：e2e 导入→蒸馏→记忆出现（复用 Nowledge 验证过的场景）
-  - [ ] perf：单会话蒸馏墙钟 < 2min @ 161 消息；先测 trunk 基线
-- 评审门控：否（内核行为不变，仅新增面）
+  - [x] unit：`cargo test` core 106+24 / server 7+30+4+3 绿（worktree 复跑；ff 合并故等价于 main）；状态机测试含去重/重排队/让路/重试/幂等 replay/409/400；`accepted_memory_carries_thread_origin_and_chips_join` 在内
+  - [x] live：P4-queue-panel / P4-triage-review / P4-triage-decided 读回；零 LLM 诚实排队态；活体裁决待分诊 3→2 + toast
+  - [ ] perf：161 消息 < 2min 盒未跑——零 LLM 路径为单事务确定性抽取、无模型延迟，活体 6 消息亚秒；列入未证明事项
+- 评审门控：否；已快进合并 b951c67（2026-12-08）
+- 遗留：进度为轮询 2.5s 非 SSE；OKF 导出未含 distill_queue 与 threads 表（P3 先例）；删线程不留级联（孤儿记忆/队列行）；perf 盒未跑
 
 ### P5 知识图谱可视化
 **Why**：图是 Nowledge 的核心卖点；HawDB 图已在内核，缺可视化与社区检测。

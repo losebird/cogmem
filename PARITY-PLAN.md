@@ -150,10 +150,11 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 变更：聊天界面、记忆引用标注、建议 chips、零 LLM 降级提示
 - 结果：提问返回带记忆引用的回答；无 Key 时降级到 today.md
 - 验证：
-  - [ ] unit：context-pack 注入完整性测试
-  - [ ] live：seed 记忆后提问命中引用
-  - [ ] perf：首 token p95 < 2s（有 LLM）；先测 trunk 基线
-- 评审门控：是
+  - [x] unit：context-pack 注入完整性测试（chat_api：401、read_only 可问、空消息 400、降级路径 policies_injected == 2 + today_md 存在）
+  - [x] live：seed 记忆后提问命中引用（隔离 --home daemon；P7-chat-degraded.png 降级横幅+引用 chips、P7-chat-deeplink.png chip 深链打开记忆 inspector）
+  - [ ] perf：首 token p95 < 2s（有 LLM）——环境无凭据未证
+- 评审门控：是——操作者已口头合并（2026-12-08）；合并 commit 6b09abf（零冲突）
+- 实现注记：`POST /v1/chat` 经 context_assembler 组装（policies 100% + BM25 命中），有模型走 LlmRouter::complete（60s 超时、计 token），无模型/失败/超时返回 degraded + citations + today_md 不伪造回答；对话不持久化；suggestion chips 静态 i18n；remote_llm.json 不存在，用既有 credentials.json → AppState.llm 通道
 
 ### P8 技能 UX
 **Why**：内核有 skill 存储/dry-run/晋升，缺 builder/curator/outcome 面。
@@ -175,10 +176,11 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 变更：首启向导、服务商配置（验证/取模型）、实验室开关隔离、存储诊断与恢复入口、首页 feed/活动日历/简报、**红线规则实时试跑器**（precheck 零 LLM 试跑面）、**制度文档替代链列表**（active/superseded + 已提取红线数 + 自动屏蔽说明）
 - 结果：全新 profile 走完 onboarding 进入主界面
 - 验证：
-  - [ ] unit：labs 开关隔离测试（实验功能不污染默认面）
-  - [ ] live：fresh profile e2e onboarding
-  - [ ] perf：不适用
-- 评审门控：是
+  - [x] unit：labs 开关隔离测试（labs.rs 3 单测：缺失/损坏=全关、未知 id 拒绝；p9_api 另证 feed/briefing 未开启时为 null、未知 lab 400）
+  - [x] live：fresh profile e2e onboarding（fresh --home daemon + headless Edge；ISOLATION_OK=true；截图 P9-onboarding-*/home-isolation/settings-*/redline-tester，labs 关=首页恰为 P1b 原样）
+  - [x] perf：不适用
+- 评审门控：是——操作者已口头合并（2026-12-08）；合并 commit 43c8dd0（auth/routes/dict 并集解冲，ui 资产合并后重建）
+- 实现注记：红线试跑器不调 /v1/cognition/precheck（避免持久化 Impasse 与 LLM critic），走 policy_eval::evaluate_verbose 同一真相路径保持零 LLM；替代链读 world_policies 按 doc_uri 分组，但产品路径暂无写 superseded 的地方（superseded 行为仅单测证明）；保存凭据需重启 daemon 生效（state.llm 启动时构建）；validate/models happy path 无真实凭据未测
 
 ### P10 全平台打包
 **Why**：最终交付物是可安装客户端。

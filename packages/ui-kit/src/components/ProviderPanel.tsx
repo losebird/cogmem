@@ -56,6 +56,7 @@ export function ProviderPanel(): ReactElement {
       setStatus({
         configured: true,
         provider: r.provider,
+        label: label.trim() || null,
         reflex_model: reflex || "deepseek-flash",
         synthesis_model: synthesis || "deepseek-v4-pro",
         bearer_auth: bearer,

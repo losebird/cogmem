@@ -81,6 +81,10 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
             _ => Some(Scope::Admin),
         };
     }
+    // 对话助手（P7）：提问为只读检索聚合，read_only 档（同 context-pack 先例）
+    if path == "/v1/chat" {
+        return Some(Scope::ReadOnly);
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -289,6 +293,8 @@ mod tests {
             min_scope_for(&Method::POST, "/v1/graph/sync-connectors"),
             Some(Scope::ReadOnly)
         );
+        // P7 对话助手：只读检索聚合，read_only 档
+        assert_eq!(min_scope_for(&Method::POST, "/v1/chat"), Some(Scope::ReadOnly));
     }
 
     #[test]

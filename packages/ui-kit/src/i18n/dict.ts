@@ -316,6 +316,26 @@ export const zh = {
   "graph.col.xref.object": "对象",
   "graph.col.xref.pk": "外部主键",
   "graph.col.verified": "已验证",
+
+  /* ── P7 对话助手追加区（并发合并：新键只加在本块内） ── */
+  "chat.subtitle": "提问，助手基于你的记忆作答并标注引用",
+  "chat.heading": "有什么可以帮你？",
+  "chat.subheading": "结合你的记忆提问；回答会引用它用到的记忆。",
+  "chat.placeholder": "随便问…",
+  "chat.send": "发送",
+  "chat.thinking": "思考中…",
+  "chat.fail": "请求失败，请稍后重试。",
+  "chat.degraded.banner":
+    "零 LLM 模式：未配置模型，助手返回检索命中与 today.md 摘要，不生成模型回答。",
+  "chat.degraded.badge": "零 LLM 降级",
+  "chat.degraded.lead": "未生成模型回答。以下记忆与问题相关（点击查看）：",
+  "chat.llm.error": "模型调用失败，已降级为检索结果",
+  "chat.sugg.themes": "我的知识有哪些主要主题？",
+  "chat.sugg.today": "展示今日焦点简报",
+  "chat.sugg.recent": "总结我最近的记忆",
+  "chat.sugg.about": "你能用我的记忆做什么？",
+  "home.ask.placeholder": "向助手提问…",
+  "home.ask.send": "提问",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -644,4 +664,25 @@ export const en: Record<MsgKey, string> = {
   "graph.col.xref.object": "Object",
   "graph.col.xref.pk": "External PK",
   "graph.col.verified": "Verified",
+
+  /* ── P7 chat assistant append block (concurrent-merge safe) ── */
+  "chat.subtitle": "Ask, and the assistant answers from your memory with citations",
+  "chat.heading": "How can I help you?",
+  "chat.subheading": "Ask a question against your memory; answers cite the memories they use.",
+  "chat.placeholder": "Ask anything…",
+  "chat.send": "Send",
+  "chat.thinking": "Thinking…",
+  "chat.fail": "The request failed. Please try again.",
+  "chat.degraded.banner":
+    "Zero-LLM mode: no model configured. The assistant returns retrieved memories and the today.md digest instead of a model answer.",
+  "chat.degraded.badge": "Zero-LLM degraded",
+  "chat.degraded.lead":
+    "No model answer was generated. These memories relate to your question (click to open):",
+  "chat.llm.error": "Model call failed; degraded to retrieval results",
+  "chat.sugg.themes": "What are the main themes of my knowledge?",
+  "chat.sugg.today": "Show today's focus brief",
+  "chat.sugg.recent": "Summarize my recent memories",
+  "chat.sugg.about": "What can you do with my memories?",
+  "home.ask.placeholder": "Ask the assistant…",
+  "home.ask.send": "Ask",
 };

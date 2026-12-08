@@ -20,15 +20,19 @@ interface ActivityDay {
 const CAL_DAYS = 91;
 
 /** 首页（P1b 对齐参考结构）：大标题 → 统计磁贴+活动日历 → 通知行 →
-   时间线 tab+搜索 → 底部提问条（P7 前禁用态，如实标注）。 */
+   时间线 tab+搜索 → 底部提问条（P7 起启用，跳转对话助手）。 */
 export function Home({
   onNavigate,
   onOpenSearch,
+  onAsk,
 }: {
   onNavigate: (v: ViewId) => void;
   onOpenSearch: () => void;
+  /** P7：提问条提交 → 跳转对话助手并自动提问 */
+  onAsk: (q: string) => void;
 }): ReactElement {
   const { t } = useI18n();
+  const [ask, setAsk] = useState("");
   const [stats, setStats] = useState<Stats | null>(null);
   const [days, setDays] = useState<ActivityDay[] | null>(null);
   const [digest, setDigest] = useState<any>(null);
@@ -201,23 +205,32 @@ export function Home({
           <circle cx="120" cy="40" r="1.6" fill="var(--accent-fg)" />
           <path d="M78 78h44" stroke="var(--muted)" strokeWidth="2" />
         </svg>
-        <div className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--panel)] px-4 py-2.5 shadow-sm">
+        {/* P7：提问条已启用——提交跳转对话助手并自动提问 */}
+        <form
+          className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--panel)] px-4 py-2.5 shadow-sm"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (ask.trim()) onAsk(ask);
+          }}
+        >
           <span className="text-[var(--muted)]">
-            <Icon name="search" size={16} />
+            <Icon name="chat" size={16} />
           </span>
           <input
-            disabled
-            placeholder={t("home.ask.disabled")}
+            value={ask}
+            onChange={(e) => setAsk(e.target.value)}
+            placeholder={t("home.ask.placeholder")}
             className="flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--muted)]"
           />
           <button
-            disabled
-            title={t("home.ask.disabled")}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white opacity-50"
+            type="submit"
+            disabled={!ask.trim()}
+            title={t("home.ask.send")}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white disabled:opacity-50"
           >
             <Icon name="send" size={15} />
           </button>
-        </div>
+        </form>
       </div>
     </div>
   );

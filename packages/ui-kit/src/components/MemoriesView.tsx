@@ -64,7 +64,12 @@ const SORTS: { id: string; labelKey: MsgKey }[] = [
 ];
 const PAGE = 50;
 
-export default function MemoriesView(): ReactElement {
+export default function MemoriesView({
+  initialInspector,
+}: {
+  /** P7：对话引用 chip 深链——挂载时打开该记忆的检查器 */
+  initialInspector?: string | null;
+} = {}): ReactElement {
   const { t } = useI18n();
   const [tab, setTab] = useState<Tab>("all");
   const [q, setQ] = useState("");
@@ -77,7 +82,9 @@ export default function MemoriesView(): ReactElement {
   const [data, setData] = useState<ListResp | null>(null);
   const [loadError, setLoadError] = useState("");
   const [sel, setSel] = useState<Set<string>>(new Set());
-  const [inspectorId, setInspectorId] = useState<string | null>(null);
+  const [inspectorId, setInspectorId] = useState<string | null>(
+    initialInspector ?? null,
+  );
   const [preview, setPreview] = useState<{ op: Op; target?: string; ids: string[] } | null>(null);
   const [previewData, setPreviewData] = useState<PreviewResp | null>(null);
   const [busy, setBusy] = useState(false);

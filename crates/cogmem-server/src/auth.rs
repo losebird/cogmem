@@ -110,6 +110,28 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path.starts_with("/v1/wiki/") {
         return Some(Scope::ReadOnly);
     }
+    // ── FX2 四视图重做追加块（并发合并：新规则只加在本块内） ──
+    // 会话历史（P7 增量）：列表/详情 read_only；删除为治理动作仅 admin
+    if path == "/v1/chat/sessions" || path.starts_with("/v1/chat/sessions/") {
+        return match m {
+            "DELETE" => Some(Scope::Admin),
+            _ => Some(Scope::ReadOnly),
+        };
+    }
+    // 批审增量：草稿入档/矛盾三选一——列表 read_only；裁决仅 admin
+    if path == "/v1/digest/drafts" {
+        return match m {
+            "GET" => Some(Scope::ReadOnly),
+            _ => Some(Scope::Admin),
+        };
+    }
+    if path.starts_with("/v1/digest/drafts/") && path.ends_with("/decide") {
+        return Some(Scope::Admin);
+    }
+    // 中断全量视图（控制台「显示全部」）：只读
+    if path == "/v1/cognition/pending-all" {
+        return Some(Scope::ReadOnly);
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -333,6 +355,38 @@ mod tests {
         assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/topic/label:x"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/export"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/tree"), Some(Scope::ReadOnly));
+    }
+
+    // FX2 四视图重做追加块（并发合并：新测试只加在本块内）
+    #[test]
+    fn fx2_scopes() {
+        // 会话历史：读 read_only 档，删除 admin 档
+        assert_eq!(
+            min_scope_for(&Method::GET, "/v1/chat/sessions"),
+            Some(Scope::ReadOnly)
+        );
+        assert_eq!(
+            min_scope_for(&Method::GET, "/v1/chat/sessions/abc"),
+            Some(Scope::ReadOnly)
+        );
+        assert_eq!(
+            min_scope_for(&Method::DELETE, "/v1/chat/sessions/abc"),
+            Some(Scope::Admin)
+        );
+        // 批审增量：草稿列表 read_only，裁决 admin
+        assert_eq!(
+            min_scope_for(&Method::GET, "/v1/digest/drafts"),
+            Some(Scope::ReadOnly)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/digest/drafts/su_1/decide"),
+            Some(Scope::Admin)
+        );
+        // 中断全量视图：read_only
+        assert_eq!(
+            min_scope_for(&Method::GET, "/v1/cognition/pending-all"),
+            Some(Scope::ReadOnly)
+        );
     }
 
     #[test]

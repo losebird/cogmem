@@ -7,22 +7,32 @@
 
 use std::sync::atomic::Ordering;
 
+use axum::extract::{Path, State};
 use axum::Router;
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{delete, get, post};
 use axum::Json;
 use cogmem_core::cognition::context_assembler::{self, Intent};
 use cogmem_core::error::{CogMemError, Result};
 use cogmem_core::store::vfs;
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/v1/chat", post(chat))
+    Router::new()
+        .route("/v1/chat", post(chat))
+        // ── FX2 会话历史追加块（并发合并：新路由只加在本块内） ──
+        // 会话列表 / 详情（恢复）只读；删除为治理动作（auth 档位在 auth.rs 同块声明）
+        .route("/v1/chat/sessions", get(list_sessions))
+        .route("/v1/chat/sessions/{id}", get(get_session).delete(delete_session))
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// 对话历史轮（用户/助手交替；仅取最近若干轮进提示词）。
@@ -39,7 +49,16 @@ struct ChatBody {
     message: String,
     #[serde(default)]
     history: Vec<ChatTurn>,
+    /// FX2 会话历史：客户端生成的会话 id（uuid）。在位时本轮用户/助手
+    /// 两条消息持久化到 chat_sessions（经写者 Actor）；响应回显。
+    #[serde(default)]
+    session_id: Option<String>,
 }
+
+/// FX2 单会话消息上限（防失控写入；超限截断最旧）。
+const MAX_SESSION_MESSAGES: usize = 500;
+/// FX2 会话标题取首条用户消息的摘要长度。
+const TITLE_MAX_CHARS: usize = 40;
 
 /// 进入提示词的历史轮上限（防长会话打爆上下文）。
 const HISTORY_TURNS: usize = 6;
@@ -125,7 +144,207 @@ async fn chat(State(state): State<AppState>, Json(body): Json<ChatBody>) -> Resp
             }
         }
     }
+
+    // ── FX2 会话历史追加块（并发合并：持久化逻辑只加在本块内） ──
+    // 带 session_id 时把本轮用户/助手两条消息写入 chat_sessions。
+    // 持久化失败不吞回答（best-effort + 告警）：回答已生成，历史可后补。
+    let session_id = body
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(sid) = session_id.clone() {
+        let engine = state.engine.clone();
+        let ws2 = ws.clone();
+        let turns = assistant_turn_json(&question, &v);
+        let fut = tokio::task::spawn_blocking(move || {
+            engine.writer().write_json(move |conn| {
+                persist_turns(conn, &sid, &ws2, &turns)
+            })
+        });
+        match fut.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "chat session persist failed"),
+            Err(join) => tracing::warn!(error = %join, "chat session persist task failed"),
+        }
+    }
+    if let Some(sid) = session_id {
+        v["session_id"] = json!(sid);
+    }
     (StatusCode::OK, Json(v)).into_response()
+}
+
+// ── FX2 会话历史追加块（并发合并：函数只加在本块内） ─────────────────
+
+/// 构造助手轮持久化 JSON（与 /v1/chat 响应字段一一对应，供前端还原）。
+fn assistant_turn_json(question: &str, v: &Value) -> Vec<Value> {
+    let now = now_rfc3339();
+    vec![
+        json!({ "role": "user", "content": question, "created_at": now }),
+        json!({
+            "role": "assistant",
+            "content": v.get("answer").and_then(|a| a.as_str()),
+            "degraded": v["degraded"] == true,
+            "citations": v["citations"].clone(),
+            "today_md": v["today_md"].clone(),
+            "llm_error": v.get("llm_error").and_then(|e| e.as_str()),
+            "model": v.get("model").and_then(|m| m.as_str()),
+            "created_at": now,
+        }),
+    ]
+}
+
+/// 会话 upsert + 追加消息轮（写者线程内执行；超限截断最旧）。
+fn persist_turns(
+    conn: &mut Connection,
+    session_id: &str,
+    workspace_id: &str,
+    turns: &[Value],
+) -> Result<Value> {
+    let now = now_rfc3339();
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT title, messages_json FROM chat_sessions WHERE id = ?1",
+            rusqlite::params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    match existing {
+        None => {
+            let title = turns
+                .iter()
+                .find(|t| t["role"] == "user")
+                .and_then(|t| t["content"].as_str())
+                .unwrap_or("")
+                .chars()
+                .take(TITLE_MAX_CHARS)
+                .collect::<String>();
+            let mut msgs: Vec<Value> = turns.to_vec();
+            if msgs.len() > MAX_SESSION_MESSAGES {
+                msgs = msgs[msgs.len() - MAX_SESSION_MESSAGES..].to_vec();
+            }
+            conn.execute(
+                "INSERT INTO chat_sessions (id, workspace_id, title, messages_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                rusqlite::params![
+                    session_id,
+                    workspace_id,
+                    title,
+                    serde_json::to_string(&msgs)?,
+                    now,
+                ],
+            )?;
+        }
+        Some((_title, msgs_json)) => {
+            let mut msgs: Vec<Value> = serde_json::from_str(&msgs_json).unwrap_or_default();
+            msgs.extend(turns.iter().cloned());
+            if msgs.len() > MAX_SESSION_MESSAGES {
+                msgs = msgs[msgs.len() - MAX_SESSION_MESSAGES..].to_vec();
+            }
+            conn.execute(
+                "UPDATE chat_sessions SET messages_json = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![session_id, serde_json::to_string(&msgs)?, now],
+            )?;
+        }
+    }
+    Ok(json!({ "ok": true, "session_id": session_id }))
+}
+
+/// `GET /v1/chat/sessions` — 会话列表（read_only；按最近更新倒序）。
+async fn list_sessions(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<SessionListQuery>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, messages_json, updated_at FROM chat_sessions
+             WHERE workspace_id = ?1 ORDER BY updated_at DESC",
+        )?;
+        let items: std::result::Result<Vec<Value>, rusqlite::Error> = stmt
+            .query_map(rusqlite::params![ws], |r| {
+                let msgs: String = r.get(2)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "message_count": serde_json::from_str::<Vec<Value>>(&msgs)
+                        .map(|a| a.len()).unwrap_or(0),
+                    "updated_at": r.get::<_, String>(3)?,
+                }))
+            })?
+            .map(|r| r)
+            .collect();
+        Ok::<Value, CogMemError>(json!({ "items": items? }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionListQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// `GET /v1/chat/sessions/{id}` — 会话详情（恢复用；read_only）。
+async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        let row = conn.query_row(
+            "SELECT workspace_id, title, messages_json, updated_at FROM chat_sessions WHERE id = ?1",
+            rusqlite::params![id],
+            |r| {
+                Ok(json!({
+                    "id": id,
+                    "workspace_id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "messages": serde_json::from_str::<Value>(&r.get::<_, String>(2)?).unwrap_or(json!([])),
+                    "updated_at": r.get::<_, String>(3)?,
+                }))
+            },
+        );
+        match row {
+            Ok(v) => Ok(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(CogMemError::NotFound(format!("chat session {id} not found")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// `DELETE /v1/chat/sessions/{id}` — 删除会话（admin；治理动作）。
+async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let n = conn.execute(
+                "DELETE FROM chat_sessions WHERE id = ?1",
+                rusqlite::params![id],
+            )?;
+            if n == 0 {
+                return Err(CogMemError::NotFound(format!("chat session {id} not found")));
+            }
+            Ok(json!({ "ok": true, "id": id }))
+        })
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
 }
 
 /// 构造合成提示词（纯函数，可单测）。制度全量条目以 `[TRUSTED_POLICY]`

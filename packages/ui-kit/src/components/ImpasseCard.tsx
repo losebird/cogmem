@@ -1,40 +1,53 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
 import { useI18n } from "../i18n";
-import { Card, PageHeader, SectionHeader } from "../shell/ui";
+import { Btn, Card, PageHeader, SectionHeader } from "../shell/ui";
 
 /**
- * 模块 2 `ImpasseCard`（SPEC §5.1）：从 /v1/cognition/pending 断点恢复，
- * options 点选 + 「以后同类照此处理」（remember_rule → 规则提案），
- * idempotency_key 幂等；异键重复裁决 409 → 自动刷新。
- * P1b：重绘到设计令牌，行为不变。
+ * 模块 2 `ImpasseCard`（SPEC §5.1；FX2 按原型「僵局求证」重做）：
+ * 从 /v1/cognition/pending 断点恢复（打开即加载），options 点选 +
+ * 「以后同类照此处理」（remember_rule → 规则提案），idempotency_key 幂等；
+ * 异键重复裁决 409 → 自动刷新。不知道中断来自哪个调用时，勾「显示全部
+ * 调用方/会话」走 /v1/cognition/pending-all（卡片带来源标识）。
  */
 export default function ImpasseCard() {
   const { t } = useI18n();
   const [caller, setCaller] = useState("console");
   const [session, setSession] = useState("s-console");
+  const [showAll, setShowAll] = useState(false);
   const [items, setItems] = useState<any[] | null>(null);
   const [picks, setPicks] = useState<Record<string, { pick: string; remember: boolean }>>({});
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const load = async () => {
+  const load = async (all: boolean = showAll) => {
     setError("");
     try {
-      const r = await api.get(
-        `/v1/cognition/pending?workspace_id=${encodeURIComponent(getWs())}` +
-          `&caller_id=${encodeURIComponent(caller)}&session_id=${encodeURIComponent(session)}`,
-      );
+      // FX2：全量视图（跨 caller/session，带来源标识）或默认隔离视图
+      const r = all
+        ? await api.get(
+            `/v1/cognition/pending-all?workspace_id=${encodeURIComponent(getWs())}`,
+          )
+        : await api.get(
+            `/v1/cognition/pending?workspace_id=${encodeURIComponent(getWs())}` +
+              `&caller_id=${encodeURIComponent(caller)}&session_id=${encodeURIComponent(session)}`,
+          );
       setItems(r.pending ?? []);
     } catch (e: any) {
       setError(String(e.message ?? e));
     }
   };
 
+  // FX2：打开即加载（首跑不必先猜 caller/session）
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const resolve = async (id: string) => {
     const p = picks[id] ?? { pick: "", remember: false };
     if (!p.pick) {
-      setError("请先点选一个处理选项");
+      setError(t("impasse.pick.first"));
       return;
     }
     try {
@@ -43,14 +56,14 @@ export default function ImpasseCard() {
         idempotency_key: uuid(),
         remember_rule: p.remember,
       });
-      setNotice(`已裁决 ${id}${p.remember ? "（已生成规则提案）" : ""}`);
+      setNotice(`${t("impasse.resolved")} ${id}${p.remember ? "（rule proposal）" : ""}`);
       await load();
     } catch (e: any) {
       if (e instanceof ApiError && e.status === 409) {
-        setNotice("该中断已被他处裁决（409），列表已刷新");
+        setNotice(t("impasse.resolved409"));
         await load();
       } else {
-        setError(`裁决失败: ${e.message ?? e}`);
+        setError(`${t("impasse.resolve.fail")}: ${e.message ?? e}`);
       }
     }
   };
@@ -58,25 +71,38 @@ export default function ImpasseCard() {
   return (
     <section className="space-y-4">
       <PageHeader title={t("nav.impasse")} subtitle={t("impasse.subtitle")} />
-      <div className="flex flex-wrap gap-2">
-        <input
-          className="w-32 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]"
-          placeholder="caller_id"
-          value={caller}
-          onChange={(e) => setCaller(e.target.value)}
-        />
-        <input
-          className="w-32 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]"
-          placeholder="session_id"
-          value={session}
-          onChange={(e) => setSession(e.target.value)}
-        />
-        <button
-          className="rounded-md bg-[var(--accent)] px-3 py-1 text-sm text-white hover:opacity-90"
-          onClick={load}
-        >
-          加载待裁决
-        </button>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-1 text-xs text-[var(--muted)]">
+          <input
+            type="checkbox"
+            checked={showAll}
+            onChange={(e) => {
+              setShowAll(e.target.checked);
+              // 切换视图后立即按新口径拉取
+              void load(e.target.checked);
+            }}
+          />
+          {t("impasse.showall")}
+        </label>
+        {!showAll && (
+          <>
+            <input
+              className="w-32 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]"
+              placeholder="caller_id"
+              value={caller}
+              onChange={(e) => setCaller(e.target.value)}
+            />
+            <input
+              className="w-32 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]"
+              placeholder="session_id"
+              value={session}
+              onChange={(e) => setSession(e.target.value)}
+            />
+          </>
+        )}
+        <Btn variant="primary" onClick={load}>
+          {t("impasse.load")}
+        </Btn>
         {error && <span className="text-sm text-[var(--danger-fg)]">{error}</span>}
         {notice && <span className="text-sm text-[var(--success-fg)]">{notice}</span>}
       </div>
@@ -92,7 +118,7 @@ export default function ImpasseCard() {
       )}
 
       {(items ?? []).length === 0 && items !== null && (
-        <div className="text-xs text-[var(--muted)]">（无待裁决中断）</div>
+        <div className="text-xs text-[var(--muted)]">{t("impasse.empty")}</div>
       )}
 
       {(items ?? []).map((it: any) => {
@@ -110,6 +136,12 @@ export default function ImpasseCard() {
                 {it.kind} / {it.mode}
               </span>
               <span className="text-[var(--muted)]">{it.id}</span>
+              {/* FX2：来源标识（全量视图下可见；隔离视图无此字段则不显示） */}
+              {it.caller_id && (
+                <span className="text-[var(--muted)]">
+                  {t("impasse.origin")}: {it.caller_id} / {it.session_id}
+                </span>
+              )}
               {payload?.confidence !== undefined && (
                 <span className="text-[var(--muted)]">
                   confidence {Number(payload.confidence).toFixed(2)} ·
@@ -166,15 +198,23 @@ export default function ImpasseCard() {
                       }))
                     }
                   />
-                  以后同类照此处理
+                  {t("impasse.remember")}
                 </label>
               )}
-              <button
-                className="rounded-md bg-[var(--accent)] px-3 py-1 text-xs text-white hover:opacity-90"
+              {/* FX2：未点选时禁用提交并如实提示（不再点了才报错） */}
+              <Btn
+                variant="primary"
                 onClick={() => resolve(it.id)}
+                disabled={!pick}
+                title={pick ? undefined : t("impasse.pick.first")}
               >
-                提交裁决
-              </button>
+                {t("impasse.submit")}
+              </Btn>
+              {!pick && (
+                <span className="text-xs text-[var(--muted)]">
+                  {t("impasse.pick.first")}
+                </span>
+              )}
             </div>
           </div>
         );

@@ -162,6 +162,14 @@ enum WriteCmd {
         expected_revision: i64,
         resp: Sender<Result<serde_json::Value>>,
     },
+    /// 批审裁决（FX2）：草稿入档/丢弃/矛盾三选一（RYOW Outbox）。
+    DigestDecide {
+        workspace_id: String,
+        draft_id: String,
+        decision: String,
+        idempotency_key: String,
+        resp: Sender<Result<serde_json::Value>>,
+    },
     /// 通用串行写命令（Phase 2 本体/认知写路径）：闭包在写者线程内
     /// 独占执行，保证单写者铁律。返回 JSON 值以跨线程传输。
     Closure {
@@ -279,6 +287,24 @@ impl ActorHandle {
             decision: decision.to_string(),
             idempotency_key: idempotency_key.to_string(),
             expected_revision,
+            resp,
+        })
+    }
+
+    /// 批审裁决（FX2）：`decision` ∈ archive | discard | adopt_new | keep_old | keep_both；
+    /// 同 (workspace, idempotency_key) 重放返回既有结果（RYOW：supersede/discard 同步刷投影）。
+    pub fn digest_decide(
+        &self,
+        workspace_id: &str,
+        draft_id: &str,
+        decision: &str,
+        idempotency_key: &str,
+    ) -> Result<serde_json::Value> {
+        self.call(|resp| WriteCmd::DigestDecide {
+            workspace_id: workspace_id.to_string(),
+            draft_id: draft_id.to_string(),
+            decision: decision.to_string(),
+            idempotency_key: idempotency_key.to_string(),
             resp,
         })
     }
@@ -481,6 +507,25 @@ fn actor_loop(
                     )?;
                     serde_json::to_value(rep).map_err(Into::into)
                 })();
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            // FX2 批审裁决追加块（并发合并：新命令分支只加在本块内）
+            WriteCmd::DigestDecide {
+                workspace_id,
+                draft_id,
+                decision,
+                idempotency_key,
+                resp,
+            } => {
+                let r = crate::memory::digest_review::decide(
+                    &mut conn,
+                    &mut outbox,
+                    &workspace_id,
+                    &draft_id,
+                    &decision,
+                    &idempotency_key,
+                );
                 drain_projections(&mut projections, &conn, &outbox);
                 let _ = resp.send(r);
             }

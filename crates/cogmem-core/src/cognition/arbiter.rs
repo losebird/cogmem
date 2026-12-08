@@ -387,6 +387,52 @@ pub fn list_pending(
     Ok(rows)
 }
 
+// ── FX2 中断全量视图追加块（并发合并：新类型与函数只加在本块内） ─────
+
+/// 待裁决中断 + 来源标识（控制台「显示全部」用：caller/session 可见）。
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingInterventionWithOrigin {
+    #[serde(flatten)]
+    pub item: PendingIntervention,
+    pub caller_id: String,
+    pub session_id: String,
+}
+
+/// 跨 caller/session 拉取工作区全部待处理澄清卡（控制台治理视图；
+/// 隔离口径仍按 workspace，裁决权与 409 语义不变）。
+pub fn list_pending_all(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<PendingInterventionWithOrigin>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, mode, payload_json, status, revision, expires_at, created_at,
+                caller_id, session_id
+         FROM pending_interventions
+         WHERE workspace_id = ?1 AND status = 'pending' AND expires_at > ?2
+         ORDER BY created_at",
+    )?;
+    let rows = stmt
+        .query_map(params![workspace_id, now()], |r| {
+            Ok(PendingInterventionWithOrigin {
+                item: PendingIntervention {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    mode: r.get(2)?,
+                    payload: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                    status: r.get(4)?,
+                    revision: r.get(5)?,
+                    expires_at: r.get(6)?,
+                    created_at: r.get(7)?,
+                },
+                caller_id: r.get(8)?,
+                session_id: r.get(9)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResolveRequest {
     /// 员工选择（如 options[].id）与可选补充字段

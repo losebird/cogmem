@@ -9,7 +9,11 @@
 //! - [`retrieval`]：`ContextChips` 静音治理（可逆，区别于级联擦除）；
 //! - [`sleep_worker`]：夜间巩固（结晶 + Skill Dry-run 晋升 + AI 晨报），
 //!   前台让路与日预算熔断。
+//!
+//! ── 追加块（数据质量修复波） ──
+//! - [`cleanup`]：digest 批审「低风险清理」后端（机器形态扫描 + 批量静音/软删）。
 
+pub mod cleanup;
 pub mod distill_queue;
 pub mod evolves;
 pub mod retrieval;

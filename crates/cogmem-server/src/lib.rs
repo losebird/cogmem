@@ -5,6 +5,8 @@
 pub mod auth;
 pub mod chat;
 pub mod distill;
+// ── 追加块（数据质量修复波）：digest 批审「低风险清理」子流 ──
+pub mod digest;
 pub mod events;
 pub mod graph;
 pub mod mcp;

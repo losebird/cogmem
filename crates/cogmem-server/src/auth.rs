@@ -53,6 +53,14 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/v1/digest/batch" {
         return Some(Scope::Admin);
     }
+    // ── 追加块（数据质量修复波）：digest 批审「低风险清理」子流 ──
+    // 机器形态扫描为只读聚合 read_only 档；批量静音/软删为治理动作仅 admin（SPEC §4.1）
+    if path == "/v1/digest/machine-scan" {
+        return Some(Scope::ReadOnly);
+    }
+    if path == "/v1/digest/cleanup/apply" {
+        return Some(Scope::Admin);
+    }
     // 跨区桥接：建/拆仅 admin（治理动作），列表只读
     if path == "/v1/bridges" && m != "GET" {
         return Some(Scope::Admin);
@@ -333,6 +341,19 @@ mod tests {
         assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/topic/label:x"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/export"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::GET, "/v1/wiki/tree"), Some(Scope::ReadOnly));
+    }
+
+    // digest 批审「低风险清理」：扫描只读档；批量清理仅 admin（追加测试）
+    #[test]
+    fn digest_cleanup_scopes() {
+        assert_eq!(
+            min_scope_for(&Method::GET, "/v1/digest/machine-scan"),
+            Some(Scope::ReadOnly)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/digest/cleanup/apply"),
+            Some(Scope::Admin)
+        );
     }
 
     #[test]

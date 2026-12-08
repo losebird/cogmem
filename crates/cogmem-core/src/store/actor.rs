@@ -162,6 +162,15 @@ enum WriteCmd {
         expected_revision: i64,
         resp: Sender<Result<serde_json::Value>>,
     },
+    /// digest 低风险清理（批审子流）：机器形态记忆批量静音/软删
+    /// （RYOW Outbox；batch_runs 台账幂等）。
+    DigestCleanup {
+        workspace_id: String,
+        ids: Vec<String>,
+        action: String,
+        idempotency_key: String,
+        resp: Sender<Result<serde_json::Value>>,
+    },
     /// 通用串行写命令（Phase 2 本体/认知写路径）：闭包在写者线程内
     /// 独占执行，保证单写者铁律。返回 JSON 值以跨线程传输。
     Closure {
@@ -279,6 +288,24 @@ impl ActorHandle {
             decision: decision.to_string(),
             idempotency_key: idempotency_key.to_string(),
             expected_revision,
+            resp,
+        })
+    }
+
+    /// digest 批审低风险清理：机器形态记忆批量静音/软删
+    /// （幂等键重放返回既有结果；RYOW Outbox 投影退出）。
+    pub fn digest_cleanup(
+        &self,
+        workspace_id: &str,
+        ids: &[String],
+        action: &str,
+        idempotency_key: &str,
+    ) -> Result<serde_json::Value> {
+        self.call(|resp| WriteCmd::DigestCleanup {
+            workspace_id: workspace_id.to_string(),
+            ids: ids.to_vec(),
+            action: action.to_string(),
+            idempotency_key: idempotency_key.to_string(),
             resp,
         })
     }
@@ -477,6 +504,27 @@ fn actor_loop(
                         &decision,
                         &idempotency_key,
                         expected_revision,
+                        &mut outbox,
+                    )?;
+                    serde_json::to_value(rep).map_err(Into::into)
+                })();
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::DigestCleanup {
+                workspace_id,
+                ids,
+                action,
+                idempotency_key,
+                resp,
+            } => {
+                let r = (|| -> Result<serde_json::Value> {
+                    let rep = crate::memory::cleanup::cleanup_apply(
+                        &mut conn,
+                        &workspace_id,
+                        &ids,
+                        &action,
+                        &idempotency_key,
                         &mut outbox,
                     )?;
                     serde_json::to_value(rep).map_err(Into::into)

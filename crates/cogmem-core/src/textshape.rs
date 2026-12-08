@@ -8,7 +8,8 @@
 //!
 //! 判定必须确定性、零 LLM、无随机（与底座铁律一致）。
 
-/// 机器形态判定：JSON 对象/数组、stdout 转储，或含字面转义序列（\n \t \r \uXXXX）
+/// 机器形态判定：JSON 对象/数组、stdout 转储、会话系统标记（command/环境上下文
+/// XML 标签）、技能/AGENTS.md/续会话样板前缀，或含字面转义序列（\n \t \r \uXXXX）
 /// 或前缀后内嵌 JSON 对象（如「学习: {"tool":…}」）的文本。
 pub fn is_machine_shaped(s: &str) -> bool {
     let t = s.trim();
@@ -25,6 +26,31 @@ pub fn is_machine_shaped(s: &str) -> bool {
         if t[i + 1..].trim_start().starts_with('"') {
             return true;
         }
+    }
+    // 会话系统标记与样板前缀（二轮真机测试：命令标记/技能基目录/续会话样板
+    // 不是 JSON 也不是转义串，但同样不是人类记忆素材）
+    const MARKUP_PREFIXES: &[&str] = &[
+        "<command-",
+        "<local-command",
+        "<environment_context",
+        "<system-",
+        "<context-",
+    ];
+    if MARKUP_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return true;
+    }
+    const BOILERPLATE_PREFIXES: &[&str] = &[
+        "Base directory for this skill:",
+        "# AGENTS.md instructions for",
+        "Name this chat",
+        "This session is being continued from",
+        "Read C:\\",
+        "Read D:\\",
+        "Read E:\\",
+        "Read /",
+    ];
+    if BOILERPLATE_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return true;
     }
     false
 }
@@ -52,10 +78,30 @@ mod tests {
         assert!(is_machine_shaped(r#"学习: {"tool":"Bash"}"#));
         assert!(is_machine_shaped("\\u4e2d\\u6587"));
         assert!(is_machine_shaped(r#"{"stdout": "pid 33292\nhealth 200"}"#));
-        // 人话：普通文本 / Windows 路径 / 空串
+        // 二轮真机测试新增：会话系统标记与样板前缀
+        assert!(is_machine_shaped(
+            "<command-message>pstack:poteto-mode</command-message>"
+        ));
+        assert!(is_machine_shaped(
+            "<local-command-stdout>Error: Fetching the marketplace"
+        ));
+        assert!(is_machine_shaped(
+            "<environment_context>\n  <cwd>E:\\proj</cwd>"
+        ));
+        assert!(is_machine_shaped(
+            "Base directory for this skill: C:\\Users\\op\\.claude\\skills\\x"
+        ));
+        assert!(is_machine_shaped("# AGENTS.md instructions for C:\\Users\\op"));
+        assert!(is_machine_shaped("Name this chat from the user's first request."));
+        assert!(is_machine_shaped(
+            "This session is being continued from a previous conversation"
+        ));
+        // 人话：普通文本 / Windows 路径 / 空串 / 提及标签或路径的聊天句
         assert!(!is_machine_shaped("SQLite WAL gives concurrency"));
         assert!(!is_machine_shaped("我偏好 PDF 报表，一律用 PDF 格式"));
         assert!(!is_machine_shaped("C:\\Users\\op\\Desktop\\proj"));
         assert!(!is_machine_shaped(""));
+        assert!(!is_machine_shaped("帮我看看 [xerrors/Yuxi](https://github.com/xerrors/Yuxi) 这个项目"));
+        assert!(!is_machine_shaped("我记得有个团队用的 llm wiki 项目叫 cowiki，你看看怎么用"));
     }
 }

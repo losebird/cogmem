@@ -198,6 +198,22 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 评审门控：否
 - 遗留：mac/linux 打包仅 CI 可证（release.yml 矩阵上传 workflow artifact，本机无两平台运行时）；macOS x64 dmg 在 arm64 runner 交叉编译（bundler 标 experimental）；WebView2 用默认 downloadBootstrapper（Win11 自带）；tauri-cli 每次 tauri build 会重写 apps/desktop/Cargo.toml（`features = []` 规范化），随本包提交；externalBin 使干净 checkout 的 cargo test/CI 构建失败，已修 9222c4f（build.rs 缺侧车时生成 0 字节占位 + cargo:warning；main.rs 探测跳过 0 字节候选；release 腿仍先 stage 真二进制）
 
+## parity 后修复波（2026-12-08 操作者真机测试反馈，七条）
+
+| # | 反馈 | 处置 | 合并/提交 |
+|---|---|---|---|
+| 1 | 打开应用拉起终端窗口 | 侧车 spawn 加 CREATE_NO_WINDOW + 日志落 `<home>/daemon.log`（5MB 轮转）；负对照实验证明 | b3f0fa2 |
+| 2 | 服务商只能选两种 | 新增 custom（OpenAI 兼容）：必填 base URL + 双模型名 + 显示名，复用 rig-core OPENAI dialect | b3f0fa2 |
+| 3 | 还要手填服务地址 | 全自动连接（runtime.json 发现）；手填面板降为失败时才露出的高级覆盖 + 恢复自动连接 | b3f0fa2 |
+| 4 | 首页活动看不懂且溢出 | 机器形态内容折叠"原始内容"+钳行+overflow-wrap（展示层，不动存量数据） | d08dfef |
+| 5 | 图谱丑 | 力导向重造（社区凸包/节点缩放/曲线边/图例/缩放平移/focus dim，无新依赖）+ 边口径纳入 crystal 家族并三处统一 | b3ac1c1、d2087d3 |
+| 6 | wiki 内容看不懂且乱码 | 生成器 sanitize（机器形态 gist 折人话/围栏块），渲染器补围栏解析 | d08dfef |
+| 7 | 七视图不知怎么用 | 逐个审计：六 SHIPPED 补首跑引导卡（点名真实数据生产者），身份如实 STUB | aeead9c |
+
+- 顺带结构修复：rust-embed 不发 rerun-if-changed 致 ui/ 产物变化不重编译 cogmem-server（嵌入包静默过期）→ cogmem-server/build.rs 监听 ui/，f82ddbd，touch 验证触发重编译
+- 波内遗留：批量审阅三子流（入档/矛盾三选一/低风险清理）无后端，面板脚注如实说明；身份视图无后端（ crystals 现可在记忆按 type 过滤浏览）；引导卡跨视图跳转是文字点名非按钮（侧栏一次点击可达）；五视图硬编码 zh 按钮标签未 i18n；/favicon.ico 在 auth 门后 401（既存cosmetic）；图谱 10k 客户端布局未实测
+- 验证基线：每合并后 cargo test 全绿（14–15 套件）、tsc 干净、i18n 466 键 zh/en 完整、内嵌资产合并后重建（8689e1e，344kB/gzip 100.7kB）
+
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 
 - P2：悬停浮现行操作；导航 digest 徽标；低风险批量批准 + 类型过滤 pills；右侧常驻检查器 vs 详情抽屉二选一；ContextChips 公司级锁图标 + 逐 chip 跳过/静音（红线试跑器与替代链移至 P9）

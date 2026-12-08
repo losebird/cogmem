@@ -88,6 +88,9 @@ async fn main() -> AnResult<()> {
     // 前台会话活跃（observe 心跳）或日预算耗尽时让路/熔断。
     let cancel = CancellationToken::new();
     spawn_sleep_worker(state.clone(), cancel.clone());
+    // 蒸馏队列 worker（P4）：后台消费入队项；与睡眠 worker 同一让路门
+    // （前台活跃保持排队，面板如实呈现，不与前台争写者）。
+    spawn_distill_worker(state.clone(), cancel.clone());
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -153,6 +156,51 @@ fn spawn_sleep_worker(state: Arc<AppState>, cancel: CancellationToken) {
                         }
                         Ok(Err(e)) => tracing::warn!(error = %e, "sleep consolidation failed"),
                         Err(join) => tracing::warn!(error = %join, "sleep worker task join failed"),
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 蒸馏队列 worker（P4）：每 3s 消费一批入队项（经写者 Actor 串行）。
+/// 让路语义与睡眠 worker 一致：前台会话活跃/静默期不足时队列保持 queued；
+/// 日预算只约束睡眠巩固，不约束用户触发的蒸馏（核心函数内判定）。
+fn spawn_distill_worker(state: Arc<AppState>, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    tracing::debug!("distill worker cancelled");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    let engine = state.engine.clone();
+                    let gate = state.sleep_gate.clone();
+                    let ws = state.default_workspace();
+                    let res = tokio::task::spawn_blocking(move || {
+                        engine.writer().write_json(move |conn| {
+                            let summary = cogmem_core::memory::distill_queue::process_queued(
+                                conn,
+                                &ws,
+                                &gate,
+                                cogmem_server::distill::PROCESS_BATCH,
+                            )?;
+                            serde_json::to_value(summary).map_err(Into::into)
+                        })
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(v)) => {
+                            let processed = v["processed"].as_u64().unwrap_or(0);
+                            if processed > 0 {
+                                tracing::info!(processed, "distill queue consumed");
+                            }
+                        }
+                        Ok(Err(e)) => tracing::warn!(error = %e, "distill queue processing failed"),
+                        Err(join) => tracing::warn!(error = %join, "distill worker task join failed"),
                     }
                 }
             }

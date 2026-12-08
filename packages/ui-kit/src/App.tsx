@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, getWs } from "./api";
 import ContextChips from "./components/ContextChips";
+import DistillQueue from "./components/DistillQueue";
 import MemoriesView from "./components/MemoriesView";
 import ImpasseCard from "./components/ImpasseCard";
 import ActionAdvicesBanner from "./components/ActionAdvicesBanner";
@@ -185,6 +186,8 @@ function Shell({
         return <ImpasseCard />;
       case "threads":
         return <ThreadsView />;
+      case "distill":
+        return <DistillQueue />;
       default: {
         const k = PLACEHOLDER_KEYS[view];
         const e = ALL_ENTRIES.find((x) => x.id === view);

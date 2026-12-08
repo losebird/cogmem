@@ -17,4 +17,11 @@ export default defineConfig({
       "/v1": { target: "http://127.0.0.1:8787", changeOrigin: true },
     },
   },
+  // vite preview 与 dev 同一代理（预览验证走同一数据面）
+  preview: {
+    port: 4173,
+    proxy: {
+      "/v1": { target: "http://127.0.0.1:8787", changeOrigin: true },
+    },
+  },
 });

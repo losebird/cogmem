@@ -69,7 +69,7 @@ pub struct GateOutcome {
 /// 本地 Surprise 信号评分（确定性，Zero-LLM）。
 pub fn local_surprise(event_type: &str, texts: &[&str]) -> (f64, bool) {
     let joined = texts.join("\n").to_lowercase();
-    let has_error = ERROR_MARKERS.iter().any(|m| joined.contains(m));
+    let has_error = has_error_marker(&joined);
     let is_correction = matches!(event_type, "human_edit" | "breakdown" | "impasse");
     let score = if is_correction {
         0.9
@@ -79,6 +79,11 @@ pub fn local_surprise(event_type: &str, texts: &[&str]) -> (f64, bool) {
         0.0
     };
     (score, has_error)
+}
+
+/// 文本（须已小写）是否含客观故障标记词（P4 蒸馏队列复用同一口径）。
+pub fn has_error_marker(text_lower: &str) -> bool {
+    ERROR_MARKERS.iter().any(|m| text_lower.contains(m))
 }
 
 /// 门控主逻辑：在 observe 写事务内调用（与 trace 同提交）。

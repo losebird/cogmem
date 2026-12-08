@@ -3,6 +3,7 @@
 //! 二进制入口 `cogmem` 见 `main.rs`。
 
 pub mod auth;
+pub mod distill;
 pub mod events;
 pub mod mcp;
 pub mod memories;

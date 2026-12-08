@@ -5,6 +5,7 @@ export type ViewId =
   | "home"
   | "memories"
   | "threads"
+  | "distill"
   | "materials"
   | "graph"
   | "wiki"
@@ -37,6 +38,7 @@ export const NAV_GROUPS: NavGroup[] = [
     entries: [
       { id: "memories", icon: "memory", labelKey: "nav.memories" },
       { id: "threads", icon: "threads", labelKey: "nav.threads" },
+      { id: "distill", icon: "distill", labelKey: "nav.distill" },
       { id: "materials", icon: "materials", labelKey: "nav.materials" },
       { id: "graph", icon: "graph", labelKey: "nav.graph" },
       { id: "wiki", icon: "wiki", labelKey: "nav.wiki" },

@@ -153,6 +153,15 @@ enum WriteCmd {
         content_b64: String,
         resp: Sender<Result<crate::embed::doc_ingest::IngestReport>>,
     },
+    /// 分诊裁决（P4）：蒸馏候选 accept/merge 入库或 reject（RYOW Outbox）。
+    DistillDecide {
+        workspace_id: String,
+        candidate_id: String,
+        decision: String,
+        idempotency_key: String,
+        expected_revision: i64,
+        resp: Sender<Result<serde_json::Value>>,
+    },
     /// 通用串行写命令（Phase 2 本体/认知写路径）：闭包在写者线程内
     /// 独占执行，保证单写者铁律。返回 JSON 值以跨线程传输。
     Closure {
@@ -250,6 +259,26 @@ impl ActorHandle {
             workspace_id: workspace_id.to_string(),
             filename: filename.to_string(),
             content_b64: content_b64.to_string(),
+            resp,
+        })
+    }
+
+    /// 分诊裁决（P4）：`decision` ∈ accept | merge | reject；
+    /// 同 (workspace, idempotency_key) 重放返回既有结果；revision 陈旧 → Conflict。
+    pub fn distill_decide(
+        &self,
+        workspace_id: &str,
+        candidate_id: &str,
+        decision: &str,
+        idempotency_key: &str,
+        expected_revision: i64,
+    ) -> Result<serde_json::Value> {
+        self.call(|resp| WriteCmd::DistillDecide {
+            workspace_id: workspace_id.to_string(),
+            candidate_id: candidate_id.to_string(),
+            decision: decision.to_string(),
+            idempotency_key: idempotency_key.to_string(),
+            expected_revision,
             resp,
         })
     }
@@ -428,6 +457,29 @@ fn actor_loop(
                     );
                     tx.commit()?;
                     rep
+                })();
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::DistillDecide {
+                workspace_id,
+                candidate_id,
+                decision,
+                idempotency_key,
+                expected_revision,
+                resp,
+            } => {
+                let r = (|| -> Result<serde_json::Value> {
+                    let rep = crate::memory::distill_queue::decide(
+                        &conn,
+                        &workspace_id,
+                        &candidate_id,
+                        &decision,
+                        &idempotency_key,
+                        expected_revision,
+                        &mut outbox,
+                    )?;
+                    serde_json::to_value(rep).map_err(Into::into)
                 })();
                 drain_projections(&mut projections, &conn, &outbox);
                 let _ = resp.send(r);

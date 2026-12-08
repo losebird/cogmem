@@ -6,8 +6,9 @@ import { Btn, Card, NotificationStrip, PageHeader } from "../shell/ui";
 /**
  * 会话视图（P3）：本机 AI 工具会话档案。
  * 行 = 标题 + 接入端/消息数/结果 chips + 相对时间；悬停浮现「提炼记忆」
- * （蒸馏队列 P4 未落地前如实提示）；「扫描增量」打 watcher scan 端点；
- * 点击行进转录详情。结果 chips 全部来自既有表联结，零 LLM。
+ * （P4：入队蒸馏队列，进度见「蒸馏队列」页）；「扫描增量」打 watcher
+ * scan 端点；点击行进转录详情（逐条「提炼此条」）。
+ * 结果 chips 全部来自既有表联结，零 LLM。
  */
 
 interface Outcomes {
@@ -187,6 +188,23 @@ export default function ThreadsView(): ReactElement {
       .catch(() => setTranscript([]));
   };
 
+  // 入队蒸馏（P4）：msg_seq 0 = 整段会话；>0 = 单条消息
+  const enqueue = (threadId: string, msgSeq = 0) => {
+    api
+      .post("/v1/distill/enqueue", {
+        workspace_id: getWs(),
+        thread_id: threadId,
+        msg_seq: msgSeq,
+      })
+      .then(() => setNotice({ tone: "neutral", text: t("threads.distill.queued") }))
+      .catch((e) =>
+        setNotice({
+          tone: "danger",
+          text: `${t("threads.distill.fail")}: ${e.message ?? e}`,
+        }),
+      );
+  };
+
   const roleLabel = (role: string) =>
     role === "user"
       ? t("threads.role.user")
@@ -222,10 +240,18 @@ export default function ThreadsView(): ReactElement {
           ) : (
             <div className="space-y-4">
               {transcript.map((m) => (
-                <div key={m.seq}>
-                  <div className="text-xs text-[var(--muted)]">
-                    {roleLabel(m.role)}
-                    {m.created_at ? ` · ${m.created_at}` : ""}
+                <div key={m.seq} className="group/msg">
+                  <div className="flex items-baseline gap-2">
+                    <div className="text-xs text-[var(--muted)]">
+                      {roleLabel(m.role)}
+                      {m.created_at ? ` · ${m.created_at}` : ""}
+                    </div>
+                    <button
+                      onClick={() => enqueue(openRow.id, m.seq)}
+                      className="ml-auto shrink-0 text-xs text-[var(--accent)] opacity-0 transition-opacity hover:underline group-hover/msg:opacity-100"
+                    >
+                      {t("threads.action.distill_message")}
+                    </button>
                   </div>
                   <div className="mt-0.5 whitespace-pre-wrap text-sm leading-relaxed">
                     {m.content}
@@ -319,7 +345,7 @@ export default function ThreadsView(): ReactElement {
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    setNotice({ tone: "neutral", text: t("threads.distill.pending") });
+                    enqueue(r.id);
                   }}
                   className="shrink-0 text-xs text-[var(--accent)] opacity-0 transition-opacity hover:underline group-hover:opacity-100"
                 >

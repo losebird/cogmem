@@ -9,7 +9,8 @@
 //!   cognitive_edges / semantic_units）的只读联结，零 LLM：
 //!   - 僵局求证：`pending_interventions.session_id/caller_id` 对应线程来源；
 //!   - 已验证技能：`procedural_skills.source_trace_ids_json` 命中该会话 stream 的 trace；
-//!   - 结晶贡献 / 偏好提取：衍生单元 `origin_uri = 'thread://<thread_id>'` 约定。
+//!   - 结晶贡献 / 偏好提取：P4 蒸馏单元 `origin_uri = 'thread://<thread_id>'`
+//!     约定（蒸馏写入见 `memory::distill_queue`）。
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -463,11 +464,14 @@ pub fn thread_outcomes(
             |r| r.get(0),
         )?
     };
+    // 结晶贡献（P4 约定落地）：本线程蒸馏单元（origin_uri='thread://<id>'）
+    // 经 crystallized_from 边贡献给结晶的去重条数
     let crystal_contributions: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT su.id) FROM cognitive_edges e
-            JOIN semantic_units su ON su.id = e.to_id AND su.workspace_id = e.workspace_id
+        "SELECT COUNT(DISTINCT e.from_id) FROM cognitive_edges e
+            JOIN semantic_units src ON src.id = e.from_id AND src.workspace_id = e.workspace_id
+            JOIN semantic_units dst ON dst.id = e.to_id AND dst.workspace_id = e.workspace_id
            WHERE e.workspace_id = ?1 AND e.edge_family = 'crystal'
-             AND su.unit_type = 'crystal' AND su.origin_uri = ?2",
+             AND dst.unit_type = 'crystal' AND src.origin_uri = ?2",
         params![ws, origin],
         |r| r.get(0),
     )?;

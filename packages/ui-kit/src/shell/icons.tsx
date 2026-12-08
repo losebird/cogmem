@@ -5,6 +5,7 @@ export type IconName =
   | "search"
   | "memory"
   | "threads"
+  | "distill"
   | "materials"
   | "graph"
   | "wiki"
@@ -49,6 +50,11 @@ const PATHS: Record<IconName, ReactElement> = {
   ),
   threads: (
     <path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+  ),
+  distill: (
+    <>
+      <path d="M3 4.5h18L14 12v7l-4 2.5V12z" />
+    </>
   ),
   materials: (
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />

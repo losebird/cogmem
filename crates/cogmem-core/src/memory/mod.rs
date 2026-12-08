@@ -4,10 +4,13 @@
 //!   常规重复零新增记忆）；
 //! - [`evolves`]：同主题新旧记忆 `EVOLVES` 演化（supersede + RYOW 退出检索）；
 //! - [`triage_distill`]：多源规律知识结晶（≥3 独立来源）；
+//! - [`distill_queue`]：会话蒸馏队列与分诊（P4：queued→done/failed 状态机、
+//!   三选一裁决、origin_uri='thread://<id>' 入库约定）；
 //! - [`retrieval`]：`ContextChips` 静音治理（可逆，区别于级联擦除）；
 //! - [`sleep_worker`]：夜间巩固（结晶 + Skill Dry-run 晋升 + AI 晨报），
 //!   前台让路与日预算熔断。
 
+pub mod distill_queue;
 pub mod evolves;
 pub mod retrieval;
 pub mod sleep_worker;

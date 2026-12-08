@@ -55,6 +55,14 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
             _ => Some(Scope::Admin),
         };
     }
+    // 蒸馏队列（P4）：队列/候选只读 read_only 档；入队/消费/裁决为治理
+    // 动作，仅 admin（外部 MCP 无记忆入库裁决权）
+    if path.starts_with("/v1/distill/") {
+        return match m {
+            "GET" => Some(Scope::ReadOnly),
+            _ => Some(Scope::Admin),
+        };
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -216,6 +224,24 @@ mod tests {
         );
         assert_eq!(
             min_scope_for(&Method::DELETE, "/v1/threads/thr_1"),
+            Some(Scope::Admin)
+        );
+        // P4 蒸馏队列：读只读档，入队/消费/裁决 admin 档
+        assert_eq!(min_scope_for(&Method::GET, "/v1/distill/queue"), Some(Scope::ReadOnly));
+        assert_eq!(
+            min_scope_for(&Method::GET, "/v1/distill/candidates"),
+            Some(Scope::ReadOnly)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/distill/enqueue"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/distill/process"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/distill/candidates/dc_1/decide"),
             Some(Scope::Admin)
         );
     }

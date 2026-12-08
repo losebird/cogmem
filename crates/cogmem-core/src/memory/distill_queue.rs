@@ -449,9 +449,16 @@ fn process_item(
 
 /// 确定性抽取（Zero-LLM）：标记词分类，无模型依赖。
 /// `explicit`（单条显式蒸馏）时无标记词也成候选（用户已拍板）。
+///
+/// 机器形态内容（工具 stdout JSON 转储 / 字面转义序列）一律不成候选
+/// （含 explicit）：蒸馏只收人话；判定与 wiki 净化、digest 清理共用
+/// [`crate::textshape::is_machine_shaped`]。
 fn extract(content: &str, explicit: bool) -> Option<Draft> {
     let trimmed = content.trim();
     if trimmed.chars().count() < MIN_CONTENT_CHARS {
+        return None;
+    }
+    if crate::textshape::is_machine_shaped(trimmed) {
         return None;
     }
     let lower = trimmed.to_lowercase();
@@ -876,6 +883,37 @@ mod tests {
         assert_eq!(sum2.reports[0].skipped, 2);
         let all = list_candidates(&c, "ws", None).unwrap();
         assert_eq!(all.len(), 2, "再蒸馏不产生重复候选");
+    }
+
+    /// 机器形态消息（工具 stdout JSON 转储 / 字面转义序列）不成候选
+    /// （含显式单条蒸馏）；人话消息照常抽取。
+    #[test]
+    fn machine_shaped_messages_never_produce_candidates() {
+        let mut c = conn();
+        let fixture: &[(&str, &str)] = &[
+            ("user", "我偏好 PDF 报表，一律用 PDF 格式"),
+            // 工具 stdout 转储：含报错/规则标记词，修复前会成 learning 候选
+            ("user", "{\"stdout\": \"ERROR health 200\\nmust restart service\"}"),
+            // 字面 \n 转义 + 规则标记词：同为机器形态
+            ("user", "构建失败\\n必须检查日志再提交"),
+            ("assistant", "好的，已按 PDF 格式生成报表"),
+        ];
+        let tid = import_thread(&mut c, "mach", fixture);
+        enqueue(&c, "ws", &tid, 0).unwrap();
+
+        let sum = process_queued(&mut c, "ws", &gate(), BATCH_LIMIT).unwrap();
+        assert_eq!(sum.reports[0].state, "done");
+        // 仅人话偏好消息成候选
+        assert_eq!(sum.reports[0].created, 1);
+        let cands = list_candidates(&c, "ws", None).unwrap();
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].gist.contains("PDF"));
+
+        // 显式单条蒸馏机器形态消息（seq 3 = 字面转义消息）同样被挡
+        enqueue(&c, "ws", &tid, 3).unwrap();
+        let sum2 = process_queued(&mut c, "ws", &gate(), BATCH_LIMIT).unwrap();
+        assert_eq!(sum2.reports[0].created, 0);
+        assert_eq!(list_candidates(&c, "ws", None).unwrap().len(), 1);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::error::Result;
+use crate::textshape::is_machine_shaped;
 
 /// 单主题成员条目上限（防单页无限膨胀；超出部分如实标注）。
 pub const MAX_MEMBERS: usize = 200;
@@ -292,36 +293,7 @@ enum MemForm {
     Raw(String),
 }
 
-/// 机器形态判定：JSON 对象/数组、stdout 转储，或含字面转义序列（\n \t \r \uXXXX）
-/// 或前缀后内嵌 JSON 对象（如「学习: {"tool":…}」）的文本。
-fn is_machine_shaped(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() {
-        return false;
-    }
-    if t.starts_with('{') || t.starts_with('[') {
-        return true;
-    }
-    if t.contains("\\n") || t.contains("\\t") || t.contains("\\r") || has_unicode_escape(t) {
-        return true;
-    }
-    if let Some(i) = t.find('{') {
-        if t[i + 1..].trim_start().starts_with('"') {
-            return true;
-        }
-    }
-    false
-}
-
-/// 是否含 `\uXXXX`（4 位十六进制）转义。
-fn has_unicode_escape(s: &str) -> bool {
-    let b = s.as_bytes();
-    (0..b.len().saturating_sub(5)).any(|i| {
-        b[i] == b'\\'
-            && b[i + 1] == b'u'
-            && b[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit())
-    })
-}
+// 机器形态判定已上收共享模块 `crate::textshape`（蒸馏闸门与 digest 清理复用同一判定）。
 
 /// 解码 JSON 转义序列（\n \t \r \" \\ \uXXXX）为真实字符；未知转义原样保留。
 fn decode_escapes(s: &str) -> String {

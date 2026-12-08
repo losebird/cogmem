@@ -89,6 +89,17 @@ export default function ExtendedMindWorkspace() {
   return (
     <section className="space-y-4">
       <PageHeader title={t("nav.workspace")} subtitle={t("workspace.subtitle")} />
+
+      {/* FX 七视图引导追加块：首跑（什么都没加载过）时说明数据来源与入口 */}
+      {wm === null && file === null && entries === null && hits === null && (
+        <Card>
+          <SectionHeader title={t("workspace.guide.title")} />
+          <p className="max-w-3xl text-xs leading-relaxed text-[var(--muted)]">
+            {t("workspace.guide.body")}
+          </p>
+        </Card>
+      )}
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <SectionHeader title="分节工作记忆 today.md" action={<Btn onClick={loadWm}>加载</Btn>} />

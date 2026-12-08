@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
 import { useI18n } from "../i18n";
-import { PageHeader } from "../shell/ui";
+import { Card, PageHeader, SectionHeader } from "../shell/ui";
 
 /**
  * 模块 4 `DigestReviewPanel`（SPEC §5.1 四合一批量审阅）。
@@ -86,6 +86,16 @@ export default function DigestReviewPanel() {
         </button>
         {error && <span className="text-sm text-[var(--danger-fg)]">{error}</span>}
       </div>
+
+      {/* FX 七视图引导追加块：首跑（未加载过队列）时说明此面用途与提案来源 */}
+      {!digest && (
+        <Card>
+          <SectionHeader title={t("digest.guide.title")} />
+          <p className="max-w-3xl text-xs leading-relaxed text-[var(--muted)]">
+            {t("digest.guide.body")}
+          </p>
+        </Card>
+      )}
 
       {digest && (
         <div className="flex flex-wrap gap-3 text-xs text-[var(--muted)]">

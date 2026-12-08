@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { Icon } from "../shell/icons";
-import { PageHeader } from "../shell/ui";
+import { Card, PageHeader, SectionHeader } from "../shell/ui";
 
 /**
  * 模块 1 `ContextChips`（SPEC §5.1）：
@@ -68,6 +68,16 @@ export default function ContextChips() {
         </button>
         {error && <span className="text-sm text-[var(--danger-fg)]">{error}</span>}
       </div>
+
+      {/* FX 七视图引导追加块：首跑（未组装过）时说明此面用途与数据来源 */}
+      {!pack && (
+        <Card>
+          <SectionHeader title={t("context.guide.title")} />
+          <p className="max-w-3xl text-xs leading-relaxed text-[var(--muted)]">
+            {t("context.guide.body")}
+          </p>
+        </Card>
+      )}
 
       {pack && (
         <>

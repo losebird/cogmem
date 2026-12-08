@@ -10,7 +10,24 @@
     }
   },
   "bundle": {
-    "active": false,
-    "icon": []
+    "active": true,
+    "targets": ["nsis", "app", "dmg", "deb", "appimage"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/cogmem"],
+    "category": "DeveloperTool",
+    "shortDescription": "Local-first cognitive memory daemon with web console",
+    "longDescription": "CogMem desktop client. Sidecar-hosts the local cognitive memory daemon (loopback-only REST/MCP server) and opens its embedded web console. All memory data stays on this machine.",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
   }
 }

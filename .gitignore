@@ -6,3 +6,5 @@
 *.local.json
 ~/.cogmem/
 .verify-evidence/
+# P10 打包暂存的侧车二进制（stage-sidecar.sh 产物，不入库）
+/apps/desktop/binaries/

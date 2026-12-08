@@ -1,0 +1,62 @@
+name: Release bundles
+
+# P10 全平台打包矩阵：NSIS（win-x64）、dmg（macOS arm64+x64）、AppImage+deb（linux-x64）。
+# 侧车 cogmem 先按目标 triple 构建，经 stage 复制为 binaries/cogmem-<triple>[.exe]
+# （externalBin 约定，见 apps/desktop/tauri.conf.json），再由 tauri build 打包。
+# 安装包产物以 workflow artifact 上传（name: cogmem-bundle-<matrix.id>）。
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bundle:
+    name: ${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - id: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - id: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - id: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - id: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install Tauri CLI
+        run: npm i -g @tauri-apps/cli@^2
+      - name: Build sidecar daemon
+        run: cargo build --release -p cogmem-server --target ${{ matrix.target }}
+      - name: Stage sidecar for bundler
+        shell: bash
+        run: bash scripts/stage-sidecar.sh release ${{ matrix.target }}
+      - name: Tauri build
+        working-directory: apps/desktop
+        run: tauri build --target ${{ matrix.target }}
+      - name: Upload bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: cogmem-bundle-${{ matrix.id }}
+          if-no-files-found: error
+          path: |
+            target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            target/${{ matrix.target }}/release/bundle/deb/*.deb

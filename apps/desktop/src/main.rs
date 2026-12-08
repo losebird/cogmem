@@ -2,7 +2,8 @@
 //!
 //! 启动：经 `~/.cogmem/runtime.json` 发现守护进程（pid 存活且 `/v1/health` 应答）；
 //! 缺失或陈旧（pid 已死或端口不应答）则 spawn cogmem 二进制
-//! （解析顺序：`COGMEM_BIN` > 相对 exe 的 `../target/release/cogmem` > PATH），
+//! （解析顺序：`COGMEM_BIN` > 本 exe 同目录（安装包随附侧车）> 相对 exe 的
+//! `../target/release/cogmem` > PATH），
 //! 等待新 runtime.json 与健康检查就绪；webview 加载 `http://127.0.0.1:<port>/ui`，
 //! 初始化脚本在页面脚本前把 admin token 写入 localStorage（`cogmem.token`，
 //! 即 `packages/ui-kit/src/api.ts` 的唯一取 token 途径）。
@@ -187,7 +188,8 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// 侧车二进制解析（PARITY-PLAN P0）：COGMEM_BIN > 相对 exe 的 ../target/release/cogmem > PATH。
+/// 侧车二进制解析（PARITY-PLAN P0/P10）：COGMEM_BIN > 本 exe 同目录（安装包随附侧车）
+/// > 相对 exe 的 ../target/release/cogmem > PATH。
 fn resolve_cogmem_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("COGMEM_BIN") {
         if !p.is_empty() {
@@ -196,6 +198,15 @@ fn resolve_cogmem_bin() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // P10（全平台打包）：bundler 把 externalBin 复制到主程序同目录
+            // （NSIS 装入 $INSTDIR；deb/AppImage 与主程序同目录；macOS .app/Contents/MacOS）。
+            // 开发树里本目录只有 cogmem-desktop，不会误命中。
+            for name in ["cogmem", "cogmem.exe"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
             // Windows 实际产物是 cogmem.exe，两名都探
             for name in ["../target/release/cogmem", "../target/release/cogmem.exe"] {
                 let cand = dir.join(name);

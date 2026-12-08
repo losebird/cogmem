@@ -205,6 +205,14 @@ pub mod hawdb {
     //!
     //! 图节点仅存**结构化标识 + 净化摘要**（去除控制字符/引号，截断 120 字符）；
     //! 全文真相始终在 SQLite（投影可丢弃重建，符合铁律 1）。
+    //!
+    //! 持久库关闭 hawdb 的后台维护能力，改由本模块自己起一条 checkpoint 线程
+    //! （原因见 [`HawdbProjection::open`] 处的注释）。
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use rusqlite::Connection;
 
@@ -212,9 +220,22 @@ pub mod hawdb {
 
     use super::{PROJECTION_SCHEMA_VERSION, ProjectionEngine, ProjectionEvent};
 
+    /// 自驱 checkpoint 的间隔。hawdb 默认 60s，取值一致。
+    const HAWDB_CHECKPOINT_TICK: Duration = Duration::from_secs(60);
+
+    /// 取锁；panic 造成的投毒不阻断投影（一次 panic 不该让库永久不可用）。
+    fn lock_db(db: &Mutex<hawdb::Database>) -> MutexGuard<'_, hawdb::Database> {
+        db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub struct HawdbProjection {
-        db: hawdb::Database,
+        /// 与 checkpoint 线程共享：`Database::checkpoint` 取 `&mut self`，
+        /// 而句柄归写者线程独占，故用锁在两者间让渡。
+        db: Arc<Mutex<hawdb::Database>>,
         version: u64,
+        /// 非 None 仅当打开了持久库（内存实例不 spawn）。Drop 时置位并 join，
+        /// 否则守护进程退出会泄漏线程。
+        stop: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     }
 
     /// Cypher 字符串字面量净化：去控制字符，转义反斜杠与单引号，截断。
@@ -241,29 +262,43 @@ pub mod hawdb {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut db = hawdb::Database::open(path)
+            // 关闭后台维护：hawdb 的 `hawdb-checkpoint` 线程用 std 默认 1MB 栈
+            // （automatic_checkpoint.rs:2049 未设 stack_size），debug 构建的大栈帧
+            // 会溢出崩溃。改用下面的自驱线程（16MB 栈）承担 checkpoint。
+            let mut config = hawdb::DatabaseConfig::default();
+            config.runtime_capabilities.background_maintenance = false;
+            let db = hawdb::Database::open_with_config(path, config)
                 .map_err(|e| CogMemError::Invalid(format!("hawdb open failed: {e:?}")))?;
-            let version = read_version(&mut db)?;
-            let mut p = Self { db, version };
-            if version < PROJECTION_SCHEMA_VERSION {
+            let mut p = Self {
+                db: Arc::new(Mutex::new(db)),
+                version: 0,
+                stop: None,
+            };
+            p.version = read_version(&p.db)?;
+            if p.version < PROJECTION_SCHEMA_VERSION {
                 p.rebuild_from_truth(conn)?;
             }
+            // 线程在重建之后才起：重建要逐条写图，没必要和它抢锁。
+            p.stop = Some(spawn_checkpoint_thread(Arc::clone(&p.db)));
             Ok(p)
         }
 
         /// 内存实例（测试用）。
         pub fn open_in_memory(conn: &Connection) -> Result<Self> {
-            let mut db = hawdb::Database::new();
-            let version = read_version(&mut db)?;
-            let mut p = Self { db, version };
-            if version < PROJECTION_SCHEMA_VERSION {
+            let mut p = Self {
+                db: Arc::new(Mutex::new(hawdb::Database::new())),
+                version: 0,
+                stop: None,
+            };
+            p.version = read_version(&p.db)?;
+            if p.version < PROJECTION_SCHEMA_VERSION {
                 p.rebuild_from_truth(conn)?;
             }
             Ok(p)
         }
 
         fn query(&mut self, cypher: &str) -> Result<()> {
-            self.db
+            lock_db(&self.db)
                 .query(cypher)
                 .map_err(|e| CogMemError::Invalid(format!("hawdb query failed: {e:?}")))?;
             Ok(())
@@ -271,8 +306,7 @@ pub mod hawdb {
 
         /// 验证用：图内 SemanticUnit 节点计数。
         pub fn semantic_count(&mut self) -> Result<i64> {
-            let rows = self
-                .db
+            let rows = lock_db(&self.db)
                 .query("MATCH (s:SemanticUnit) RETURN count(s) AS c")
                 .map_err(|e| CogMemError::Invalid(format!("hawdb count failed: {e:?}")))?
                 .rows;
@@ -287,9 +321,46 @@ pub mod hawdb {
         }
     }
 
+    /// 起自驱 checkpoint 线程（16MB 栈，避开 hawdb 自带线程的默认 1MB 栈）。
+    fn spawn_checkpoint_thread(
+        db: Arc<Mutex<hawdb::Database>>,
+    ) -> (Arc<AtomicBool>, JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("cogmem-hawdb-checkpoint".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    // 分片睡眠：stop 置位后最多 500ms 内退出，不必等满一个 tick。
+                    if sleep_in_short_slices(&flag, HAWDB_CHECKPOINT_TICK) {
+                        break;
+                    }
+                    let result = lock_db(&db).checkpoint();
+                    match result {
+                        Ok(()) => tracing::debug!("hawdb projection checkpoint ok"),
+                        Err(e) => tracing::warn!(error = %e, "hawdb projection checkpoint failed"),
+                    }
+                }
+            })
+            .expect("spawn hawdb checkpoint thread");
+        (stop, handle)
+    }
+
+    fn sleep_in_short_slices(flag: &AtomicBool, total: Duration) -> bool {
+        const SLICE: Duration = Duration::from_millis(500);
+        let mut left = total;
+        while !flag.load(Ordering::Relaxed) && !left.is_zero() {
+            let nap = SLICE.min(left);
+            std::thread::sleep(nap);
+            left = left.saturating_sub(nap);
+        }
+        flag.load(Ordering::Relaxed)
+    }
+
     /// 读版本守卫元节点；不存在 → 0（触发重建）。
-    fn read_version(db: &mut hawdb::Database) -> Result<u64> {
-        let rows = db
+    fn read_version(db: &Mutex<hawdb::Database>) -> Result<u64> {
+        let rows = lock_db(db)
             .query("MATCH (m:ProjectionMeta {id: 'cogmem'}) RETURN m.version AS v")
             .map_err(|e| CogMemError::Invalid(format!("hawdb meta read failed: {e:?}")))?
             .rows;
@@ -303,7 +374,8 @@ pub mod hawdb {
         }
     }
 
-    fn write_version(db: &mut hawdb::Database, version: u64) -> Result<()> {
+    fn write_version(db: &Mutex<hawdb::Database>, version: u64) -> Result<()> {
+        let mut db = lock_db(db);
         db.query("MATCH (m:ProjectionMeta {id: 'cogmem'}) DELETE m")
             .map_err(|e| CogMemError::Invalid(format!("hawdb meta del failed: {e:?}")))?;
         db.query(&format!(
@@ -311,6 +383,15 @@ pub mod hawdb {
         ))
         .map_err(|e| CogMemError::Invalid(format!("hawdb meta write failed: {e:?}")))?;
         Ok(())
+    }
+
+    impl Drop for HawdbProjection {
+        fn drop(&mut self) {
+            if let Some((stop, handle)) = self.stop.take() {
+                stop.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+            }
+        }
     }
 
     impl ProjectionEngine for HawdbProjection {

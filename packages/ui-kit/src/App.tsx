@@ -80,6 +80,13 @@ function Shell({
     };
   }, []);
 
+  // ── FX wave 追加块（并发合并：新逻辑只加在本块内） ──
+  // 连接自动且静默：健康检查确定失败后才弹出手动覆盖面板
+  // （初始 { ok:false, detail:"" } 是「尚未检查」，不触发）
+  useEffect(() => {
+    if (!health.ok && health.detail) setSettingsOpen(true);
+  }, [health]);
+
   useEffect(() => {
     document.title = t("app.title");
   }, [lang, t]);

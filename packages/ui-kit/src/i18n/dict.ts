@@ -480,6 +480,16 @@ export const zh = {
   "wiki.tree.count": "{n} 条",
   "wiki.tree.members": "{n} 条记忆",
   "wiki.tree.empty": "该集合暂无记忆",
+  /* ── FX wave 追加块（并发合并：新键只加在本块内） ── */
+  "settings.provider.custom": "自定义（OpenAI 兼容）",
+  "settings.provider.label": "服务商名称（可选，仅显示）",
+  "settings.provider.custom.base.hint":
+    "自定义服务商需填 OpenAI 兼容 API 根地址（含 /v1），如 https://api.example.com/v1",
+  "settings.connection.failed": "连接失败",
+  "action.settings.advanced": "高级连接设置（覆盖自动连接）",
+  "settings.advanced.note":
+    "桌面端自动连接本机守护进程，正常使用无需配置；仅在连接失败或跨机部署时手动覆盖。",
+  "settings.advanced.reset": "恢复自动连接",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -973,4 +983,14 @@ export const en: Record<MsgKey, string> = {
   "wiki.tree.count": "{n} items",
   "wiki.tree.members": "{n} memories",
   "wiki.tree.empty": "No memories in this collection",
+  /* ── FX wave append block (concurrent-merge safe: new keys only here) ── */
+  "settings.provider.custom": "Custom (OpenAI-compatible)",
+  "settings.provider.label": "Provider name (optional, display only)",
+  "settings.provider.custom.base.hint":
+    "Custom providers need an OpenAI-compatible API base URL (include /v1), e.g. https://api.example.com/v1",
+  "settings.connection.failed": "Connection failed",
+  "action.settings.advanced": "Advanced connection settings (override auto-connect)",
+  "settings.advanced.note":
+    "The desktop app connects to the local daemon automatically; override manually only when the connection fails or for a remote deployment.",
+  "settings.advanced.reset": "Reset to automatic",
 };

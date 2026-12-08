@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod events;
+pub mod graph;
 pub mod mcp;
 pub mod memories;
 pub mod routes;

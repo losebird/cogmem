@@ -17,6 +17,9 @@ pub const MIGRATIONS: &str = include_str!("../../../../migrations/001_cognitive_
 /// P3 增量迁移：会话 threads 表（幂等 DDL，随 001 一并执行）。
 pub const MIGRATIONS_THREADS: &str =
     include_str!("../../../../migrations/002_session_threads.sql");
+/// P5 增量迁移：图谱分析派生表（幂等 DDL；编号 004 避让 P4 的 003_distill_queue）。
+pub const MIGRATIONS_GRAPH: &str =
+    include_str!("../../../../migrations/004_graph_stats.sql");
 
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
@@ -42,6 +45,7 @@ impl Engine {
             let conn = open_configured(&db_path)?;
             conn.execute_batch(MIGRATIONS)?;
             conn.execute_batch(MIGRATIONS_THREADS)?;
+            conn.execute_batch(MIGRATIONS_GRAPH)?;
             super::backup::ensure_search_table(&conn)?;
         }
 

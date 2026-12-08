@@ -160,10 +160,11 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 变更：技能列表/详情、手动创建、curator 提案审阅、outcome 记录、依赖失效提示
 - 结果：UI 创建技能并看到 dry-run 记录
 - 验证：
-  - [ ] unit：bound_deps 失效判定测试
-  - [ ] live：UI 创建→dry-run→verified 晋升路径
-  - [ ] perf：不适用
-- 评审门控：否
+  - [x] unit：主树合并后复跑 core 111+24 / server 7+30+4+5+3 绿；skills_api 覆盖 401、read-only 403、create→dry-run→verified→outcome tally、propose 幂等、approve replay、reject→approve 409、依赖版本翻 needs_reverify
+  - [x] live：P8-list/detail/proposals/after-approve 读回；UI 表单建技能→drawer 跑 dry-run→徽章 verified；队列批准 curator 提案；needs_reverify 警示条可见
+  - [x] perf：不适用（P8 无性能门禁）
+- 评审门控：否；已合并 fae3eae（2026-12-08，零冲突）
+- 遗留：lazy revalidate 不发 skill.invalidated SSE（仅 ontology sync 发）；UI 无编辑表单与 deprecated 动作（仅渲染）；无 trace 的技能 dry-run 为静态依赖/触发检查（mode:static，如实标注）
 
 ### P9 onboarding/设置/实验室/诊断/首页
 **Why**：Nowledge 的首启向导与恢复 UX 是其工程成熟度体现；CogMem 的 rebuild/restore/降级状态需要用户面。

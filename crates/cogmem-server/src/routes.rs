@@ -91,16 +91,19 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::graph::router())
         // ── P7 对话助手追加块（并发合并：新路由只加在本块内） ──
         // 对话助手：提问 → ContextPack 检索 → 回答；零 LLM 降级见 chat.rs
+        // （FX2：会话历史列表/详情/删除路由同在 chat::router 内追加）
         .merge(crate::chat::router())
+        // ── FX2 四视图重做追加块（并发合并：新路由只加在本块内） ──
+        // digest 批审：草稿列表 + 入档/矛盾裁决 + 低风险清理（machine-scan/cleanup）
+        .merge(crate::digest::router())
+        // 中断全量视图（控制台「显示全部」）：跨 caller/session 拉取待裁决中断
+        .route("/v1/cognition/pending-all", get(cognition_pending_all))
         // P9 追加：onboarding/设置/实验室/诊断 + 红线干跑/制度文档链 + 首页追加
         .merge(crate::settings::router())
         .merge(crate::redline::router())
         .route("/v1/home-extras", get(crate::stats::home_extras_handler))
         // Wiki（P6）：主题页生成/列表/详情/导出 + 知识树浏览（P6 追加块）
         .merge(crate::wiki::router())
-        // ── 追加块（数据质量修复波）：digest 批审「低风险清理」子流 ──
-        // 机器形态扫描（read_only）+ 批量清理（admin）；见 crate::digest
-        .merge(crate::digest::router())
         // Streamable HTTP MCP（issue #8）：任意 MCP 宿主免子进程直挂；
         // 同一 rmcp 服务与工具面，POST/GET(SSE)/DELETE 由服务内部分派
         .route_service("/mcp", crate::mcp::CogmemMcp::http_service(state.clone()))
@@ -461,6 +464,28 @@ async fn cognition_pending(
         let pending = cogmem_core::cognition::arbiter::list_pending(
             &conn, &ws, &q.caller_id, &q.session_id,
         )?;
+        Ok(serde_json::json!({ "pending": pending }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+// ── FX2 四视图重做追加块（并发合并：新处理器只加在本块内） ───────────
+
+/// `GET /v1/cognition/pending-all` — 工作区全部待裁决中断（含 caller/session
+/// 来源标识；控制台「显示全部」用，read_only 档见 auth.rs FX2 块）。
+async fn cognition_pending_all(
+    State(state): State<AppState>,
+    Query(q): Query<ProposalsQuery>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let pending = cogmem_core::cognition::arbiter::list_pending_all(&conn, &ws)?;
         Ok(serde_json::json!({ "pending": pending }))
     });
     match fut.await {

@@ -4,9 +4,9 @@
 
 pub mod auth;
 pub mod chat;
-pub mod distill;
-// ── 追加块（数据质量修复波）：digest 批审「低风险清理」子流 ──
+// FX2 四视图重做追加块（并发合并：新模块只加在本块内）
 pub mod digest;
+pub mod distill;
 pub mod events;
 pub mod graph;
 pub mod mcp;

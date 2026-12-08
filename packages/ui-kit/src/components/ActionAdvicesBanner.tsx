@@ -22,7 +22,12 @@ const MODE_STYLE: Record<string, string> = {
 const inputCls =
   "rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-sm text-[var(--fg)]";
 
-export default function ActionAdvicesBanner() {
+export default function ActionAdvicesBanner({
+  onOpenImpasse,
+}: {
+  /** FX2：breakdown 结果一键跳到「中断卡片」页裁决 */
+  onOpenImpasse?: () => void;
+}) {
   const { t } = useI18n();
   const [objectId, setObjectId] = useState("");
   const [actionId, setActionId] = useState("");
@@ -32,24 +37,52 @@ export default function ActionAdvicesBanner() {
   const [error, setError] = useState("");
   const [composing, setComposing] = useState(false);
 
-  const submit = async () => {
+  const runPrecheck = async (ov?: {
+    objectId?: string;
+    actionId?: string;
+    params?: string;
+    risk?: string;
+  }) => {
     if (composing) return; // 输入法合成态禁止提交
     setError("");
+    const oid = ov?.objectId ?? objectId;
+    const aid = ov?.actionId ?? actionId;
+    const pstr = ov?.params ?? params;
+    const rl = ov?.risk ?? risk;
     try {
-      const parsed = JSON.parse(params || "{}");
+      const parsed = JSON.parse(pstr || "{}");
       const r = await api.post("/v1/cognition/precheck", {
         workspace_id: getWs(),
         caller_id: "console",
         session_id: "s-console",
-        object_id: objectId || null,
-        action_id: actionId || null,
+        object_id: oid || null,
+        action_id: aid || null,
         params: parsed,
-        risk_level: risk,
+        risk_level: rl,
       });
       setResult(r);
     } catch (e: any) {
       setError(String(e.message ?? e));
     }
+  };
+
+  const submit = () => runPrecheck();
+
+  // ── FX2 样例追加块（并发合并：样例逻辑只加在本块内） ──
+  // 零知识起步：一键预填并运行，看到真实裁决（确定性、零 LLM）。
+  // 放行样例：risk=low 走纯规则快路径 → advisory（confidence 1.00）。
+  // 僵局样例：无对象/探针 grounding=0 → confidence 0.70 < 0.85 → breakdown + 中断卡片。
+  const sample = (ov: {
+    objectId: string;
+    actionId: string;
+    params: string;
+    risk: string;
+  }) => {
+    setObjectId(ov.objectId);
+    setActionId(ov.actionId);
+    setParams(ov.params);
+    setRisk(ov.risk);
+    void runPrecheck(ov);
   };
 
   const onEnter = (e: React.KeyboardEvent) => {
@@ -63,6 +96,35 @@ export default function ActionAdvicesBanner() {
   return (
     <section className="space-y-4">
       <PageHeader title={t("nav.advice")} subtitle={t("advice.subtitle")} />
+
+      {/* FX2 样例追加块：一键预填并运行（不知道填什么时的起点） */}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs text-[var(--muted)]">
+          {t("advice.sample.hint")}
+        </span>
+        <button
+          className="rounded-full border border-[var(--success-border)] bg-[var(--success-bg)] px-3 py-1 text-xs text-[var(--success-fg)] hover:opacity-90"
+          onClick={() =>
+            sample({
+              objectId: "",
+              actionId: "",
+              params: '{"amount": 1200}',
+              risk: "low",
+            })
+          }
+        >
+          {t("advice.sample.allow")}
+        </button>
+        <button
+          className="rounded-full border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-1 text-xs text-[var(--warn-fg)] hover:opacity-90"
+          onClick={() =>
+            sample({ objectId: "", actionId: "", params: "{}", risk: "high" })
+          }
+        >
+          {t("advice.sample.impasse")}
+        </button>
+      </div>
+
       <div className="flex flex-wrap items-center gap-2">
         <input
           className={`w-40 ${inputCls}`}
@@ -137,10 +199,23 @@ export default function ActionAdvicesBanner() {
             </span>
             {result.impasse_id && (
               <span className="text-xs">
-                Impasse: {result.impasse_id}（去「中断卡片」裁决）
+                Impasse: {result.impasse_id}{" "}
+                {/* FX2：僵局一键跳转裁决页 */}
+                <button
+                  className="underline hover:opacity-80"
+                  onClick={onOpenImpasse}
+                >
+                  {t("advice.goto.impasse")}
+                </button>
               </span>
             )}
           </div>
+          {/* FX2：告诉用户去哪找这张中断卡片 */}
+          {result.impasse_id && (
+            <div className="mb-2 text-xs opacity-75">
+              {t("advice.impasse.hint")}
+            </div>
+          )}
           {c && (
             <div className="mb-2 text-xs opacity-80">
               分量：det {Number(c.det).toFixed(2)} · grounding{" "}

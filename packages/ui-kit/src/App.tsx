@@ -232,7 +232,9 @@ function Shell({
       case "digest":
         return <DigestReviewPanel />;
       case "advice":
-        return <ActionAdvicesBanner />;
+        // ── FX2 四视图重做追加块（并发合并：新逻辑只加在本块内） ──
+        // 预检 breakdown → 一键跳到「中断卡片」裁决
+        return <ActionAdvicesBanner onOpenImpasse={() => go("impasse")} />;
       case "impasse":
         return <ImpasseCard />;
       case "threads":

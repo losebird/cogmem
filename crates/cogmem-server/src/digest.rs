@@ -1,15 +1,18 @@
-//! digest 批审「低风险清理」子流 REST（数据质量治理，后端缺失补齐）。
+//! digest 批审 REST：低风险清理子流（数据质量治理）+ 草稿列表与入档/矛盾裁决。
 //!
 //! - `GET /v1/digest/machine-scan`：机器形态记忆扫描（read_only 档，只读聚合）；
 //! - `POST /v1/digest/cleanup/apply`：批量静音/软删（admin 档治理动作；
-//!   idempotency_key 重放返回既有结果，batch_runs 台账 `digestcleanup:` 前缀隔离）。
+//!   idempotency_key 重放返回既有结果，batch_runs 台账 `digestcleanup:` 前缀隔离）；
+//! - `GET /v1/digest/drafts`：草稿列表含同主题冲突对（read_only）；
+//! - `POST /v1/digest/drafts/{id}/decide`：archive/discard/adopt_new/keep_old/
+//!   keep_both（admin，经写者 Actor RYOW Outbox，idempotency_key 重放收敛）。
 //!
 //! 读走 `Engine::read_conn`（spawn_blocking 让路 tokio）；写一律经 Writer
-//! Actor（单写者铁律 + RYOW Outbox：清理后检索/图投影即刻退出）。
+//! Actor（单写者铁律 + RYOW Outbox：清理/裁决后检索、图投影即刻退出）。
 //! 能力分级见 `auth::min_scope_for`。机器形态判定与蒸馏闸门、wiki 净化
 //! 共用 `cogmem_core::textshape`（单一真相）。
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,6 +28,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/digest/machine-scan", get(machine_scan))
         .route("/v1/digest/cleanup/apply", post(cleanup_apply))
+        .route("/v1/digest/drafts", get(list_drafts))
+        .route("/v1/digest/drafts/{id}/decide", post(decide_draft))
 }
 
 fn err(e: CogMemError) -> Response {
@@ -87,5 +92,59 @@ async fn cleanup_apply(State(state): State<AppState>, Json(body): Json<CleanupBo
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
         Ok(Err(e)) => err(e),
         Err(j) => task_err(j),
+    }
+}
+
+#[derive(Deserialize)]
+struct DraftsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// `GET /v1/digest/drafts` — 草稿列表（含 conflicts_with；read_only）。
+async fn list_drafts(State(state): State<AppState>, Query(q): Query<DraftsQuery>) -> Response {
+    let engine = state.engine.clone();
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let fut = tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        cogmem_core::memory::digest_review::list_drafts(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => task_err(join),
+    }
+}
+
+#[derive(Deserialize)]
+struct DecideBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    /// archive | discard | adopt_new | keep_old | keep_both
+    decision: String,
+    idempotency_key: String,
+}
+
+/// `POST /v1/digest/drafts/{id}/decide` — 入档/丢弃/矛盾三选一（admin）。
+async fn decide_draft(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<DecideBody>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = body
+        .workspace_id
+        .unwrap_or_else(|| state.default_workspace());
+    let decision = body.decision.clone();
+    let key = body.idempotency_key.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine
+            .writer()
+            .digest_decide(&ws, &id, &decision, &key)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => task_err(join),
     }
 }

@@ -6,6 +6,7 @@
 //! - [`triage_distill`]：多源规律知识结晶（≥3 独立来源）；
 //! - [`distill_queue`]：会话蒸馏队列与分诊（P4：queued→done/failed 状态机、
 //!   三选一裁决、origin_uri='thread://<id>' 入库约定）；
+//! - [`digest_review`]：批审增量（FX2）：草稿入档与矛盾三选一（RYOW Outbox）；
 //! - [`retrieval`]：`ContextChips` 静音治理（可逆，区别于级联擦除）；
 //! - [`sleep_worker`]：夜间巩固（结晶 + Skill Dry-run 晋升 + AI 晨报），
 //!   前台让路与日预算熔断。
@@ -14,6 +15,7 @@
 //! - [`cleanup`]：digest 批审「低风险清理」后端（机器形态扫描 + 批量静音/软删）。
 
 pub mod cleanup;
+pub mod digest_review;
 pub mod distill_queue;
 pub mod evolves;
 pub mod retrieval;

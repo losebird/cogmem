@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
-import { api, getWs } from "../api";
+import { api, getWs, uuid } from "../api";
 import { useI18n, type MsgKey } from "../i18n";
 import { Icon } from "../shell/icons";
-import { Card, NotificationStrip, PageHeader } from "../shell/ui";
+import { Btn, Card, NotificationStrip, PageHeader } from "../shell/ui";
 
 /** P7 对话助手（AI Now 对齐）：消息列表 + 记忆引用 chip + 建议 chips +
    零 LLM 降级横幅。回答来自 /v1/chat（ContextPack 检索 → 合成模型）；
@@ -36,6 +36,30 @@ const SUGGESTIONS: MsgKey[] = [
   "chat.sugg.about",
 ];
 
+// ── FX2 会话历史追加块（并发合并：新逻辑只加在本块内） ──
+/** 当前会话 id 的本地记忆键（切视图/重启后恢复同一会话；真相源在服务端）。 */
+const LS_SESSION = "cogmem.chat.session";
+
+interface SessionRow {
+  id: string;
+  title: string;
+  message_count: number;
+  updated_at: string;
+}
+
+/** 服务端消息轮 → 前端 Msg（恢复渲染用；字段与 chat.rs persist 一一对应）。 */
+function toMsg(m: any): Msg {
+  return {
+    role: m.role === "user" ? "user" : "assistant",
+    content: typeof m.content === "string" ? m.content : undefined,
+    degraded: m.degraded === true,
+    citations: Array.isArray(m.citations) ? m.citations : undefined,
+    todayMd: typeof m.today_md === "string" ? m.today_md : undefined,
+    llmError: typeof m.llm_error === "string" ? m.llm_error : undefined,
+    model: typeof m.model === "string" ? m.model : undefined,
+  };
+}
+
 export default function ChatView({
   seedQuestion,
   onSeedConsumed,
@@ -51,6 +75,17 @@ export default function ChatView({
   const [busy, setBusy] = useState(false);
   const [llmConfigured, setLlmConfigured] = useState<boolean | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  // ── FX2 会话历史追加块（并发合并：新状态只加在本块内） ──
+  const [sessionId, setSessionId] = useState<string>(
+    () => localStorage.getItem(LS_SESSION) || uuid(),
+  );
+  const [histOpen, setHistOpen] = useState(false);
+  const [sessions, setSessions] = useState<SessionRow[] | null>(null);
+  const [histError, setHistError] = useState("");
+  // FX2：恢复完成前不消费种子问题（避免恢复响应覆盖刚发出的用户消息）
+  const [restored, setRestored] = useState(
+    () => !localStorage.getItem(LS_SESSION),
+  );
 
   useEffect(() => {
     let live = true;
@@ -62,6 +97,88 @@ export default function ChatView({
       live = false;
     };
   }, []);
+
+  // FX2：挂载时恢复上次会话（切视图/重启后继续同一对话；服务端为真相源）
+  useEffect(() => {
+    const saved = localStorage.getItem(LS_SESSION);
+    if (!saved) return;
+    let live = true;
+    api
+      .get(`/v1/chat/sessions/${encodeURIComponent(saved)}`)
+      .then((s) => {
+        if (!live) return;
+        if (Array.isArray(s.messages)) setMsgs(s.messages.map(toMsg));
+        setRestored(true);
+      })
+      .catch(() => {
+        /* 会话已不存在（他处删除等）：静默开新会话 */
+        if (live) setRestored(true);
+      });
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // FX2：会话列表（面板打开时拉取）
+  const loadSessions = async () => {
+    setHistError("");
+    try {
+      const r = await api.get(
+        `/v1/chat/sessions?workspace_id=${encodeURIComponent(getWs())}`,
+      );
+      setSessions(Array.isArray(r.items) ? r.items : []);
+    } catch (e: any) {
+      setSessions(null);
+      setHistError(String(e.message ?? e));
+    }
+  };
+
+  const toggleHist = () => {
+    const next = !histOpen;
+    setHistOpen(next);
+    if (next) void loadSessions();
+  };
+
+  // FX2：恢复指定会话
+  const openSession = async (id: string) => {
+    setHistError("");
+    try {
+      const s = await api.get(`/v1/chat/sessions/${encodeURIComponent(id)}`);
+      setMsgs(Array.isArray(s.messages) ? s.messages.map(toMsg) : []);
+      setSessionId(id);
+      localStorage.setItem(LS_SESSION, id);
+      setHistOpen(false);
+    } catch (e: any) {
+      setHistError(String(e.message ?? e));
+    }
+  };
+
+  // FX2：删除会话（当前会话被删 → 开新对话）
+  const deleteSession = async (id: string) => {
+    setHistError("");
+    try {
+      await api.del(`/v1/chat/sessions/${encodeURIComponent(id)}`);
+      if (id === sessionId) {
+        const fresh = uuid();
+        setSessionId(fresh);
+        setMsgs([]);
+        localStorage.setItem(LS_SESSION, fresh);
+      }
+      await loadSessions();
+    } catch (e: any) {
+      setHistError(String(e.message ?? e));
+    }
+  };
+
+  // FX2：新对话（清空视图；会话 id 在首条消息时才落服务端）
+  const newChat = () => {
+    const fresh = uuid();
+    setSessionId(fresh);
+    setMsgs([]);
+    localStorage.setItem(LS_SESSION, fresh);
+    setHistOpen(false);
+  };
 
   const ask = async (question: string) => {
     const q = question.trim();
@@ -78,6 +195,8 @@ export default function ChatView({
         workspace_id: getWs(),
         message: q,
         history,
+        // FX2：带会话 id → 服务端持久化本轮两条消息
+        session_id: sessionId,
       });
       setMsgs((m) => [
         ...m,
@@ -91,6 +210,7 @@ export default function ChatView({
           model: resp.model,
         },
       ]);
+      localStorage.setItem(LS_SESSION, sessionId);
     } catch (e) {
       setMsgs((m) => [
         ...m,
@@ -102,14 +222,14 @@ export default function ChatView({
     }
   };
 
-  // 首页提问条带入的问题：自动问一次
+  // 首页提问条带入的问题：自动问一次（FX2：等会话恢复完成，历史随问句带上）
   useEffect(() => {
-    if (seedQuestion) {
+    if (seedQuestion && restored) {
       ask(seedQuestion);
       onSeedConsumed?.();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seedQuestion]);
+  }, [seedQuestion, restored]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -119,7 +239,66 @@ export default function ChatView({
 
   return (
     <div className="mx-auto flex h-full w-full max-w-3xl flex-col px-6 py-6">
-      <PageHeader title={t("nav.chat")} subtitle={t("chat.subtitle")} />
+      {/* FX2 会话历史追加块：头行带历史/新对话动作 */}
+      <div className="flex flex-wrap items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <PageHeader title={t("nav.chat")} subtitle={t("chat.subtitle")} />
+        </div>
+        <div className="flex shrink-0 items-center gap-2 pt-6">
+          <Btn variant="secondary" onClick={toggleHist}>
+            {t("chat.history")}
+          </Btn>
+          <Btn variant="secondary" onClick={newChat}>
+            {t("chat.history.new")}
+          </Btn>
+        </div>
+      </div>
+
+      {/* FX2 会话历史面板：列表 + 打开/删除（真相源在服务端） */}
+      {histOpen && (
+        <Card className="mb-4 max-h-64 overflow-y-auto">
+          {histError && (
+            <p className="mb-2 text-xs text-[var(--danger-fg)]">{histError}</p>
+          )}
+          {sessions === null && !histError && (
+            <p className="text-xs text-[var(--muted)]">
+              {t("chat.history.loading")}
+            </p>
+          )}
+          {sessions !== null && sessions.length === 0 && (
+            <p className="text-xs text-[var(--muted)]">
+              {t("chat.history.empty")}
+            </p>
+          )}
+          {(sessions ?? []).map((s) => (
+            <div
+              key={s.id}
+              className="flex items-center gap-2 border-b border-[var(--border)] py-2 last:border-b-0"
+            >
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm">
+                  {s.title || t("chat.history.untitled")}
+                </p>
+                <p className="text-[11px] text-[var(--muted)]">
+                  {t("chat.history.msgs", { n: s.message_count })} ·{" "}
+                  {s.updated_at?.slice(0, 19)}
+                </p>
+              </div>
+              {s.id === sessionId && (
+                <span className="shrink-0 text-[11px] text-[var(--accent-fg)]">
+                  ●
+                </span>
+              )}
+              <Btn variant="secondary" onClick={() => openSession(s.id)}>
+                {t("chat.history.open")}
+              </Btn>
+              <Btn variant="danger" onClick={() => deleteSession(s.id)}>
+                {t("chat.history.delete")}
+              </Btn>
+            </div>
+          ))}
+        </Card>
+      )}
 
       {llmConfigured === false && (
         <NotificationStrip icon="bell" tone="warn">

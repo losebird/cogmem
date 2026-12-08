@@ -9,6 +9,7 @@ pub mod db;
 pub mod okf;
 pub mod projection;
 pub mod redact;
+pub mod skills;
 pub mod threads;
 pub mod vfs;
 pub mod watcher;

@@ -74,8 +74,10 @@ pub fn router(state: AppState) -> Router {
         // 跨区记忆桥接（issue #7）：读列出 / 写治理
         .route("/v1/bridges", get(list_bridges).post(create_bridge))
         .route("/v1/bridges", delete(delete_bridge))
-        // 技能目录（issue #3 ui-kit 数据源）
-        .route("/v1/skills", get(list_skills))
+        // 技能目录（P8）：列表/详情/创建/更新/outcome/Dry-run/curator 提案
+        .nest("/v1/skills", crate::skills::router())
+        // 提案驳回（P8 审阅队列复用；批准仍走 /v1/proposals/{id}/approve）
+        .route("/v1/proposals/{id}/reject", post(reject_proposal))
         // 首页只读聚合（P1b）：统计磁贴 + 按日活动日历
         .route("/v1/stats", get(stats))
         .route("/v1/activity", get(activity))
@@ -137,7 +139,11 @@ async fn ontology_sync(State(state): State<AppState>, Json(body): Json<SyncBody>
             .write_json(move |conn| {
                 let report =
                     cogmem_core::ontology::sync_schema::sync_schema(conn, &ws, &body.schema)?;
-                serde_json::to_value(report).map_err(Into::into)
+                let mut v = serde_json::to_value(report).map_err(CogMemError::from)?;
+                // 本体同步 bump 版本 → 绑定技能依赖失效自动翻转（SPEC §1）
+                let flipped = cogmem_core::store::skills::revalidate(conn, &ws)?;
+                v["skills_reverified"] = json!(flipped.len());
+                Ok(v)
             })
     });
     match fut.await {
@@ -1424,33 +1430,31 @@ async fn delete_bridge(
     json_task_result(fut).await
 }
 
-// ── 技能目录（issue #3 ui-kit 数据源） ─────────────────────────────────
+// ── 提案驳回（P8） ─────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-struct SkillsQuery {
-    #[serde(default)]
-    workspace_id: Option<String>,
-}
-
-/// `GET /v1/skills` — 技能目录（read_only）。
-async fn list_skills(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> Response {
+/// `POST /v1/proposals/{id}/reject` — 驳回待审提案（admin；仅 pending 可驳）。
+async fn reject_proposal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Option<WorkspaceBody>>,
+) -> Response {
+    let ws = body
+        .and_then(|b| b.workspace_id)
+        .unwrap_or_else(|| state.default_workspace());
     let engine = state.engine.clone();
-    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let fut = tokio::task::spawn_blocking(move || {
-        let conn = engine.read_conn()?;
-        cogmem_core::cognition::arbiter::list_skills(&conn, &ws)
+        engine.writer().write_json(move |conn| {
+            cogmem_core::ontology::proposal::reject_proposal(conn, &ws, &id)?;
+            Ok(json!({ "proposal_id": id, "status": "rejected" }))
+        })
     });
-    match fut.await {
-        Ok(Ok(rows)) => (StatusCode::OK, Json(serde_json::to_value(&rows).unwrap())).into_response(),
-        Ok(Err(e)) => err(e),
-        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
-    }
+    json_task_result(fut).await
 }
 
 // ── 首页只读聚合（P1b） ────────────────────────────────────────────────
 
 /// `GET /v1/stats` — 统计磁贴计数（read_only）。
-async fn stats(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> Response {
+async fn stats(State(state): State<AppState>, Query(q): Query<ProposalsQuery>) -> Response {
     let engine = state.engine.clone();
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let fut = tokio::task::spawn_blocking(move || {
@@ -1465,7 +1469,7 @@ async fn stats(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> R
 }
 
 /// `GET /v1/activity` — 按日活动日历（read_only）。
-async fn activity(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> Response {
+async fn activity(State(state): State<AppState>, Query(q): Query<ProposalsQuery>) -> Response {
     let engine = state.engine.clone();
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let fut = tokio::task::spawn_blocking(move || {

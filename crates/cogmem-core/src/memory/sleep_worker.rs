@@ -235,7 +235,7 @@ fn promote_ready_chains(
             total_steps,
             steps_json
         );
-        let deps = bindings_deps(&object_id, &action_id);
+        let deps = bindings_deps(conn, workspace_id, &object_id, &action_id);
         let source_ids: Vec<String> = traces.iter().map(|(id, ..)| id.clone()).collect();
 
         if is_new {
@@ -309,7 +309,7 @@ fn promote_ready_chains(
 
 /// 录像：链路的成功轨迹（无错误标记、非 tombstone，按 seq 序）。
 /// 失败轨迹留在 event_traces 供分析，不参与沙箱回放。
-fn replay_traces(
+pub fn replay_traces(
     conn: &Connection,
     workspace_id: &str,
     sig: &str,
@@ -345,7 +345,8 @@ fn replay_traces(
 /// Dry-run 沙箱回放（离线、零 live write）：
 /// 逐步校验录像输入在当前本体下仍合法——绑定对象/动作存在、
 /// 动作必填参数在录像输入中齐备。返回 (steps_json, passed, total)。
-fn dry_run_replay(
+/// `store::skills` 的单技能 Dry-run 复用同一回放核。
+pub fn dry_run_replay(
     conn: &Connection,
     workspace_id: &str,
     traces: &[(String, String, String, String)],
@@ -485,13 +486,33 @@ fn chain_bindings(
     (trigger, object_id, action_id)
 }
 
-fn bindings_deps(object_id: &str, action_id: &str) -> serde_json::Value {
+/// 绑定依赖指纹：记录绑定时刻的实体版本（依赖失效重验的对照基准）。
+fn bindings_deps(
+    conn: &Connection,
+    workspace_id: &str,
+    object_id: &str,
+    action_id: &str,
+) -> serde_json::Value {
+    let version_of = |table: &str, col: &str, id: &str| -> Option<i64> {
+        conn.query_row(
+            &format!("SELECT {col} FROM {table} WHERE workspace_id = ?1 AND id = ?2"),
+            params![workspace_id, id],
+            |r| r.get(0),
+        )
+        .ok()
+    };
     let mut deps = Vec::new();
     if !object_id.is_empty() {
-        deps.push(serde_json::json!({"kind": "object", "id": object_id}));
+        deps.push(serde_json::json!({
+            "kind": "object", "id": object_id,
+            "version": version_of("world_objects", "schema_version", object_id),
+        }));
     }
     if !action_id.is_empty() {
-        deps.push(serde_json::json!({"kind": "action", "id": action_id}));
+        deps.push(serde_json::json!({
+            "kind": "action", "id": action_id,
+            "version": version_of("world_actions", "action_version", action_id),
+        }));
     }
     serde_json::Value::Array(deps)
 }

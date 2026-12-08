@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState, type ReactElement } from "react";
 import { api, getWs, downloadExport } from "../api";
-import { useI18n } from "../i18n";
+import { useI18n, type MsgKey } from "../i18n";
 import {
   Btn,
   Card,
@@ -11,11 +11,15 @@ import {
 } from "../shell/ui";
 
 /**
- * 模块 6 `SkillAndWorldPanel & CognitiveSettings`（SPEC §5.1）：
- * world_* 展示、技能目录（状态/依赖/Dry-run 测试）、降级状态、
- * Rebuild 与 OKF 备份恢复、级联擦除预览、桥接治理、指标。
- * P1b：重绘到设计令牌 + 内容区原语（页头/tab/卡片/通知条），行为不变。
+ * 模块 6 `SkillAndWorldPanel & CognitiveSettings`（SPEC §5.1）+ P8 技能 UX：
+ * 技能列表（状态徽章 + 依赖失效提示）、详情（SKILL.md 渲染 / 依赖指纹对照 /
+ * outcome 台账）、手动创建、curator 提案审阅、世界本体与运维。
+ *
+ * 行为红线：verified 不等于上手态。ready_to_hand 需 skill_match 四门槛
+ * （语义 ≥0.88 + 对象/动作精确 + 必填参数齐备 + 依赖全有效）同时成立，
+ * 界面只如实展示门槛材料，不暗示结论。
  */
+
 const STATE_STYLE: Record<string, string> = {
   verified: "bg-[var(--success-bg)] text-[var(--success-fg)]",
   draft: "bg-[var(--hover)] text-[var(--muted)]",
@@ -23,26 +27,340 @@ const STATE_STYLE: Record<string, string> = {
   deprecated: "bg-[var(--danger-bg)] text-[var(--danger-fg)]",
 };
 
+const STATE_KEY: Record<string, MsgKey> = {
+  verified: "skills.state.verified",
+  draft: "skills.state.draft",
+  needs_reverify: "skills.state.needs_reverify",
+  deprecated: "skills.state.deprecated",
+};
+
 const inputCls =
   "rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--fg)]";
 const preCls =
   "mb-2 overflow-auto rounded bg-[var(--code-bg)] p-2 text-[11px] text-[var(--fg)]/90";
 
-export default function SkillWorldPanel() {
+interface SkillRow {
+  id: string;
+  name: string;
+  trigger_description: string;
+  target_object_id: string;
+  target_action_id: string;
+  state: string;
+  success_count: number;
+  failure_count: number;
+  version: number;
+  updated_at: string;
+  bound_deps: { kind?: string; id?: string; version?: number }[];
+}
+
+interface DepStatus {
+  kind: string;
+  id: string;
+  valid: boolean;
+  reason: string;
+  current_version: number | null;
+}
+
+interface Outcome {
+  id: string;
+  eval_kind: string;
+  passed: boolean;
+  score: number;
+  details: { note?: string; mode?: string; steps?: number; passed_steps?: number };
+  created_at: string;
+}
+
+interface SkillDetail extends SkillRow {
+  skill_markdown: string;
+  recipe_kind: string;
+  steps_json: unknown;
+  dep_status: DepStatus[];
+  source_trace_ids: string[];
+  outcomes: Outcome[];
+}
+
+interface SkillProposal {
+  id: string;
+  proposal_kind: string;
+  target_id: string;
+  payload: {
+    name?: string;
+    trigger_description?: string;
+    skill_markdown?: string;
+    target_object_id?: string;
+    target_action_id?: string;
+  };
+  reason: string;
+  confidence: number;
+  created_at: string;
+}
+
+/** 极简 SKILL.md 渲染：标题 / 列表 / 代码块 / 段落。React 文本节点天然转义，
+   不注入 raw HTML（SPEC §5.1 防 XSS）。 */
+function Markdown({ md }: { md: string }): ReactElement {
+  const out: ReactElement[] = [];
+  let inCode = false;
+  let code: string[] = [];
+  md.split("\n").forEach((line, i) => {
+    if (line.trimStart().startsWith("```")) {
+      if (inCode) {
+        out.push(
+          <pre key={i} className={preCls}>
+            {code.join("\n")}
+          </pre>,
+        );
+        code = [];
+      }
+      inCode = !inCode;
+      return;
+    }
+    if (inCode) {
+      code.push(line);
+      return;
+    }
+    if (line.startsWith("# ")) {
+      out.push(
+        <h3 key={i} className="text-sm font-semibold">
+          {line.slice(2)}
+        </h3>,
+      );
+    } else if (line.startsWith("## ")) {
+      out.push(
+        <h4 key={i} className="text-xs font-semibold">
+          {line.slice(3)}
+        </h4>,
+      );
+    } else if (line.startsWith("### ")) {
+      out.push(
+        <h5 key={i} className="text-xs font-semibold text-[var(--muted)]">
+          {line.slice(4)}
+        </h5>,
+      );
+    } else if (line.startsWith("- ") || line.startsWith("* ")) {
+      out.push(
+        <li key={i} className="ml-4 list-disc text-xs">
+          {line.slice(2)}
+        </li>,
+      );
+    } else if (line.trim() === "") {
+      out.push(<div key={i} className="h-1.5" />);
+    } else {
+      out.push(
+        <p key={i} className="text-xs">
+          {line}
+        </p>,
+      );
+    }
+  });
+  if (inCode && code.length > 0) {
+    out.push(
+      <pre key="code-tail" className={preCls}>
+        {code.join("\n")}
+      </pre>,
+    );
+  }
+  return <div className="space-y-1">{out}</div>;
+}
+
+function StateBadge({ state }: { state: string }): ReactElement {
   const { t } = useI18n();
-  const [tab, setTab] = useState("catalog");
-  const [skills, setSkills] = useState<any[] | null>(null);
+  return (
+    <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${STATE_STYLE[state] ?? ""}`}>
+      {t(STATE_KEY[state] ?? "skills.state.draft")}
+    </span>
+  );
+}
+
+export default function SkillWorldPanel(): ReactElement {
+  const { t } = useI18n();
+  const [tab, setTab] = useState("skills");
+  const [skills, setSkills] = useState<SkillRow[] | null>(null);
   const [world, setWorld] = useState<any>(null);
   const [metrics, setMetrics] = useState<any>(null);
   const [health, setHealth] = useState<any>(null);
   const [projection, setProjection] = useState<any>(null);
+  const [bridges, setBridges] = useState<any[] | null>(null);
+  const [proposals, setProposals] = useState<SkillProposal[] | null>(null);
+  const [detail, setDetail] = useState<SkillDetail | null>(null);
+  const [error, setError] = useState("");
+  const [toast, setToast] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  // 手动创建表单
+  const [createOpen, setCreateOpen] = useState(false);
+  const [form, setForm] = useState({
+    name: "",
+    trigger_description: "",
+    skill_markdown: "",
+    recipe_kind: "deterministic_steps",
+    target_object_id: "",
+    target_action_id: "",
+  });
+  const [objectActions, setObjectActions] = useState<any[]>([]);
+
+  // 运维表单（原有）
   const [report, setReport] = useState("");
   const [stream, setStream] = useState("");
   const [preview, setPreview] = useState<any>(null);
   const [passphrase, setPassphrase] = useState("");
   const [bridgeTarget, setBridgeTarget] = useState("");
-  const [bridges, setBridges] = useState<any[] | null>(null);
-  const [error, setError] = useState("");
+
+  const ws = getWs();
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(""), 2500);
+  };
+
+  const loadSkills = useCallback(() => {
+    const p = encodeURIComponent(ws);
+    api
+      .get(`/v1/skills?workspace_id=${p}`)
+      .then((rows: SkillRow[]) => {
+        setSkills(rows);
+        setError("");
+      })
+      .catch((e) => setError(String((e as Error).message ?? e)));
+  }, [ws]);
+
+  const loadProposals = useCallback(() => {
+    const p = encodeURIComponent(ws);
+    api
+      .get(`/v1/skills/proposals?workspace_id=${p}`)
+      .then((v: { proposals: SkillProposal[] }) => setProposals(v.proposals ?? []))
+      .catch((e) => setError(String((e as Error).message ?? e)));
+  }, [ws]);
+
+  const loadWorld = useCallback(() => {
+    const p = encodeURIComponent(ws);
+    api
+      .get(`/v1/ontology/inspect?workspace_id=${p}`)
+      .then(setWorld)
+      .catch((e) => setError(String((e as Error).message ?? e)));
+  }, [ws]);
+
+  const loadAll = useCallback(() => {
+    loadSkills();
+    loadProposals();
+    loadWorld();
+    const p = encodeURIComponent(ws);
+    Promise.all([
+      api.get("/v1/metrics"),
+      api.get("/v1/health"),
+      api.get("/v1/projection/status"),
+      api.get(`/v1/bridges?workspace_id=${p}`),
+    ])
+      .then(([m, h, pr, b]) => {
+        setMetrics(m);
+        setHealth(h);
+        setProjection(pr);
+        setBridges(b);
+      })
+      .catch((e) => setError(String((e as Error).message ?? e)));
+  }, [loadSkills, loadProposals, loadWorld, ws]);
+
+  useEffect(loadAll, [loadAll]);
+
+  const openDetail = (id: string) => {
+    api
+      .get(`/v1/skills/${encodeURIComponent(id)}?workspace_id=${encodeURIComponent(ws)}`)
+      .then(setDetail)
+      .catch((e) => setError(String((e as Error).message ?? e)));
+  };
+
+  const refreshAfterMutation = () => {
+    loadSkills();
+    loadProposals();
+    if (detail) openDetail(detail.id);
+  };
+
+  const runDryRun = async (id: string) => {
+    setBusy(true);
+    try {
+      const v = await api.post(`/v1/skills/${encodeURIComponent(id)}/dry-run`, {
+        workspace_id: ws,
+      });
+      showToast(v.passed ? t("skills.toast.dryrun.ok") : t("skills.toast.dryrun.fail"));
+      refreshAfterMutation();
+    } catch (e) {
+      showToast(String((e as Error).message ?? e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const recordOutcome = async (id: string, success: boolean) => {
+    setBusy(true);
+    try {
+      await api.post(`/v1/skills/${encodeURIComponent(id)}/outcomes`, {
+        workspace_id: ws,
+        success,
+        note: success ? "manual outcome" : "manual outcome (failure)",
+      });
+      refreshAfterMutation();
+    } catch (e) {
+      showToast(String((e as Error).message ?? e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitCreate = async () => {
+    setBusy(true);
+    try {
+      const body: Record<string, unknown> = {
+        workspace_id: ws,
+        name: form.name,
+        trigger_description: form.trigger_description,
+        skill_markdown: form.skill_markdown,
+        recipe_kind: form.recipe_kind,
+      };
+      if (form.target_object_id) body.target_object_id = form.target_object_id;
+      if (form.target_action_id) body.target_action_id = form.target_action_id;
+      await api.post("/v1/skills", body);
+      showToast(t("skills.toast.created"));
+      setCreateOpen(false);
+      setForm({
+        name: "",
+        trigger_description: "",
+        skill_markdown: "",
+        recipe_kind: "deterministic_steps",
+        target_object_id: "",
+        target_action_id: "",
+      });
+      loadSkills();
+    } catch (e) {
+      showToast(String((e as Error).message ?? e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pickObject = (objectId: string) => {
+    setForm((f) => ({ ...f, target_object_id: objectId, target_action_id: "" }));
+    setObjectActions([]);
+    if (!objectId) return;
+    api
+      .get(
+        `/v1/ontology/inspect?workspace_id=${encodeURIComponent(ws)}&object_id=${encodeURIComponent(objectId)}`,
+      )
+      .then((v) => setObjectActions(v.actions ?? []))
+      .catch(() => setObjectActions([]));
+  };
+
+  const reviewProposal = async (id: string, action: "approve" | "reject") => {
+    setBusy(true);
+    try {
+      await api.post(`/v1/proposals/${encodeURIComponent(id)}/${action}`, {
+        workspace_id: ws,
+      });
+      refreshAfterMutation();
+    } catch (e) {
+      showToast(String((e as Error).message ?? e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const run = async (label: string, fn: () => Promise<any>) => {
     setError("");
@@ -57,167 +375,420 @@ export default function SkillWorldPanel() {
     }
   };
 
-  const loadAll = async () => {
-    setError("");
-    const ws = encodeURIComponent(getWs());
-    try {
-      const [s, w, m, h, p, b] = await Promise.all([
-        api.get(`/v1/skills?workspace_id=${ws}`),
-        api.get(`/v1/ontology/inspect?workspace_id=${ws}`),
-        api.get("/v1/metrics"),
-        api.get("/v1/health"),
-        api.get("/v1/projection/status"),
-        api.get(`/v1/bridges?workspace_id=${ws}`),
-      ]);
-      setSkills(s);
-      setWorld(w);
-      setMetrics(m);
-      setHealth(h);
-      setProjection(p);
-      setBridges(b);
-    } catch (e: any) {
-      setError(String(e.message ?? e));
-    }
-  };
+  const reverifyCount = (skills ?? []).filter((s) => s.state === "needs_reverify").length;
 
-  const redactPreview = () =>
-    run("擦除预览", () =>
-      api.post("/v1/redact/preview", {
-        workspace_id: getWs(),
-        stream_id: stream,
-      }),
-    ).then(setPreview);
-
-  const reverify = (skills ?? []).filter(
-    (s: any) => s.state === "needs_reverify",
-  ).length;
-
-  // ── 目录 tab：世界本体与技能 + 桥接 ─────────────────────────────────
-  const catalogLeft = (
-    <div className="space-y-4">
+  // ── 技能 tab：列表 + 详情抽屉 + 创建 ─────────────────────────────────
+  const skillsTab = (
+    <div className="flex min-h-0 gap-4">
+      <div className="min-w-0 flex-1 space-y-4">
         <Card>
-          <SectionHeader title="世界本体 & 技能目录" action={<Btn onClick={loadAll}>刷新</Btn>} />
-          {world && (
-            <div className="mb-2 text-xs text-[var(--muted)]">
-              objects {(world.objects ?? []).length} · active policies{" "}
-              {world.active_policies} · pending proposals{" "}
-              {world.pending_proposals} · entities {world.canonical_entities}
-            </div>
-          )}
-          {world && (world.objects ?? []).length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-1">
-              {world.objects.map((o: any) => (
-                <span
-                  key={o.id}
-                  className="rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] text-[var(--accent-fg)]"
-                  title={o.id}
-                >
-                  {o.display_name ?? o.name}
-                  <span className="opacity-60"> @{o.system_id}</span>
-                </span>
-              ))}
-            </div>
-          )}
+          <SectionHeader
+            title={t("skills.tab.skills")}
+            hint={`${(skills ?? []).length}`}
+            action={
+              <div className="flex gap-2">
+                <Btn variant="primary" onClick={() => setCreateOpen(true)}>
+                  {t("skills.new")}
+                </Btn>
+                <Btn onClick={loadAll}>{t("skills.load")}</Btn>
+              </div>
+            }
+          />
+          <p className="mb-3 max-w-2xl text-sm text-[var(--muted)]">{t("skills.intro.desc")}</p>
           {(skills ?? []).length === 0 && skills !== null && (
-            <div className="text-xs text-[var(--muted)]">（无技能）</div>
+            <p className="text-xs text-[var(--muted)]">{t("skills.empty")}</p>
           )}
-          <table className="w-full border-collapse text-xs">
-            <tbody>
-              {(skills ?? []).map((s: any) => (
-                <tr key={s.id} className="border-b border-[var(--border)]">
-                  <td className="px-1 py-1">{s.name}</td>
-                  <td className="px-1 py-1 text-[var(--muted)]">
+          <div className="space-y-1.5">
+            {(skills ?? []).map((s) => (
+              <div
+                key={s.id}
+                className={
+                  "group flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-sm hover:bg-[var(--hover)] " +
+                  (detail?.id === s.id
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
+                    : "border-[var(--border)]")
+                }
+                onClick={() => openDetail(s.id)}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{s.name}</span>
+                  <span className="block truncate text-xs text-[var(--muted)]">
                     {s.trigger_description}
-                  </td>
-                  <td className="px-1 py-1">
-                    <span
-                      className={`rounded px-2 py-0.5 ${STATE_STYLE[s.state] ?? ""}`}
-                    >
-                      {s.state}
-                    </span>
-                  </td>
-                  <td className="px-1 py-1 text-[var(--muted)]">
-                    ✓{s.success_count} ✗{s.failure_count} v{s.version}
-                  </td>
-                  <td className="px-1 py-1 text-[10px] text-[var(--muted)]">
-                    {(s.bound_deps ?? [])
-                      .map((d: any) => `${d.kind}:${d.id}`)
-                      .join(" ")}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <div className="mt-2">
-            <Btn
-              variant="success"
-              onClick={() =>
-                run("Dry-run 巩固", () =>
-                  api.post("/v1/sleep/run", { workspace_id: getWs() }),
-                )
-              }
-              title="睡眠巩固：结晶 + 技能录像回放晋升 + AI 晨报（admin）"
-            >
-              Dry-run 巩固测试
-            </Btn>
+                  </span>
+                </span>
+                {s.state === "needs_reverify" && (
+                  <span
+                    className="shrink-0 rounded bg-[var(--warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--warn-fg)]"
+                    title={t("skills.warn.reverify")}
+                  >
+                    ⚠ {t("skills.warn.short")}
+                  </span>
+                )}
+                <StateBadge state={s.state} />
+                <span className="shrink-0 text-[10px] text-[var(--muted)]">
+                  ✓{s.success_count} ✗{s.failure_count} v{s.version}
+                </span>
+              </div>
+            ))}
           </div>
         </Card>
+      </div>
 
-        <Card>
-          <SectionHeader title="跨区桥接" />
-          <div className="mb-2 flex gap-2">
-            <input
-              className={`w-40 ${inputCls}`}
-              placeholder="target_workspace_id"
-              value={bridgeTarget}
-              onChange={(e) => setBridgeTarget(e.target.value)}
-            />
-            <Btn
-              onClick={() =>
-                run("建桥", () =>
-                  api.post("/v1/bridges", {
-                    workspace_id: getWs(),
-                    target_workspace_id: bridgeTarget,
-                  }),
-                ).then(loadAll)
-              }
+      {detail && (
+        <aside className="flex w-[420px] shrink-0 flex-col gap-3 overflow-auto rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4 text-sm">
+          <div className="flex items-center gap-2">
+            <h3 className="truncate text-sm font-semibold">{detail.name}</h3>
+            <StateBadge state={detail.state} />
+            <button
+              className="ml-auto rounded px-1.5 py-0.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--fg)]"
+              onClick={() => setDetail(null)}
+              title={t("skills.detail.close")}
             >
-              建立（beliefs_only）
+              ✕
+            </button>
+          </div>
+
+          {detail.dep_status.some((d) => !d.valid) && (
+            <NotificationStrip icon="bell" tone="warn">
+              {t("skills.warn.reverify")}
+            </NotificationStrip>
+          )}
+
+          <div>
+            <h4 className="mb-1 text-xs font-semibold text-[var(--muted)]">
+              {t("skills.detail.deps")}
+            </h4>
+            {detail.dep_status.length === 0 && (
+              <p className="text-xs text-[var(--muted)]">{t("skills.detail.deps_none")}</p>
+            )}
+            <ul className="space-y-1">
+              {detail.dep_status.map((d) => (
+                <li key={`${d.kind}:${d.id}`} className="flex items-center gap-2 text-xs">
+                  <span
+                    className={
+                      d.valid
+                        ? "text-[var(--success-fg)]"
+                        : "text-[var(--danger-fg)]"
+                    }
+                  >
+                    {d.valid ? "✓" : "✗"}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate" title={d.reason || undefined}>
+                    {d.kind}:{d.id}
+                    {d.current_version !== null && (
+                      <span className="text-[var(--muted)]"> v{d.current_version}</span>
+                    )}
+                  </span>
+                  {!d.valid && (
+                    <span className="shrink-0 text-[10px] text-[var(--danger-fg)]">
+                      {d.reason}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div>
+            <h4 className="mb-1 text-xs font-semibold text-[var(--muted)]">
+              {t("skills.detail.md")}
+            </h4>
+            <div className="rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2">
+              <Markdown md={detail.skill_markdown} />
+            </div>
+          </div>
+
+          <div>
+            <h4 className="mb-1 text-xs font-semibold text-[var(--muted)]">
+              {t("skills.detail.outcomes")}
+            </h4>
+            {detail.outcomes.length === 0 && (
+              <p className="text-xs text-[var(--muted)]">{t("skills.detail.outcomes_none")}</p>
+            )}
+            <ul className="space-y-1">
+              {detail.outcomes.map((o) => (
+                <li
+                  key={o.id}
+                  className="flex items-center gap-2 rounded border border-[var(--border)] px-2 py-1 text-[11px]"
+                >
+                  <span
+                    className={
+                      "shrink-0 rounded px-1.5 py-0.5 text-[10px] " +
+                      (o.eval_kind === "skill_dry_run"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-fg)]"
+                        : "bg-[var(--hover)] text-[var(--muted)]")
+                    }
+                  >
+                    {o.eval_kind === "skill_dry_run"
+                      ? t("skills.badge.dryrun")
+                      : t("skills.badge.outcome")}
+                  </span>
+                  <span className={o.passed ? "text-[var(--success-fg)]" : "text-[var(--danger-fg)]"}>
+                    {o.passed ? "✓" : "✗"}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[var(--muted)]">
+                    {o.details.note ??
+                      (o.details.mode === "replay"
+                        ? `${o.details.passed_steps ?? 0}/${o.details.steps ?? 0}`
+                        : "")}
+                  </span>
+                  <span className="shrink-0 text-[var(--muted)]">{o.created_at}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+            <dt className="text-[var(--muted)]">{t("skills.detail.recipe")}</dt>
+            <dd>{detail.recipe_kind}</dd>
+            <dt className="text-[var(--muted)]">{t("skills.detail.version")}</dt>
+            <dd>v{detail.version}</dd>
+            <dt className="text-[var(--muted)]">{t("skills.detail.targets")}</dt>
+            <dd className="truncate">
+              {detail.target_object_id || "—"} / {detail.target_action_id || "—"}
+            </dd>
+            <dt className="text-[var(--muted)]">{t("skills.detail.updated")}</dt>
+            <dd>{detail.updated_at}</dd>
+          </dl>
+
+          <div className="flex flex-wrap gap-2">
+            <Btn variant="primary" disabled={busy} onClick={() => runDryRun(detail.id)}>
+              {t("skills.action.dryrun")}
+            </Btn>
+            <Btn variant="success" disabled={busy} onClick={() => recordOutcome(detail.id, true)}>
+              {t("skills.action.success")}
+            </Btn>
+            <Btn variant="danger" disabled={busy} onClick={() => recordOutcome(detail.id, false)}>
+              {t("skills.action.fail")}
             </Btn>
           </div>
-          {(bridges ?? []).map((b: any) => (
-            <div
-              key={b.id}
-              className="mb-1 flex items-center gap-2 text-xs text-[var(--muted)]"
-            >
-              → {b.target_workspace_id}
-              <span className="rounded bg-[var(--hover)] px-1.5 py-0.5 text-[10px]">
-                {b.scope_filter}
-              </span>
-              <Btn
-                variant="danger"
-                onClick={() =>
-                  run("拆桥", () =>
-                    api.del(
-                      `/v1/bridges?workspace_id=${encodeURIComponent(getWs())}` +
-                        `&target_workspace_id=${encodeURIComponent(b.target_workspace_id)}`,
-                    ),
-                  ).then(loadAll)
+          <p className="text-[10px] leading-relaxed text-[var(--muted)]">
+            {t("skills.detail.match_note")}
+          </p>
+        </aside>
+      )}
+
+      {createOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/40 p-6">
+          <Card className="flex max-h-[80vh] w-[560px] flex-col gap-3 overflow-auto">
+            <h3 className="text-sm font-semibold">{t("skills.form.title")}</h3>
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="text-[var(--muted)]">{t("skills.form.name")}</span>
+              <input
+                className={inputCls}
+                value={form.name}
+                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="text-[var(--muted)]">{t("skills.form.trigger")}</span>
+              <input
+                className={inputCls}
+                value={form.trigger_description}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, trigger_description: e.target.value }))
                 }
+              />
+            </label>
+            <div className="flex gap-2">
+              <label className="flex flex-1 flex-col gap-1 text-xs">
+                <span className="text-[var(--muted)]">{t("skills.form.object")}</span>
+                <select
+                  className={inputCls}
+                  value={form.target_object_id}
+                  onChange={(e) => pickObject(e.target.value)}
+                >
+                  <option value="">{t("skills.form.object_none")}</option>
+                  {(world?.objects ?? []).map((o: any) => (
+                    <option key={o.id} value={o.id}>
+                      {o.display_name ?? o.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-1 flex-col gap-1 text-xs">
+                <span className="text-[var(--muted)]">{t("skills.form.action")}</span>
+                <select
+                  className={inputCls}
+                  value={form.target_action_id}
+                  disabled={!form.target_object_id}
+                  onChange={(e) => setForm((f) => ({ ...f, target_action_id: e.target.value }))}
+                >
+                  <option value="">{t("skills.form.object_none")}</option>
+                  {objectActions.map((a: any) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="text-[var(--muted)]">{t("skills.form.markdown")}</span>
+              <textarea
+                className={`${inputCls} min-h-32 font-mono`}
+                value={form.skill_markdown}
+                onChange={(e) => setForm((f) => ({ ...f, skill_markdown: e.target.value }))}
+              />
+            </label>
+            <div className="flex justify-end gap-2">
+              <Btn variant="secondary" onClick={() => setCreateOpen(false)}>
+                {t("skills.form.cancel")}
+              </Btn>
+              <Btn
+                variant="primary"
+                disabled={busy || !form.name.trim() || !form.trigger_description.trim()}
+                onClick={submitCreate}
               >
-                拆除
+                {t("skills.form.submit")}
               </Btn>
             </div>
-          ))}
-          {(bridges ?? []).length === 0 && bridges !== null && (
-            <div className="text-xs text-[var(--muted)]">（无桥接）</div>
-          )}
-        </Card>
+          </Card>
+        </div>
+      )}
     </div>
   );
 
-  // ── 运行与运维 tab：降级状态/指标 + 运维 ────────────────────────────
-  const runtime = (
+  // ── 提案 tab：curator 审阅队列 ───────────────────────────────────────
+  const proposalsTab = (
+    <Card>
+      <SectionHeader
+        title={t("skills.proposals.title")}
+        hint={`${(proposals ?? []).length}`}
+      />
+      {(proposals ?? []).length === 0 && proposals !== null && (
+        <p className="text-xs text-[var(--muted)]">{t("skills.proposals.empty")}</p>
+      )}
+      <div className="space-y-2">
+        {(proposals ?? []).map((p) => (
+          <div
+            key={p.id}
+            className="rounded-lg border border-[var(--border)] px-3 py-2 text-sm"
+          >
+            <div className="flex items-center gap-2">
+              <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-fg)]">
+                {p.proposal_kind}
+              </span>
+              <span className="min-w-0 flex-1 truncate font-medium">
+                {p.payload.name ?? p.id}
+              </span>
+              <span className="shrink-0 text-[10px] text-[var(--muted)]">
+                {p.target_id
+                  ? `${t("skills.proposals.target_update")} ${p.target_id}`
+                  : t("skills.proposals.target_new")}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              {p.payload.trigger_description}
+            </p>
+            {p.reason && (
+              <p className="mt-1 text-[11px] text-[var(--muted)]">理由：{p.reason}</p>
+            )}
+            <div className="mt-2 flex gap-2">
+              <Btn
+                variant="primary"
+                disabled={busy}
+                onClick={() => reviewProposal(p.id, "approve")}
+              >
+                {t("skills.proposals.approve")}
+              </Btn>
+              <Btn
+                variant="danger"
+                disabled={busy}
+                onClick={() => reviewProposal(p.id, "reject")}
+              >
+                {t("skills.proposals.reject")}
+              </Btn>
+            </div>
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+
+  // ── 世界 tab：本体 + 桥接（原有内容） ────────────────────────────────
+  const worldTab = (
+    <div className="space-y-4">
+      <Card>
+        <SectionHeader title="世界本体 & 技能目录" action={<Btn onClick={loadAll}>刷新</Btn>} />
+        {world && (
+          <div className="mb-2 text-xs text-[var(--muted)]">
+            objects {(world.objects ?? []).length} · active policies{" "}
+            {world.active_policies} · pending proposals{" "}
+            {world.pending_proposals} · entities {world.canonical_entities}
+          </div>
+        )}
+        {world && (world.objects ?? []).length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-1">
+            {world.objects.map((o: any) => (
+              <span
+                key={o.id}
+                className="rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] text-[var(--accent-fg)]"
+                title={o.id}
+              >
+                {o.display_name ?? o.name}
+                <span className="opacity-60"> @{o.system_id}</span>
+              </span>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      <Card>
+        <SectionHeader title="跨区桥接" />
+        <div className="mb-2 flex gap-2">
+          <input
+            className={`w-40 ${inputCls}`}
+            placeholder="target_workspace_id"
+            value={bridgeTarget}
+            onChange={(e) => setBridgeTarget(e.target.value)}
+          />
+          <Btn
+            onClick={() =>
+              run("建桥", () =>
+                api.post("/v1/bridges", {
+                  workspace_id: ws,
+                  target_workspace_id: bridgeTarget,
+                }),
+              ).then(loadAll)
+            }
+          >
+            建立（beliefs_only）
+          </Btn>
+        </div>
+        {(bridges ?? []).map((b: any) => (
+          <div
+            key={b.id}
+            className="mb-1 flex items-center gap-2 text-xs text-[var(--muted)]"
+          >
+            → {b.target_workspace_id}
+            <span className="rounded bg-[var(--hover)] px-1.5 py-0.5 text-[10px]">
+              {b.scope_filter}
+            </span>
+            <Btn
+              variant="danger"
+              onClick={() =>
+                run("拆桥", () =>
+                  api.del(
+                    `/v1/bridges?workspace_id=${encodeURIComponent(ws)}` +
+                      `&target_workspace_id=${encodeURIComponent(b.target_workspace_id)}`,
+                  ),
+                ).then(loadAll)
+              }
+            >
+              拆除
+            </Btn>
+          </div>
+        ))}
+        {(bridges ?? []).length === 0 && bridges !== null && (
+          <div className="text-xs text-[var(--muted)]">（无桥接）</div>
+        )}
+      </Card>
+    </div>
+  );
+
+  // ── 运维 tab：降级状态/指标 + 运维（原有内容） ───────────────────────
+  const opsTab = (
     <div className="space-y-4">
       <Card>
         <SectionHeader title="降级状态 & 指标" />
@@ -268,7 +839,7 @@ export default function SkillWorldPanel() {
           <Btn
             onClick={() =>
               downloadExport(false, passphrase).catch((e) =>
-                setError(String(e.message ?? e)),
+                setError(String((e as Error).message ?? e)),
               )
             }
           >
@@ -276,11 +847,20 @@ export default function SkillWorldPanel() {
           </Btn>
           <Btn
             onClick={() =>
-              downloadExport(true, "").catch((e) => setError(String(e.message ?? e)))
+              downloadExport(true, "").catch((e) => setError(String((e as Error).message ?? e)))
             }
             title="明文导出仅供本机审计"
           >
             导出（明文）
+          </Btn>
+          <Btn
+            variant="success"
+            onClick={() =>
+              run("Dry-run 巩固", () => api.post("/v1/sleep/run", { workspace_id: ws }))
+            }
+            title="睡眠巩固：结晶 + 技能录像回放晋升 + AI 晨报（admin）"
+          >
+            {t("skills.dryrun")}
           </Btn>
         </div>
         <input
@@ -297,20 +877,22 @@ export default function SkillWorldPanel() {
             value={stream}
             onChange={(e) => setStream(e.target.value)}
           />
-          <Btn variant="warn" onClick={redactPreview}>
+          <Btn
+            variant="warn"
+            onClick={() =>
+              run("擦除预览", () =>
+                api.post("/v1/redact/preview", { workspace_id: ws, stream_id: stream }),
+              ).then(setPreview)
+            }
+          >
             擦除预览
           </Btn>
           <Btn
             variant="danger"
             disabled={!stream}
             onClick={() =>
-              run(
-                "级联擦除",
-                () =>
-                  api.post("/v1/redact/commit", {
-                    workspace_id: getWs(),
-                    stream_id: stream,
-                  }),
+              run("级联擦除", () =>
+                api.post("/v1/redact/commit", { workspace_id: ws, stream_id: stream }),
               )
             }
           >
@@ -319,9 +901,6 @@ export default function SkillWorldPanel() {
         </div>
         {preview && <pre className={preCls}>{JSON.stringify(preview, null, 2)}</pre>}
         {report && <pre className={preCls}>{report}</pre>}
-        {error && (
-          <div className="text-xs text-[var(--danger-fg)]">{error}</div>
-        )}
       </Card>
     </div>
   );
@@ -330,22 +909,10 @@ export default function SkillWorldPanel() {
     <section className="space-y-4">
       <PageHeader title={t("nav.skills")} subtitle={t("skills.subtitle")} />
 
-      <Card>
-        <h2 className="text-sm font-semibold">{t("skills.intro.title")}</h2>
-        <p className="mt-1 max-w-2xl text-sm text-[var(--muted)]">
-          {t("skills.intro.desc")}
-        </p>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <Btn variant="primary" onClick={loadAll}>
-            {t("skills.load")}
-          </Btn>
-        </div>
-      </Card>
-
       {skills !== null && (
-        <NotificationStrip icon="bell" tone={reverify > 0 ? "warn" : "neutral"}>
-          {reverify > 0
-            ? t("skills.strip.reverify", { n: reverify })
+        <NotificationStrip icon="bell" tone={reverifyCount > 0 ? "warn" : "neutral"}>
+          {reverifyCount > 0
+            ? t("skills.strip.reverify", { n: reverifyCount })
             : t("skills.strip.ok")}
         </NotificationStrip>
       )}
@@ -355,18 +922,24 @@ export default function SkillWorldPanel() {
         active={tab}
         onChange={setTab}
         items={[
-          { id: "catalog", label: t("skills.tab.catalog") },
+          { id: "skills", label: t("skills.tab.skills") },
+          { id: "proposals", label: t("skills.tab.proposals") },
+          { id: "world", label: t("skills.tab.world") },
           { id: "ops", label: t("skills.tab.ops") },
         ]}
       />
 
-      {tab === "catalog" ? (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          {catalogLeft}
-          <div className="space-y-4">{runtime}</div>
+      {tab === "skills" && skillsTab}
+      {tab === "proposals" && proposalsTab}
+      {tab === "world" && worldTab}
+      {tab === "ops" && opsTab}
+
+      {error && <div className="text-xs text-[var(--danger-fg)]">{error}</div>}
+
+      {toast && (
+        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-md border border-[var(--border)] bg-[var(--panel)] px-4 py-2 text-sm shadow-lg">
+          {toast}
         </div>
-      ) : (
-        runtime
       )}
     </section>
   );

@@ -39,6 +39,16 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path.starts_with("/v1/proposals/") && path.ends_with("/approve") {
         return Some(Scope::Admin);
     }
+    if path.starts_with("/v1/proposals/") && path.ends_with("/reject") {
+        return Some(Scope::Admin);
+    }
+    // 技能目录（P8）：读只读档；创建/更新/提案/outcome/Dry-run 均 admin 档
+    if path == "/v1/skills" || path.starts_with("/v1/skills/") {
+        return match m {
+            "GET" => Some(Scope::ReadOnly),
+            _ => Some(Scope::Admin),
+        };
+    }
     // 批审中心：批量裁决仅 admin（摘要只读）
     if path == "/v1/digest/batch" {
         return Some(Scope::Admin);
@@ -87,7 +97,6 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         | ("GET", "/v1/proposals")
         | ("GET", "/v1/digest")
         | ("GET", "/v1/bridges")
-        | ("GET", "/v1/skills")
         | ("GET", "/v1/search")
         | ("GET", "/v1/fs/ls")
         | ("GET", "/v1/fs/cat")
@@ -211,6 +220,24 @@ mod tests {
         assert_eq!(min_scope_for(&Method::GET, "/v1/stats"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::GET, "/v1/activity"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::POST, "/v1/sleep/run"), Some(Scope::Admin));
+        // P8 技能目录：读只读档，治理动作 admin 档
+        assert_eq!(min_scope_for(&Method::GET, "/v1/skills"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/skills/sk_1"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/skills/proposals"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::POST, "/v1/skills"), Some(Scope::Admin));
+        assert_eq!(min_scope_for(&Method::PUT, "/v1/skills/sk_1"), Some(Scope::Admin));
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/skills/sk_1/dry-run"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/skills/proposals"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/proposals/prop_1/reject"),
+            Some(Scope::Admin)
+        );
         // P3 会话 threads：读只读档，写治理 admin 档
         assert_eq!(min_scope_for(&Method::GET, "/v1/threads"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::GET, "/v1/threads/thr_1"), Some(Scope::ReadOnly));

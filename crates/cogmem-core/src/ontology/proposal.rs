@@ -16,6 +16,8 @@ pub const PROPOSAL_KINDS: &[&str] = &[
     "policy",
     "precondition",
     "auto_rule_from_impasse",
+    // P8：curator 技能提案（创建/更新技能，批准即落目录）
+    "skill",
 ];
 
 fn now() -> String {
@@ -91,19 +93,28 @@ pub fn approve_proposal(
     workspace_id: &str,
     proposal_id: &str,
 ) -> Result<ApproveReport> {
-    let row: Option<(String, String, String)> = conn
+    let row: Option<(String, String, String, String)> = conn
         .query_row(
-            "SELECT proposal_kind, payload_json, status FROM world_proposals
+            "SELECT proposal_kind, payload_json, status, target_id FROM world_proposals
              WHERE workspace_id = ?1 AND id = ?2",
             params![workspace_id, proposal_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
-    let Some((kind, payload, status)) = row else {
+    let Some((kind, payload, status, target_id)) = row else {
         return Err(CogMemError::NotFound(format!(
             "proposal {proposal_id} not found in workspace {workspace_id}"
         )));
     };
+    // 技能提案批准幂等：已 approved 重放返回既有结果（不重复落技能）
+    if status == "approved" && kind == "skill" {
+        return Ok(ApproveReport {
+            proposal_id: proposal_id.to_string(),
+            proposal_kind: kind,
+            applied: false,
+            result: serde_json::json!({"replayed": true, "skill_id": target_id}),
+        });
+    }
     if status != "pending" {
         return Err(CogMemError::Conflict(format!(
             "proposal {proposal_id} already {status}"
@@ -116,6 +127,7 @@ pub fn approve_proposal(
         "link" => approve_link(conn, workspace_id, &payload)?,
         "entity_merge" => approve_entity_merge(conn, workspace_id, &payload)?,
         "precondition" => approve_precondition(conn, workspace_id, &payload)?,
+        "skill" => crate::store::skills::apply_skill_proposal(conn, workspace_id, proposal_id)?,
         other => {
             return Err(CogMemError::Invalid(format!(
                 "approval for kind '{other}' requires LLM-assisted rule synthesis (issue #6 follow-up); not approvable yet"

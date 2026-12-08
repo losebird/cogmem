@@ -381,6 +381,82 @@ async fn settings_llm_never_leaks_key() {
 }
 
 #[tokio::test]
+async fn settings_custom_provider_save_and_guards() {
+    let env = test_env();
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token().to_string();
+
+    // custom 缺 base_url → 400（OpenAI 兼容方言无默认根地址可回落）
+    let r = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/settings/llm",
+            Some(admin.as_str()),
+            json!({"provider": "custom", "api_key": "sk-x"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // 保存 custom（OpenAI 兼容）凭据：label 仅展示，模型名透传
+    let r = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/settings/llm",
+            Some(admin.as_str()),
+            json!({"provider": "custom", "api_key": "sk-custom-secret",
+                   "base_url": "https://gw.example.com/v1", "label": "内部网关",
+                   "reflex_model": "light-m", "synthesis_model": "strong-m"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/settings/llm", Some(admin.as_str())))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["configured"].as_bool().unwrap(), true);
+    assert_eq!(v["provider"].as_str().unwrap(), "custom");
+    assert_eq!(v["label"].as_str().unwrap(), "内部网关");
+    assert_eq!(v["base_url_set"].as_bool().unwrap(), true);
+    assert!(!v.to_string().contains("sk-custom-secret"), "key must never leak");
+
+    // validate 指向拒端口 → ok:false 快速失败；响应绝不含 key
+    let r = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/settings/llm/validate",
+            Some(admin.as_str()),
+            json!({"provider": "custom", "api_key": "sk-custom-secret",
+                   "base_url": "http://127.0.0.1:9/v1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["ok"].as_bool().unwrap(), false);
+    assert!(!v.to_string().contains("sk-custom-secret"), "key must never leak");
+
+    // models 指向拒端口 → 400 错误信息（UI 回落手输模型名）
+    let r = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/settings/llm/models",
+            Some(admin.as_str()),
+            json!({"provider": "custom", "api_key": "sk-custom-secret",
+                   "base_url": "http://127.0.0.1:9/v1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+#[tokio::test]
 async fn onboarding_and_diagnostics() {
     let env = test_env();
     let app = router(env.state.clone());

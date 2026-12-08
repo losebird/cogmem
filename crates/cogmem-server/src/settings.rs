@@ -59,6 +59,7 @@ async fn get_llm_settings(State(state): State<AppState>) -> Response {
         Some(c) => json!({
             "configured": true,
             "provider": c.provider,
+            "label": c.label,
             "reflex_model": c.reflex_model,
             "synthesis_model": c.synthesis_model,
             "base_url_set": c.base_url.as_deref().unwrap_or("").trim().chars().count() > 0,
@@ -83,6 +84,9 @@ struct LlmBody {
     bearer_auth: bool,
     #[serde(default)]
     rerank: bool,
+    /// custom 服务商显示名（仅展示，不参与路由）
+    #[serde(default)]
+    label: Option<String>,
 }
 
 impl LlmBody {
@@ -101,6 +105,7 @@ impl LlmBody {
             rerank: self.rerank,
             base_url: self.base_url.clone(),
             bearer_auth: self.bearer_auth,
+            label: self.label.clone(),
         };
         c.validated()?;
         // 离线构造复验（provider 方言支持面）

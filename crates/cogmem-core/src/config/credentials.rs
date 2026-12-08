@@ -15,7 +15,8 @@ pub const DEFAULT_SYNTHESIS_MODEL: &str = "deepseek-v4-pro";
 
 #[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Credentials {
-    /// "deepseek"（OpenAI 兼容方言）或 "anthropic"（Messages 方言），均为 rig-core 一等公民。
+    /// "deepseek"（OpenAI 兼容方言）或 "anthropic"（Messages 方言），均为 rig-core 一等公民；
+    /// "custom" = 用户自建 OpenAI 兼容网关（base_url 必填）。
     pub provider: String,
     /// API key：内存中 ZeroizeOnDrop 清零，绝不落日志/导出。
     pub api_key: String,
@@ -32,6 +33,9 @@ pub struct Credentials {
     /// anthropic 专用：`Authorization: Bearer` 认证（AUTH_TOKEN 型网关）而非 `x-api-key`。
     #[serde(default)]
     pub bearer_auth: bool,
+    /// 显示名（custom 服务商自由填写，如「内部网关」）；仅展示用，不参与路由。
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 impl Credentials {
@@ -60,11 +64,26 @@ impl Credentials {
 
     /// 校验并给出可读错误（provider 支持面）。
     pub fn validated(&self) -> Result<&Self> {
-        if self.provider != "deepseek" && self.provider != "anthropic" {
-            return Err(CogMemError::Invalid(format!(
-                "unsupported llm provider: {} (deepseek | anthropic)",
-                self.provider
-            )));
+        match self.provider.as_str() {
+            "deepseek" | "anthropic" => {}
+            "custom" => {
+                // OpenAI 兼容方言无默认根地址可回落：base_url 必填
+                let has_base = self
+                    .base_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty());
+                if !has_base {
+                    return Err(CogMemError::Invalid(
+                        "custom provider requires base_url (OpenAI-compatible API root)"
+                            .into(),
+                    ));
+                }
+            }
+            other => {
+                return Err(CogMemError::Invalid(format!(
+                    "unsupported llm provider: {other} (deepseek | anthropic | custom)"
+                )));
+            }
         }
         if self.api_key.trim().is_empty() {
             return Err(CogMemError::Invalid("empty api_key".into()));
@@ -86,6 +105,7 @@ mod tests {
             rerank: false,
             base_url: None,
             bearer_auth: false,
+            label: None,
         }
     }
 
@@ -123,5 +143,39 @@ mod tests {
         c.provider = "deepseek".into();
         c.api_key = "  ".into();
         assert!(c.validated().is_err());
+    }
+
+    #[test]
+    fn validation_custom_requires_base_url() {
+        let mut c = sample();
+        c.provider = "custom".into();
+        // 无 base_url / 空白 base_url 均拒
+        assert!(c.validated().is_err());
+        c.base_url = Some("  ".into());
+        assert!(c.validated().is_err());
+        c.base_url = Some("https://gw.example.com/v1".into());
+        assert!(c.validated().is_ok());
+    }
+
+    #[test]
+    fn label_roundtrips_and_old_files_still_load() {
+        let dir = std::env::temp_dir().join(format!("cogmem-creds-label-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = sample();
+        c.provider = "custom".into();
+        c.base_url = Some("https://gw.example.com/v1".into());
+        c.label = Some("内部网关".into());
+        c.save(&dir).unwrap();
+        let loaded = Credentials::load(&dir).expect("load");
+        assert_eq!(loaded.label.as_deref(), Some("内部网关"));
+        // 无 label 字段的旧凭据文件仍可解析（serde default）
+        std::fs::write(
+            Credentials::path(&dir),
+            r#"{"provider":"deepseek","api_key":"k","reflex_model":"a","synthesis_model":"b","rerank":false}"#,
+        )
+        .unwrap();
+        let old = Credentials::load(&dir).expect("load old");
+        assert_eq!(old.label, None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

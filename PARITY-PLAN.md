@@ -51,7 +51,7 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
   - [x] unit：runtime.json 解析与端口探测测试（`cargo test -p cogmem-desktop` 2 passed，父会话复跑）
   - [x] live：P0-desktop.png / P0-desktop-spawn.png 读回确认；attach 与 spawn 两条路径均起窗加载 /ui；级联停 ≤1s 且只杀自spawn侧车
   - [x] perf：attach 155–247ms、release spawn 468ms，< 500ms 门禁 PASS；trunk 基线即「无壳直接起 daemon」不适用，改用门禁本身
-- 已知缺口（记录不阻塞）：daemon 起不来时无用户态错误对话框（仅 stderr+exit 1）；级联停为硬 kill，优雅退出延后；debug 构建 cogmem.exe ~60s hawdb-checkpoint 栈溢出为存量 bug（根因：hawdb 0.44 自动 checkpoint 线程默认 1MB 栈 + 默认配置开 BackgroundMaintenance），修复在途：显式关 capability + 自驱 16MB 栈 checkpoint 线程
+- 已知缺口（记录不阻塞）：daemon 起不来时无用户态错误对话框（仅 stderr+exit 1）；级联停为硬 kill，优雅退出延后；debug 构建 cogmem.exe ~60s hawdb-checkpoint 栈溢出已修（commit：关 BackgroundMaintenance capability + 自驱 16MB 栈 checkpoint 线程 + Drop join）；遗留缺口：Drop join 仅代码审查验证、持久库 open+drop 路径无测试、checkpoint 期间写者阻塞于 mutex
 - 状态：已 commit（apps/、Cargo.toml、Cargo.lock、scripts/build-desktop.sh）
 
 ### P1 应用壳与设计系统
@@ -85,10 +85,11 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 变更：全部/活跃/已归档 tab、搜索、筛选排序、批量移动/删除（先 preview 再执行）、静音、详情抽屉
 - 结果：seed 数据下记忆可浏览可批量操作
 - 验证：
-  - [ ] unit：bulk preview/commit 幂等测试（`409` 刷新）
-  - [ ] live：seed 50 条记忆走完整批量流程
-  - [ ] perf：`search_fast_p95_ms` < 100ms @ 10k 记忆；先测 trunk 基线
-- 评审门控：是
+  - [x] unit：`cargo test -p cogmem-server` 30+7 绿（worktree 复跑）：401/403、过滤器、preview 缺标、move commit、replay 幂等、409 stale revision、delete
+  - [x] live：P2-list/filters/bulk-preview/inspector/chips 五张读回；公司级锁徽章与侧栏 digest 徽标可见
+  - [x] perf：memories list p95 37ms @ 10k 行（n=60，max 65ms），< 100ms PASS
+- 评审门控：是——操作者已口头合并（2026-12-08）；合并 commit a9274e6；分支即 GitHub PR #10
+- 遗留：逐记忆公司锁待 context-pack 暴露 scope_tier（core 归 P3 并发期后补）；bulk move 语义=active↔archived，delete 为软删
 
 ### P3 会话 threads 模型与导入
 **Why**：Nowledge 的 watcher+导入是其数据入口；CogMem 只有 observe()，没有会话资产。
@@ -166,7 +167,7 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 **Why**：Nowledge 的首启向导与恢复 UX 是其工程成熟度体现；CogMem 的 rebuild/restore/降级状态需要用户面。
 - 依赖：P1
 - 文件：`packages/ui-kit/**`、`crates/cogmem-server`（settings/labs/diagnostics REST）
-- 变更：首启向导、服务商配置（验证/取模型）、实验室开关隔离、存储诊断与恢复入口、首页 feed/活动日历/简报
+- 变更：首启向导、服务商配置（验证/取模型）、实验室开关隔离、存储诊断与恢复入口、首页 feed/活动日历/简报、**红线规则实时试跑器**（precheck 零 LLM 试跑面）、**制度文档替代链列表**（active/superseded + 已提取红线数 + 自动屏蔽说明）
 - 结果：全新 profile 走完 onboarding 进入主界面
 - 验证：
   - [ ] unit：labs 开关隔离测试（实验功能不污染默认面）
@@ -188,7 +189,7 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 
-- P2：悬停浮现行操作；导航 digest 徽标；低风险批量批准 + 类型过滤 pills；右侧常驻检查器 vs 详情抽屉二选一；**红线规则实时试跑器**（precheck 零 LLM 试跑面）；**制度文档替代链列表**（active/superseded + 已提取红线数 + 自动屏蔽说明）；ContextChips 公司级锁图标 + 逐 chip 跳过/静音
+- P2：悬停浮现行操作；导航 digest 徽标；低风险批量批准 + 类型过滤 pills；右侧常驻检查器 vs 详情抽屉二选一；ContextChips 公司级锁图标 + 逐 chip 跳过/静音（红线试跑器与替代链移至 P9）
 - P3：线程行**结果 chips**（僵局求证次数/已验证技能/结晶贡献/偏好提取）+ 接入端过滤 + 增量扫描按钮
 - P5：图谱**社区椭圆底色 + 节点类型着色 + 悬停高亮**；子 tab：社区图谱/业务对象词表/跨系统实体消歧；重算社区聚类与同步连接器结构动作
 - P3：文档摄取后 feed  prepend 一条的模式

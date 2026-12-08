@@ -138,14 +138,19 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
         body.push_str(&format!("Crystallized from {} memories.\n", sources.len()));
         if !sources.is_empty() {
             body.push_str("\n## Source memories\n");
+            let mut raws = Vec::new();
             for m in sources.iter().take(MAX_MEMBERS) {
-                body.push_str(&format!(
-                    "- ({}) [{}] {}\n",
-                    day(&m.created_at),
-                    m.unit_type,
-                    m.gist
-                ));
+                match mem_form(m) {
+                    MemForm::Prose(b) => body.push_str(&format!(
+                        "- ({}) [{}] {}\n",
+                        day(&m.created_at),
+                        m.unit_type,
+                        b
+                    )),
+                    MemForm::Raw(r) => raws.push(r),
+                }
             }
+            push_raw_sources(&mut body, &raws);
         }
         topics.push(Topic {
             slug: format!("crystal:{}", c.id),
@@ -171,13 +176,17 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
             derived.len()
         ));
         body.push_str("\n## Memories\n");
+        let mut raws = Vec::new();
         for m in members.iter().take(MAX_MEMBERS) {
-            body.push_str(&format!(
-                "- ({}) [{}] {}\n",
-                day(&m.created_at),
-                m.unit_type,
-                m.gist
-            ));
+            match mem_form(m) {
+                MemForm::Prose(b) => body.push_str(&format!(
+                    "- ({}) [{}] {}\n",
+                    day(&m.created_at),
+                    m.unit_type,
+                    b
+                )),
+                MemForm::Raw(r) => raws.push(r),
+            }
         }
         if members.len() > MAX_MEMBERS {
             body.push_str(&format!(
@@ -185,6 +194,7 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
                 members.len()
             ));
         }
+        push_raw_sources(&mut body, &raws);
         if !derived.is_empty() {
             body.push_str("\n## Crystals\n");
             for cid in &derived {
@@ -209,12 +219,17 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
         let mut body = format!("# Community {cid}\n\n");
         body.push_str(&format!("{} members.\n", members.len()));
         body.push_str("\n## Members\n");
+        let mut raws = Vec::new();
         for (imp, m) in members.iter().take(MAX_MEMBERS) {
-            body.push_str(&format!(
-                "- (importance {imp:.2}) [{}] {}\n",
-                m.unit_type, m.gist
-            ));
+            match mem_form(m) {
+                MemForm::Prose(b) => body.push_str(&format!(
+                    "- (importance {imp:.2}) [{}] {}\n",
+                    m.unit_type, b
+                )),
+                MemForm::Raw(r) => raws.push(r),
+            }
         }
+        push_raw_sources(&mut body, &raws);
         topics.push(Topic {
             slug: format!("community:{cid}"),
             kind: "community",
@@ -263,6 +278,170 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
 
 fn day(created_at: &str) -> &str {
     created_at.get(..10).unwrap_or(created_at)
+}
+
+// ── 可读性净化（ISSUE 6）：机器形态内容不得原样进入 Markdown 正文 ────────
+//
+// 记忆 gist 可能是工具 stdout JSON 转储或带字面 \n 转义的编码文本。
+// 直接拼进主题页会把「乱码」糊满正文。这里做确定性净化（零 LLM、无随机）：
+// 人形态 → 原样；机器形态 → 先尝试捞人话，捞不出 → 围栏代码块，绝不 inline。
+
+/// 记忆 gist 进入正文的形态：人话（可作 bullet）或原始转储（只进围栏块）。
+enum MemForm {
+    Prose(String),
+    Raw(String),
+}
+
+/// 机器形态判定：JSON 对象/数组、stdout 转储，或含字面转义序列（\n \t \r \uXXXX）
+/// 或前缀后内嵌 JSON 对象（如「学习: {"tool":…}」）的文本。
+fn is_machine_shaped(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('{') || t.starts_with('[') {
+        return true;
+    }
+    if t.contains("\\n") || t.contains("\\t") || t.contains("\\r") || has_unicode_escape(t) {
+        return true;
+    }
+    if let Some(i) = t.find('{') {
+        if t[i + 1..].trim_start().starts_with('"') {
+            return true;
+        }
+    }
+    false
+}
+
+/// 是否含 `\uXXXX`（4 位十六进制）转义。
+fn has_unicode_escape(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(5)).any(|i| {
+        b[i] == b'\\'
+            && b[i + 1] == b'u'
+            && b[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit())
+    })
+}
+
+/// 解码 JSON 转义序列（\n \t \r \" \\ \uXXXX）为真实字符；未知转义原样保留。
+fn decode_escapes(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' || i + 1 >= chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        match chars[i + 1] {
+            'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            't' => {
+                out.push('\t');
+                i += 2;
+            }
+            'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            '"' => {
+                out.push('"');
+                i += 2;
+            }
+            '\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            'u' if i + 5 < chars.len() => {
+                let hex: String = chars[i + 2..i + 6].iter().collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(c) => {
+                        out.push(c);
+                        i += 6;
+                    }
+                    None => {
+                        out.push('\\');
+                        out.push('u');
+                        i += 2;
+                    }
+                }
+            }
+            _ => {
+                out.push('\\');
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+        }
+    }
+    out
+}
+
+/// 全部空白折叠为单空格并去首尾（bullet 必须单行）。
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 按字符数截断（CJK 安全），截断处加省略号。
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max).collect();
+    t.push('…');
+    t
+}
+
+/// 从机器形态内容里捞人话：
+/// 1) 可解析 JSON → 取文本字段（与 derive_gist 同键集）；
+/// 2) 否则解码转义 → 折叠单行；仍是机器形态则放弃（调用方转围栏块）。
+fn salvage_preview(machine: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(machine.trim()) {
+        for key in ["query", "q", "task", "message", "text", "summary", "content"] {
+            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                let s = collapse_ws(s.trim());
+                if !s.is_empty() && !is_machine_shaped(&s) {
+                    return Some(truncate_chars(&s, 160));
+                }
+            }
+        }
+    }
+    let flat = collapse_ws(&decode_escapes(machine));
+    if flat.is_empty() || is_machine_shaped(&flat) {
+        None
+    } else {
+        Some(truncate_chars(&flat, 160))
+    }
+}
+
+/// 单条记忆 → 正文形态。人形态原样；机器形态可捞则捞；捞不出 → Raw（围栏块）。
+fn mem_form(m: &MemRef) -> MemForm {
+    let t = m.gist.trim();
+    if t.is_empty() {
+        return MemForm::Prose(String::new());
+    }
+    if !is_machine_shaped(t) {
+        return MemForm::Prose(collapse_ws(t));
+    }
+    match salvage_preview(t) {
+        Some(p) => MemForm::Prose(p),
+        None => MemForm::Raw(truncate_chars(&decode_escapes(t), 400)),
+    }
+}
+
+/// 捞不出的机器形态内容集中进围栏块小节（绝不 inline 进 prose）。
+fn push_raw_sources(body: &mut String, raws: &[String]) {
+    if raws.is_empty() {
+        return;
+    }
+    body.push_str("\n## Raw sources\n");
+    for r in raws {
+        body.push_str("\n```\n");
+        body.push_str(r);
+        body.push_str("\n```\n");
+    }
 }
 
 struct ObjRef {
@@ -533,6 +712,100 @@ mod tests {
         let before = snap(&conn);
         generate(&mut conn, "ws").unwrap();
         assert_eq!(before, snap(&conn));
+    }
+
+    /// ISSUE 6：机器形态来源（JSON 转储 / 字面 \n 转义）不得以原样进入正文 prose：
+    /// 无字面转义序列、bullet 里无裸 JSON 花括号；可捞的人话进 bullet，
+    /// 捞不出的进 Raw sources 围栏块；人形态记忆原样保留。
+    #[test]
+    fn machine_shaped_sources_never_land_in_prose() {
+        let mut conn = conn_with_schema();
+        // JSON 对象转储（无文本人话字段）→ 捞不出 → 围栏块
+        insert_mem(
+            &conn,
+            "mj1",
+            "fact",
+            r#"{"tool":"Bash","exit_code":0,"stdout":"ok\n"}"#,
+            json!(["proj"]),
+        );
+        // 字面 \n 转义但内容是人话 → 可捞 → bullet
+        insert_mem(
+            &conn,
+            "mj2",
+            "learning",
+            "构建完成\\n测试通过",
+            json!(["proj"]),
+        );
+        // JSON 带人话文本字段 → bullet 取字段值
+        insert_mem(
+            &conn,
+            "mj3",
+            "fact",
+            r#"{"query":"SQLite WAL 的并发写策略是什么"}"#,
+            json!(["proj"]),
+        );
+        // 人形态 → 原样
+        insert_mem(
+            &conn,
+            "mh1",
+            "fact",
+            "SQLite WAL gives concurrency",
+            json!(["proj"]),
+        );
+
+        generate(&mut conn, "ws").unwrap();
+        let body: String = conn
+            .query_row(
+                "SELECT body_md FROM wiki_topics WHERE workspace_id='ws' AND slug='label:proj'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // 1) 全文无字面转义序列
+        assert!(!body.contains("\\n"), "literal \\n escaped into body");
+        assert!(!body.contains("\\t"), "literal \\t escaped into body");
+        // 2) prose bullet 无裸 JSON 花括号
+        for ln in body.lines().filter(|l| l.starts_with("- ")) {
+            assert!(!ln.contains('{'), "raw JSON brace in bullet: {ln}");
+        }
+        // 3) 人形态原样保留
+        assert!(body.contains("SQLite WAL gives concurrency"));
+        // 4) 可捞内容进 bullet
+        assert!(body.contains("构建完成 测试通过"));
+        assert!(body.contains("SQLite WAL 的并发写策略是什么"));
+        // 5) 捞不出的进围栏块（解码后含真实换行，非字面 \n）
+        assert!(body.contains("## Raw sources"));
+        assert!(body.contains("```"));
+    }
+
+    #[test]
+    fn sanitizer_helpers_behavior() {
+        // 机器形态判定
+        assert!(is_machine_shaped(r#"{"a":1}"#));
+        assert!(is_machine_shaped("[1,2,3]"));
+        assert!(is_machine_shaped("学习: \"构建\\n测试\""));
+        assert!(is_machine_shaped(r#"学习: {"tool":"Bash"}"#));
+        assert!(is_machine_shaped("\\u4e2d\\u6587"));
+        assert!(!is_machine_shaped("SQLite WAL gives concurrency"));
+        assert!(!is_machine_shaped("C:\\Users\\op\\Desktop\\proj"));
+        assert!(!is_machine_shaped(""));
+        // 转义解码
+        assert_eq!(decode_escapes("a\\nb"), "a\nb");
+        assert_eq!(decode_escapes("\\u4e2d\\u6587"), "中文");
+        assert_eq!(decode_escapes("a\\\\nb"), "a\\nb");
+        // 捞人话：JSON 文本字段优先；纯结构转储放弃
+        assert_eq!(
+            salvage_preview(r#"{"query":"how to fix"}"#).as_deref(),
+            Some("how to fix")
+        );
+        assert_eq!(salvage_preview(r#"{"exit_code":0,"stdout":"ok\n"}"#), None);
+        assert_eq!(
+            salvage_preview("报错: \"磁盘已满\\n清理失败\"").as_deref(),
+            Some("报错: \"磁盘已满 清理失败\"")
+        );
+        // 截断按字符（CJK 安全）
+        assert_eq!(truncate_chars("中文中文", 2), "中文…");
     }
 
     #[test]

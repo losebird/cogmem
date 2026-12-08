@@ -489,6 +489,8 @@ export const zh = {
   "graph.zoom.fit": "适配视图",
   "graph.zoom.fit.short": "适配",
   "graph.hint": "滚轮缩放 · 拖拽平移 · 点击节点或边查看详情 · 双击复位",
+  /* ── FX 可读性修复追加块（ISSUE 4/6；并发合并：新键只加在本块内） ── */
+  "home.feed.raw": "原始内容",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -991,4 +993,6 @@ export const en: Record<MsgKey, string> = {
   "graph.zoom.fit": "Fit view",
   "graph.zoom.fit.short": "Fit",
   "graph.hint": "Scroll to zoom · drag to pan · click a node or edge · double-click to reset",
+  /* ── FX readability fix append block (ISSUE 4/6; concurrent-merge safe) ── */
+  "home.feed.raw": "Raw content",
 };

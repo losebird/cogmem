@@ -47,46 +47,67 @@ const KIND_KEY: Record<string, MsgKey> = {
   object: "wiki.kind.object",
 };
 
-/** 极简 Markdown 渲染：只覆盖生成器会产出的语法（# / ## / - 列表）。
-   React 默认转义文本，无注入面。 */
+/** 极简 Markdown 渲染：只覆盖生成器会产出的语法（# / ## / - 列表 / ``` 围栏块）。
+   React 默认转义文本，无注入面；围栏块内的原始转储按代码呈现，不混入 prose。 */
 function Md({ text }: { text: string }): ReactElement {
-  return (
-    <div className="space-y-0.5 text-sm leading-6">
-      {text.split("\n").map((ln, i) => {
-        if (ln.startsWith("## ")) {
-          return (
-            <h4
-              key={i}
-              className="mt-3 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]"
-            >
-              {ln.slice(3)}
-            </h4>
-          );
-        }
-        if (ln.startsWith("# ")) {
-          return (
-            <h3 key={i} className="text-base font-semibold">
-              {ln.slice(2)}
-            </h3>
-          );
-        }
-        if (ln.startsWith("- ")) {
-          return (
-            <div key={i} className="flex gap-2 pl-1 text-[var(--fg)]/90">
-              <span className="text-[var(--muted)]">•</span>
-              <span className="min-w-0">{ln.slice(2)}</span>
-            </div>
-          );
-        }
-        if (ln.trim() === "") return <div key={i} className="h-1.5" />;
-        return (
-          <p key={i} className="text-[var(--fg)]/90">
-            {ln}
-          </p>
-        );
-      })}
-    </div>
-  );
+  const lines = text.split("\n");
+  const out: ReactElement[] = [];
+  let i = 0;
+  let k = 0;
+  while (i < lines.length) {
+    const ln = lines[i];
+    if (ln.trimStart().startsWith("```")) {
+      const code: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      i += 1; // 跳过收尾围栏（或文本结尾）
+      out.push(
+        <pre
+          key={k++}
+          className="my-1 overflow-x-auto whitespace-pre rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2 font-mono text-xs leading-5 text-[var(--fg)]/90"
+        >
+          {code.join("\n")}
+        </pre>,
+      );
+      continue;
+    }
+    if (ln.startsWith("## ")) {
+      out.push(
+        <h4
+          key={k++}
+          className="mt-3 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]"
+        >
+          {ln.slice(3)}
+        </h4>,
+      );
+    } else if (ln.startsWith("# ")) {
+      out.push(
+        <h3 key={k++} className="text-base font-semibold">
+          {ln.slice(2)}
+        </h3>,
+      );
+    } else if (ln.startsWith("- ")) {
+      out.push(
+        <div key={k++} className="flex gap-2 pl-1 text-[var(--fg)]/90">
+          <span className="text-[var(--muted)]">•</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{ln.slice(2)}</span>
+        </div>,
+      );
+    } else if (ln.trim() === "") {
+      out.push(<div key={k++} className="h-1.5" />);
+    } else {
+      out.push(
+        <p key={k++} className="text-[var(--fg)]/90 [overflow-wrap:anywhere]">
+          {ln}
+        </p>,
+      );
+    }
+    i += 1;
+  }
+  return <div className="space-y-0.5 text-sm leading-6">{out}</div>;
 }
 
 export default function WikiView(): ReactElement {

@@ -1,4 +1,5 @@
-import type { ComponentProps, ReactElement } from "react";
+import { useEffect, useState, type ComponentProps, type ReactElement } from "react";
+import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { NAV_GROUPS, type ViewId } from "./nav";
 import { Icon, type IconName } from "./icons";
@@ -16,7 +17,27 @@ export function Sidebar({
 }): ReactElement {
   const { t } = useI18n();
 
-  const item = (id: ViewId, icon: IconName, label: string) => (
+  // 借鉴清单：导航 digest 徽标（待审提案 + 裁决 + 待重验技能）
+  const [pending, setPending] = useState(0);
+  useEffect(() => {
+    let live = true;
+    api
+      .get(`/v1/digest?workspace_id=${encodeURIComponent(getWs())}`)
+      .then((d: any) =>
+        live &&
+        setPending(
+          (d?.pending_proposals?.length ?? 0) +
+            (d?.pending_interventions ?? 0) +
+            (d?.skills_needs_reverify ?? 0),
+        ),
+      )
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const item = (id: ViewId, icon: IconName, label: string, badge?: number) => (
     <button
       title={label}
       onClick={() => onNavigate(id)}
@@ -30,6 +51,11 @@ export function Sidebar({
     >
       <Icon name={icon} />
       {!rail && <span className="truncate">{label}</span>}
+      {!rail && badge !== undefined && badge > 0 && (
+        <span className="ml-auto rounded-full bg-[var(--accent)] px-1.5 text-[10px] font-medium text-white">
+          {badge > 99 ? "99+" : badge}
+        </span>
+      )}
     </button>
   );
 
@@ -91,7 +117,9 @@ export function Sidebar({
             </div>
           )}
           <div className="flex flex-col gap-0.5">
-            {g.entries.map((e) => item(e.id, e.icon, t(e.labelKey)))}
+            {g.entries.map((e) =>
+              item(e.id, e.icon, t(e.labelKey), e.id === "digest" ? pending : undefined),
+            )}
           </div>
         </div>
       ))}

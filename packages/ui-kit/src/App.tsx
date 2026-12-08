@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, getWs } from "./api";
 import ContextChips from "./components/ContextChips";
+import MemoriesView from "./components/MemoriesView";
 import ImpasseCard from "./components/ImpasseCard";
 import ActionAdvicesBanner from "./components/ActionAdvicesBanner";
 import DigestReviewPanel from "./components/DigestReviewPanel";
@@ -167,6 +168,8 @@ function Shell({
         return (
           <Home onNavigate={go} onOpenSearch={() => setPaletteOpen(true)} />
         );
+      case "memories":
+        return <MemoriesView />;
       case "context":
         return <ContextChips />;
       case "skills":

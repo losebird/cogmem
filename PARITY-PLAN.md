@@ -125,11 +125,11 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 结果：seed 图渲染节点簇，检查器可读边
 - 验证：
   - [x] unit：community detect 纯函数测试（clique/isolated/chain、重要度单调归一、recompute 幂等；另加 REST 黄金测试：401/403 能力分级、重算→总览→社区→详情、空子 tab、同步触发器）
-  - [ ] live：seed 10k 节点渲染 + 点击检查器
-  - [ ] perf：图查询 p95 < 200ms @ 10k 节点；先测 trunk 基线
+  - [ ] live：seed 10k 节点渲染 + 点击检查器（REST 活体已过：隔离 --home daemon 上 overview/communities/node-detail/objects/entities 全 200、重算 3 社区×7、401/403 由黄金测试证明；**浏览器内 10k 渲染未证**——Playwright chromium 下载卡死，代理停手时未完成）
+  - [x] perf：overview p95 166.7ms @ 10k 节点（n=60，p50 145.5，max 181.9，35,417 边，4.7MB 载荷），门槛 <200ms；trunk 基线 N/A（trunk 无图端点，同 P3 先例）。余量 ~17%，瓶颈在载荷序列化/传输而非检测作业（离线），节点数增长时优先 revisited
 - 评审门控：否
 - 合并：45b84aa（2026-12-08）。实现走 SQLite 真相源 + `graph_node_stats` 派生表（重算作业经写者 Actor，全量 DELETE+INSERT 幂等）；图口径与 HawDB 投影一致（active/draft 非静音节点 + lineage/evolves 边）；社区检测为确定性标签传播，重要度为度中心性归一 [0.1,1.0]。迁移 004_graph_stats 避让 003_distill。REST 面：overview/communities/node/{id}/objects/entities + recompute（admin）/sync-connectors（read_only 聚合）。UI：2D canvas（社区质心+黄金角螺旋布局、类型着色、悬停邻接高亮、选中 dim focus/context）、节点/边检查器、子 tab 词表与消歧、重算/同步动作。
-- 遗留：live 10k 渲染与 perf p95 未跑（并入 P4 perf 盒一起做）；3D 图谱留 P5b；sync-connectors 仅刷新结构清单计数（CogMem 连接器为推送式，无拉取通道）
+- 遗留：浏览器内 10k 渲染+检查器点击未证（perf 盒已过，见上）；3D 图谱留 P5b；sync-connectors 仅刷新结构清单计数（CogMem 连接器为推送式，无拉取通道）；代理 scratch 目录 E:/Download/p5-verify、p5-perf、p5-live 与 worktree 内未跟踪 .p5-dist 待清理
 
 ### P6 Wiki 生成与知识树
 **Why**：Nowledge 把图整理成主题页；CogMem 的 crystals/ontology 可直接喂给同一生成器。

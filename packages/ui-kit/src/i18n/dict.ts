@@ -480,6 +480,8 @@ export const zh = {
   "wiki.tree.count": "{n} 条",
   "wiki.tree.members": "{n} 条记忆",
   "wiki.tree.empty": "该集合暂无记忆",
+  /* ── FX 可读性修复追加块（ISSUE 4/6；并发合并：新键只加在本块内） ── */
+  "home.feed.raw": "原始内容",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -973,4 +975,6 @@ export const en: Record<MsgKey, string> = {
   "wiki.tree.count": "{n} items",
   "wiki.tree.members": "{n} memories",
   "wiki.tree.empty": "No memories in this collection",
+  /* ── FX readability fix append block (ISSUE 4/6; concurrent-merge safe) ── */
+  "home.feed.raw": "Raw content",
 };

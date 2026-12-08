@@ -19,6 +19,24 @@ interface ActivityDay {
 /** 与服务端 /v1/activity 的 13 周窗口一致。 */
 const CAL_DAYS = 91;
 
+/** 机器形态内容判定（ISSUE 4，仅呈现层，不改存储数据）：JSON 对象/数组、
+   stdout 转储，或含字面转义序列（\n \t \r \uXXXX）/前缀后内嵌 JSON 的文本。
+   与 wiki 生成器的净化口径一致。 */
+function isMachineShaped(s: string): boolean {
+  const t = s.trim();
+  if (!t) return false;
+  if (/^[[{]/.test(t)) return true;
+  if (/\\[nrt]|\\u[0-9a-fA-F]{4}/.test(t)) return true;
+  if (/\{\s*"/.test(t)) return true;
+  return false;
+}
+
+/** 折叠态一行预览：空白折叠 + 截断。 */
+function previewOf(s: string, max = 72): string {
+  const flat = s.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
 /** 首页（P1b 对齐参考结构）：大标题 → 统计磁贴+活动日历 → 通知行 →
    时间线 tab+搜索 → 底部提问条（P7 起启用，跳转对话助手）。 */
 export function Home({
@@ -168,18 +186,46 @@ export function Home({
                 <p className="text-sm text-[var(--muted)]">{t("home.feed.empty")}</p>
               </Card>
             )}
-            {extras.feed.map((f: any, idx: number) => (
-              <div
-                key={`${f.id}-${idx}`}
-                className="rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
-              >
-                <span className="mr-2 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs text-[var(--accent-fg)]">
-                  {f.kind === "memory" ? t("home.feed.memory") : t("home.feed.event")}
-                </span>
-                <span className="text-[var(--fg)]/90">{f.title}</span>
-                <span className="ml-2 text-xs text-[var(--muted)]">{f.at?.slice(0, 10)}</span>
-              </div>
-            ))}
+            {extras.feed.map((f: any, idx: number) => {
+              // ISSUE 4：徽章+时间固定一行；正文绝不溢出（anywhere + 钳制）；
+              // 机器形态内容收进「原始内容」折叠披露，人话 gist 正常呈现。
+              const title: string = String(f.title ?? "");
+              const machine = isMachineShaped(title);
+              return (
+                <div
+                  key={`${f.id}-${idx}`}
+                  className="rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs text-[var(--accent-fg)]">
+                      {f.kind === "memory" ? t("home.feed.memory") : t("home.feed.event")}
+                    </span>
+                    <span className="ml-auto shrink-0 text-xs text-[var(--muted)]">
+                      {f.at?.slice(0, 10)}
+                    </span>
+                  </div>
+                  {machine ? (
+                    <details className="group mt-1.5">
+                      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs text-[var(--muted)] [&::-webkit-details-marker]:hidden">
+                        <span className="shrink-0 group-open:hidden">▸</span>
+                        <span className="hidden shrink-0 group-open:inline">▾</span>
+                        <span className="shrink-0 rounded border border-[var(--border)] px-1 py-px">
+                          {t("home.feed.raw")}
+                        </span>
+                        <span className="min-w-0 truncate">{previewOf(title)}</span>
+                      </summary>
+                      <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2 font-mono text-xs leading-5 text-[var(--fg)]/90">
+                        {title}
+                      </pre>
+                    </details>
+                  ) : (
+                    <p className="mt-1 line-clamp-4 [overflow-wrap:anywhere] text-[var(--fg)]/90">
+                      {title}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

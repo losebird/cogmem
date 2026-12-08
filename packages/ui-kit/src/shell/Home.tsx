@@ -33,6 +33,8 @@ export function Home({
   const [days, setDays] = useState<ActivityDay[] | null>(null);
   const [digest, setDigest] = useState<any>(null);
   const [tab, setTab] = useState("all");
+  // P9 追加：首页追加（labs 隔离；后端开关未开时 feed/briefing 为 null）
+  const [extras, setExtras] = useState<any>(null);
 
   useEffect(() => {
     let live = true;
@@ -49,6 +51,10 @@ export function Home({
     api
       .get(`/v1/digest?workspace_id=${ws}`)
       .then((d) => live && setDigest(d))
+      .catch(() => {});
+    api
+      .get(`/v1/home-extras?workspace_id=${ws}`)
+      .then((e) => live && setExtras(e))
       .catch(() => {});
     return () => {
       live = false;
@@ -137,6 +143,42 @@ export function Home({
           ? t("home.notif.summary", { p, i, s })
           : t("home.notif.empty")}
       </NotificationStrip>
+
+      {/* P9 追加：labs 隔离的首页追加（briefing + feed 阅读列；开关未开不渲染） */}
+      {extras?.briefing ? (
+        <Card className="flex flex-col gap-2">
+          <div className="text-sm font-semibold">{t("home.briefing.title")}</div>
+          <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">{extras.briefing}</p>
+        </Card>
+      ) : extras?.briefing === "" ? (
+        <Card>
+          <p className="text-sm text-[var(--muted)]">{t("home.briefing.empty")}</p>
+        </Card>
+      ) : null}
+      {Array.isArray(extras?.feed) && (
+        <div>
+          <div className="text-sm font-semibold">{t("home.feed.title")}</div>
+          <div className="mt-2 flex max-w-2xl flex-col gap-2">
+            {extras.feed.length === 0 && (
+              <Card>
+                <p className="text-sm text-[var(--muted)]">{t("home.feed.empty")}</p>
+              </Card>
+            )}
+            {extras.feed.map((f: any, idx: number) => (
+              <div
+                key={`${f.id}-${idx}`}
+                className="rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
+              >
+                <span className="mr-2 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs text-[var(--accent-fg)]">
+                  {f.kind === "memory" ? t("home.feed.memory") : t("home.feed.event")}
+                </span>
+                <span className="text-[var(--fg)]/90">{f.title}</span>
+                <span className="ml-2 text-xs text-[var(--muted)]">{f.at?.slice(0, 10)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div>
         <div className="flex flex-wrap items-center gap-3">

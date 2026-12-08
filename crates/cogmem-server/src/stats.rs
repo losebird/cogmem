@@ -86,3 +86,83 @@ pub fn activity(conn: &Connection, ws: &str) -> Result<Value> {
     }))
 }
 
+// ── P9 首页追加块（labs 隔离；并发合并：新代码只加在本块内） ───────────
+
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use cogmem_core::config::labs::LabsConfig;
+
+use crate::state::AppState;
+
+/// 首页 feed 条数上限（阅读列，不翻页）。
+const FEED_LIMIT: i64 = 20;
+
+/// 首页追加数据（labs 隔离门）：开关未开 → feed/briefing 为 null，
+/// 默认面（P1b 首页）不受实验特性触及。
+pub fn home_extras(conn: &Connection, ws: &str, labs: &LabsConfig) -> Result<Value> {
+    let feed = if labs.enabled("home_feed") {
+        let mut stmt = conn.prepare(
+            "SELECT 'memory', id, gist, created_at FROM semantic_units
+              WHERE workspace_id = ?1 AND lifecycle_state = 'active' AND muted = 0
+             UNION ALL
+             SELECT 'event', id,
+                    COALESCE(NULLIF(actual_outcome, ''), NULLIF(expected_outcome, ''),
+                             substr(input_json, 1, 120)),
+                    created_at
+               FROM event_traces
+              WHERE workspace_id = ?1 AND event_type != 'tombstone'
+             ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let items: std::result::Result<Vec<Value>, _> = stmt
+            .query_map(params![ws, FEED_LIMIT], |r| {
+                Ok(json!({
+                    "kind": r.get::<_, String>(0)?,
+                    "id": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "at": r.get::<_, String>(3)?,
+                }))
+            })?
+            .collect();
+        Some(items?)
+    } else {
+        None
+    };
+    // 纯 SELECT（working_memory::get 会 ensure_row 写行，只读面不用它）
+    let briefing = if labs.enabled("home_briefing") {
+        conn.query_row(
+            "SELECT ai_brief_md FROM working_memory
+              WHERE workspace_id = ?1 AND space_id = 'default'",
+            params![ws],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    } else {
+        None
+    };
+    Ok(json!({ "feed": feed, "briefing": briefing }))
+}
+
+/// `GET /v1/home-extras` — 首页追加只读聚合（read_only；labs 隔离）。
+pub async fn home_extras_handler(State(state): State<AppState>) -> Response {
+    let labs = LabsConfig::load(state.engine.home());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = engine.read_conn()?;
+        home_extras(&conn, &engine.default_workspace(), &labs)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
+        Ok(Err(e)) => (
+            axum::http::StatusCode::from_u16(e.status_code())
+                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(join) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({ "error": format!("task join failed: {join}") })),
+        )
+            .into_response(),
+    }
+}
+

@@ -1,0 +1,179 @@
+import { useEffect, useState, type ReactElement } from "react";
+import { api } from "../api";
+import { useI18n } from "../i18n";
+import { Btn } from "../shell/ui";
+
+/** P9 服务商配置面板（onboarding 向导与设置页共用）。
+   api_key 只进 POST 体，绝不回显；保存后运行中路由器重启生效（如实标注）。 */
+export function ProviderPanel(): ReactElement {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<any>(null);
+  const [provider, setProvider] = useState("deepseek");
+  const [apiKey, setApiKey] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [reflex, setReflex] = useState("");
+  const [synthesis, setSynthesis] = useState("");
+  const [bearer, setBearer] = useState(false);
+  const [rerank, setRerank] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [models, setModels] = useState<string[] | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    api
+      .get("/v1/settings/llm")
+      .then((s) => live && setStatus(s))
+      .catch(() => live && setStatus({ configured: false }));
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const body = () => ({
+    provider,
+    api_key: apiKey,
+    ...(baseUrl ? { base_url: baseUrl } : {}),
+    ...(reflex ? { reflex_model: reflex } : {}),
+    ...(synthesis ? { synthesis_model: synthesis } : {}),
+    bearer_auth: bearer,
+    rerank,
+  });
+
+  const save = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const r = await api.post("/v1/settings/llm", body());
+      setNote({ ok: true, text: t("settings.provider.saved") });
+      setStatus({
+        configured: true,
+        provider: r.provider,
+        reflex_model: reflex || "deepseek-flash",
+        synthesis_model: synthesis || "deepseek-v4-pro",
+        bearer_auth: bearer,
+        rerank,
+      });
+    } catch (e: any) {
+      setNote({ ok: false, text: String(e.message ?? e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const validate = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const r = await api.post("/v1/settings/llm/validate", body());
+      setNote(
+        r.ok
+          ? { ok: true, text: t("settings.provider.validate.ok", { ms: r.latency_ms }) }
+          : { ok: false, text: `${t("settings.provider.validate.fail")}: ${r.error ?? ""}` },
+      );
+    } catch (e: any) {
+      setNote({ ok: false, text: String(e.message ?? e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const fetchModels = async () => {
+    setBusy(true);
+    setNote(null);
+    try {
+      const r = await api.post("/v1/settings/llm/models", body());
+      const list: string[] = r.models ?? [];
+      setModels(list);
+      setNote({ ok: true, text: t("settings.provider.models.ok", { n: list.length }) });
+    } catch (e: any) {
+      setNote({ ok: false, text: t("settings.provider.models.fail") });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inputCls =
+    "w-full rounded-md border border-[var(--border)] bg-[var(--hover)] px-2 py-1.5 text-sm text-[var(--fg)]";
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-sm text-[var(--muted)]">{t("settings.provider.desc")}</p>
+      <p className="text-xs text-[var(--muted)]">
+        {status?.configured
+          ? t("settings.provider.configured", { provider: status.provider })
+          : t("settings.provider.notconfigured")}
+      </p>
+      <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+        {t("settings.provider.name")}
+        <select className={inputCls} value={provider} onChange={(e) => setProvider(e.target.value)}>
+          <option value="deepseek">DeepSeek</option>
+          <option value="anthropic">Anthropic</option>
+        </select>
+      </label>
+      <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+        {t("settings.provider.key")}
+        <input
+          className={inputCls}
+          type="password"
+          placeholder={t("settings.provider.key.placeholder")}
+          value={apiKey}
+          onChange={(e) => setApiKey(e.target.value)}
+          autoComplete="off"
+        />
+      </label>
+      <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+        {t("settings.provider.base")}
+        <input className={inputCls} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
+      </label>
+      <div className="grid grid-cols-2 gap-3">
+        <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+          {t("settings.provider.reflex")}
+          <input className={inputCls} value={reflex} onChange={(e) => setReflex(e.target.value)} />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+          {t("settings.provider.synthesis")}
+          <input className={inputCls} value={synthesis} onChange={(e) => setSynthesis(e.target.value)} />
+        </label>
+      </div>
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={bearer} onChange={(e) => setBearer(e.target.checked)} />
+        {t("settings.provider.bearer")}
+      </label>
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={rerank} onChange={(e) => setRerank(e.target.checked)} />
+        {t("settings.provider.rerank")}
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <Btn variant="primary" onClick={save} disabled={busy || !apiKey.trim()}>
+          {t("settings.provider.save")}
+        </Btn>
+        <Btn onClick={validate} disabled={busy || (!apiKey.trim() && !status?.configured)}>
+          {t("settings.provider.validate")}
+        </Btn>
+        <Btn onClick={fetchModels} disabled={busy || (!apiKey.trim() && !status?.configured)}>
+          {t("settings.provider.models")}
+        </Btn>
+      </div>
+      {models && models.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {models.map((m) => (
+            <button
+              key={m}
+              className="rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--fg)]"
+              onClick={() => setReflex(m)}
+              title={m}
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      )}
+      {note && (
+        <p className={"text-sm " + (note.ok ? "text-[var(--success-fg)]" : "text-[var(--danger-fg)]")}>
+          {note.text}
+        </p>
+      )}
+    </div>
+  );
+}

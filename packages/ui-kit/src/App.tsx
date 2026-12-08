@@ -10,6 +10,10 @@ import DigestReviewPanel from "./components/DigestReviewPanel";
 import ExtendedMindWorkspace from "./components/ExtendedMindWorkspace";
 import SkillWorldPanel from "./components/SkillWorldPanel";
 import ThreadsView from "./components/ThreadsView";
+// P9 追加导入
+import { OnboardingWizard } from "./components/OnboardingWizard";
+import RedlineView from "./components/RedlineView";
+import SettingsView from "./components/SettingsView";
 import { I18nProvider, useI18n } from "./i18n";
 import { useShellPrefs, type ShellPrefs } from "./prefs";
 import { ALL_ENTRIES, PLACEHOLDER_KEYS, type ViewId } from "./shell/nav";
@@ -43,6 +47,19 @@ function Shell({
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number>(0);
   const [health, setHealth] = useState({ ok: false, detail: "" });
+  // P9 追加：首启向导门（fresh profile 且未完成 onboarding → 向导优先）
+  const [onb, setOnb] = useState<{ fresh: boolean; completed: boolean } | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    api
+      .get("/v1/onboarding/status")
+      .then((s) => live && setOnb(s))
+      .catch(() => live && setOnb(null)); // 401（未配令牌）等：不挡壳
+    return () => {
+      live = false;
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -191,6 +208,11 @@ function Shell({
         return <DistillQueue />;
       case "graph":
         return <GraphView />;
+      // P9 追加路由
+      case "settings":
+        return <SettingsView />;
+      case "redline":
+        return <RedlineView />;
       default: {
         const k = PLACEHOLDER_KEYS[view];
         const e = ALL_ENTRIES.find((x) => x.id === view);
@@ -204,6 +226,15 @@ function Shell({
       }
     }
   };
+
+  // P9 追加：首启向导优先（fresh 且未完成）；无令牌/401 时 onb=null 不挡壳
+  if (onb && !onb.completed) {
+    return (
+      <OnboardingWizard
+        onDone={() => setOnb({ fresh: onb.fresh, completed: true })}
+      />
+    );
+  }
 
   return (
     <div className="flex h-screen overflow-hidden bg-[var(--bg)] text-[var(--fg)]">

@@ -16,7 +16,10 @@ export type ViewId =
   | "workspace"
   | "digest"
   | "advice"
-  | "impasse";
+  | "impasse"
+  /* P9 追加 */
+  | "settings"
+  | "redline";
 
 export interface NavEntry {
   id: ViewId;
@@ -62,6 +65,15 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: "digest", icon: "digest", labelKey: "nav.digest" },
       { id: "advice", icon: "advice", labelKey: "nav.advice" },
       { id: "impasse", icon: "impasse", labelKey: "nav.impasse" },
+    ],
+  },
+  // P9 追加：系统分组（设置 / 红线试跑）
+  {
+    id: "system",
+    labelKey: "nav.group.system",
+    entries: [
+      { id: "settings", icon: "settings", labelKey: "nav.settings" },
+      { id: "redline", icon: "shield", labelKey: "nav.redline" },
     ],
   },
 ];

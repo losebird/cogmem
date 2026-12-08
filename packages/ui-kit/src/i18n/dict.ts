@@ -480,6 +480,15 @@ export const zh = {
   "wiki.tree.count": "{n} 条",
   "wiki.tree.members": "{n} 条记忆",
   "wiki.tree.empty": "该集合暂无记忆",
+
+  /* ── P5 图谱重设计追加区（并发合并：新键只加在本块内） ── */
+  "graph.legend.title": "图例",
+  "graph.legend.size": "节点大小 = 重要度 · 连接数",
+  "graph.zoom.in": "放大",
+  "graph.zoom.out": "缩小",
+  "graph.zoom.fit": "适配视图",
+  "graph.zoom.fit.short": "适配",
+  "graph.hint": "滚轮缩放 · 拖拽平移 · 点击节点或边查看详情 · 双击复位",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -973,4 +982,13 @@ export const en: Record<MsgKey, string> = {
   "wiki.tree.count": "{n} items",
   "wiki.tree.members": "{n} memories",
   "wiki.tree.empty": "No memories in this collection",
+
+  /* ── P5 graph redesign append block (concurrent-merge safe) ── */
+  "graph.legend.title": "Legend",
+  "graph.legend.size": "Node size = importance · connections",
+  "graph.zoom.in": "Zoom in",
+  "graph.zoom.out": "Zoom out",
+  "graph.zoom.fit": "Fit view",
+  "graph.zoom.fit.short": "Fit",
+  "graph.hint": "Scroll to zoom · drag to pan · click a node or edge · double-click to reset",
 };

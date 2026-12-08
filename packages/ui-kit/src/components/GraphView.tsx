@@ -9,10 +9,12 @@ import {
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { Btn, Card, NotificationStrip, PageHeader, TabRow } from "../shell/ui";
+import { bounds, convexHull, createForceSim, type ForceNode, type ForceSim } from "./graphForce";
 
 /**
- * 知识图谱视图（P5）：2D canvas 总览（社区椭圆底色 + 节点类型着色 +
- * 悬停高亮邻接边 + 选中 dim 非邻接 focus/context），节点/边检查器 aside，
+ * 知识图谱视图（P5 重设计）：确定性力导向布局（graphForce.ts，分帧收敛不阻塞），
+ * 节点大小=重要度/连接数、类型着色、社区凸包底色、confidence 加权曲线边、
+ * 缩放分级标签、悬停/选中 focus+context 邻接高亮、图例与缩放控件；
  * 子 tab：社区图谱 / 业务对象词表 / 跨系统实体消歧；
  * 动作：重算社区聚类 / 同步连接器结构。3D 留 P5b，不在此构建。
  */
@@ -109,65 +111,24 @@ const COMMUNITY_COLORS = [
 ];
 const communityColor = (c: number) => COMMUNITY_COLORS[c % COMMUNITY_COLORS.length];
 
-const nodeRadius = (n: GNode) => 3 + n.importance * 4;
+const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
-interface Pos {
-  x: number;
-  y: number;
+/** fit-to-view：世界包围盒 → 屏幕变换（k 钳制，小图不至于把节点撑爆）。 */
+function fitTransform(
+  b: { minX: number; minY: number; maxX: number; maxY: number },
+  size: { w: number; h: number },
+): { k: number; x: number; y: number } {
+  const extentW = Math.max(b.maxX - b.minX, 1);
+  const extentH = Math.max(b.maxY - b.minY, 1);
+  const pad = 52;
+  let k = Math.min((size.w - pad * 2) / extentW, (size.h - pad * 2) / extentH);
+  k = clamp(k, 0.25, 2.2);
+  const cx = (b.minX + b.maxX) / 2;
+  const cy = (b.minY + b.maxY) / 2;
+  return { k, x: size.w / 2 - cx * k, y: size.h / 2 - cy * k };
 }
 
-/** 确定性布局：社区质心排布 + 社区内黄金角螺旋；孤立节点外环。 */
-function computeLayout(
-  nodes: GNode[],
-  w: number,
-  h: number,
-): { pos: Map<string, Pos>; boxes: { c: number; cx: number; cy: number; rx: number; ry: number }[] } {
-  const pos = new Map<string, Pos>();
-  const byComm = new Map<number, GNode[]>();
-  const iso: GNode[] = [];
-  for (const n of nodes) {
-    if (n.community >= 0) {
-      const a = byComm.get(n.community) ?? [];
-      a.push(n);
-      byComm.set(n.community, a);
-    } else {
-      iso.push(n);
-    }
-  }
-  const comms = [...byComm.keys()].sort((a, b) => a - b);
-  const cx = w / 2;
-  const cy = h / 2;
-  const ring = Math.min(w, h) * 0.33;
-  const boxes: { c: number; cx: number; cy: number; rx: number; ry: number }[] = [];
-  comms.forEach((c, i) => {
-    const members = byComm.get(c)!;
-    const ang = (2 * Math.PI * i) / comms.length - Math.PI / 2;
-    const ccx = cx + (comms.length > 1 ? ring * Math.cos(ang) : 0);
-    const ccy = cy + (comms.length > 1 ? ring * Math.sin(ang) * 0.8 : 0);
-    const spread = 26 + 5 * Math.sqrt(members.length);
-    let mrx = 10;
-    let mry = 10;
-    members.forEach((n, j) => {
-      const a = j * 2.399963;
-      const r = spread * Math.sqrt(j + 0.6);
-      const p = { x: ccx + r * Math.cos(a), y: ccy + r * Math.sin(a) };
-      pos.set(n.id, p);
-      mrx = Math.max(mrx, Math.abs(p.x - ccx));
-      mry = Math.max(mry, Math.abs(p.y - ccy));
-    });
-    boxes.push({ c, cx: ccx, cy: ccy, rx: mrx + 14, ry: mry + 14 });
-  });
-  iso.forEach((n, j) => {
-    const ang = (2 * Math.PI * j) / Math.max(iso.length, 1);
-    pos.set(n.id, {
-      x: cx + (ring + 80) * Math.cos(ang),
-      y: cy + (ring + 80) * Math.sin(ang) * 0.8,
-    });
-  });
-  return { pos, boxes };
-}
-
-function distToSegment(px: number, py: number, a: Pos, b: Pos): number {
+function distToSegment(px: number, py: number, a: { x: number; y: number }, b: { x: number; y: number }): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const len2 = dx * dx + dy * dy;
@@ -175,6 +136,284 @@ function distToSegment(px: number, py: number, a: Pos, b: Pos): number {
   let t = ((px - a.x) * dx + (py - a.y) * dy) / len2;
   t = Math.max(0, Math.min(1, t));
   return Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+}
+
+function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+/** 社区凸包底色：≥3 点用平滑凸包，1-2 点退化为圆/椭圆。 */
+function drawCommunityHull(ctx: CanvasRenderingContext2D, members: ForceNode[], color: string, alpha: number): void {
+  if (members.length === 0) return;
+  ctx.fillStyle = color;
+  ctx.strokeStyle = color;
+  const maxR = members.reduce((m, n) => Math.max(m, n.r), 4);
+  if (members.length === 1) {
+    const m = members[0];
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.arc(m.x, m.y, m.r + maxR * 0.5 + 16, 0, 2 * Math.PI);
+    ctx.fill();
+    return;
+  }
+  if (members.length === 2) {
+    const [a, b] = members;
+    const cx = (a.x + b.x) / 2;
+    const cy = (a.y + b.y) / 2;
+    const dist = Math.hypot(b.x - a.x, b.y - a.y);
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, dist / 2 + maxR + 14, maxR + 14, Math.atan2(b.y - a.y, b.x - a.x), 0, 2 * Math.PI);
+    ctx.fill();
+    return;
+  }
+  const hull = convexHull(members.map((m) => ({ x: m.x, y: m.y })));
+  let cx = 0;
+  let cy = 0;
+  for (const h of hull) {
+    cx += h.x;
+    cy += h.y;
+  }
+  cx /= hull.length;
+  cy /= hull.length;
+  const pad = 14 + maxR;
+  const exp = hull.map((h) => {
+    const dx = h.x - cx;
+    const dy = h.y - cy;
+    const d = Math.hypot(dx, dy) || 1;
+    return { x: h.x + (dx / d) * pad, y: h.y + (dy / d) * pad };
+  });
+  const n = exp.length;
+  const mid = (a: { x: number; y: number }, b: { x: number; y: number }) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  ctx.beginPath();
+  const m0 = mid(exp[n - 1], exp[0]);
+  ctx.moveTo(m0.x, m0.y);
+  for (let i = 0; i < n; i++) {
+    const p = exp[i];
+    const m = mid(p, exp[(i + 1) % n]);
+    ctx.quadraticCurveTo(p.x, p.y, m.x, m.y);
+  }
+  ctx.closePath();
+  ctx.globalAlpha = alpha;
+  ctx.fill();
+  ctx.globalAlpha = Math.min(alpha * 3.2, 0.55);
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+}
+
+interface ThemeColors {
+  fg: string;
+  muted: string;
+  accent: string;
+  panel: string;
+}
+
+interface RenderParams {
+  ctx: CanvasRenderingContext2D;
+  sim: ForceSim;
+  transform: { k: number; x: number; y: number };
+  size: { w: number; h: number };
+  dpr: number;
+  hover: string | null;
+  selected: string | null;
+  edgeSel: GEdge | null;
+  ov: Overview;
+  nodeById: Map<string, GNode>;
+  adj: Map<string, Set<string>>;
+  hubOrder: number[]; // 节点下标，按半径降序（标签优先级）
+  hubs: Set<number>; // 顶部枢纽下标（柔光）
+  colors: ThemeColors;
+}
+
+/** 纯绘制：世界坐标（凸包/边/节点）+ 屏幕坐标（标签）两遍。 */
+function renderGraph(p: RenderParams): void {
+  const { ctx, sim, transform, size, dpr, hover, selected, edgeSel, ov, nodeById, adj, hubOrder, hubs, colors } = p;
+  const k = transform.k;
+  const tx = transform.x;
+  const ty = transform.y;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, size.w, size.h);
+
+  const active = selected ?? hover;
+  const neigh = active !== null ? adj.get(active) ?? null : null;
+  const isDim = (id: string) => active !== null && id !== active && !(neigh !== null && neigh.has(id));
+  const minScreenR = 2 / k; // 世界半径下限，保证缩小时节点仍可见
+
+  // ── 世界坐标遍 ──
+  ctx.setTransform(dpr * k, 0, 0, dpr * k, dpr * tx, dpr * ty);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // 1) 社区凸包底色
+  const commGroups = new Map<number, ForceNode[]>();
+  for (const nd of sim.nodes) {
+    if (nd.community < 0) continue;
+    const arr = commGroups.get(nd.community) ?? [];
+    arr.push(nd);
+    commGroups.set(nd.community, arr);
+  }
+  const activeComm = active !== null ? nodeById.get(active)?.community ?? -2 : -2;
+  for (const [c, members] of commGroups) {
+    const dim = active !== null && activeComm !== c;
+    drawCommunityHull(ctx, members, communityColor(c), dim ? 0.035 : 0.1);
+  }
+
+  // 2) 边（confidence 加权曲线；focus 模式高亮邻接、压暗其余）
+  for (const e of ov.edges) {
+    const ai = sim.indexOf.get(e.source);
+    const bi = sim.indexOf.get(e.target);
+    if (ai === undefined || bi === undefined) continue;
+    const A = sim.nodes[ai];
+    const B = sim.nodes[bi];
+    const touches = active !== null && (e.source === active || e.target === active);
+    const isEdgeSel = edgeSel !== null && e.source === edgeSel.source && e.target === edgeSel.target;
+    const hot = touches || isEdgeSel;
+    const dimmed = active !== null && !hot;
+
+    const dx = B.x - A.x;
+    const dy = B.y - A.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    const arrowRoom = hot ? 8 : 1;
+    const ax = A.x + ux * (A.r + 1);
+    const ay = A.y + uy * (A.r + 1);
+    const bx = B.x - ux * (B.r + arrowRoom);
+    const by = B.y - uy * (B.r + arrowRoom);
+    // 轻微曲率：方向决定弯曲符号，使双向边分离
+    const sign = e.source < e.target ? 1 : -1;
+    const bend = len * 0.1 * sign;
+    const cxp = (ax + bx) / 2 - uy * bend;
+    const cyp = (ay + by) / 2 + ux * bend;
+
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.quadraticCurveTo(cxp, cyp, bx, by);
+    if (hot) {
+      ctx.strokeStyle = colors.accent;
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = 1 + 2.2 * e.confidence;
+    } else {
+      ctx.strokeStyle = colors.muted;
+      ctx.globalAlpha = dimmed ? 0.05 : 0.2 + 0.4 * e.confidence;
+      ctx.lineWidth = 0.6 + 1.6 * e.confidence;
+    }
+    ctx.stroke();
+
+    // 箭头只在高亮边绘制（focus 模式给方向感，平时保持画面干净）
+    if (hot) {
+      const tdx = bx - cxp;
+      const tdy = by - cyp;
+      const td = Math.hypot(tdx, tdy) || 1;
+      const nx = tdx / td;
+      const ny = tdy / td;
+      const s = 7;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx - nx * s - ny * s * 0.5, by - ny * s + nx * s * 0.5);
+      ctx.lineTo(bx - nx * s + ny * s * 0.5, by - ny * s - nx * s * 0.5);
+      ctx.closePath();
+      ctx.fillStyle = colors.accent;
+      ctx.globalAlpha = 0.92;
+      ctx.fill();
+    }
+  }
+
+  // 3) 枢纽柔光（顶部少量节点，own-color 径向渐变）
+  for (const i of hubs) {
+    const nd = sim.nodes[i];
+    const g = nodeById.get(nd.id);
+    const color = TYPE_COLORS[g?.unit_type ?? ""] ?? TYPE_FALLBACK;
+    const rad = Math.max(nd.r * 2.3, 10);
+    const grad = ctx.createRadialGradient(nd.x, nd.y, nd.r * 0.4, nd.x, nd.y, rad);
+    grad.addColorStop(0, color + "55");
+    grad.addColorStop(1, color + "00");
+    ctx.globalAlpha = isDim(nd.id) ? 0.15 : 0.4;
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(nd.x, nd.y, rad, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+
+  // 4) 节点
+  for (let i = 0; i < sim.nodes.length; i++) {
+    const nd = sim.nodes[i];
+    const g = nodeById.get(nd.id);
+    const color = TYPE_COLORS[g?.unit_type ?? ""] ?? TYPE_FALLBACK;
+    const dim = isDim(nd.id);
+    const r = Math.max(nd.r, minScreenR);
+    const isSel = nd.id === selected;
+    const isHov = nd.id === hover;
+
+    ctx.globalAlpha = dim ? 0.16 : 1;
+    ctx.beginPath();
+    ctx.arc(nd.x, nd.y, r, 0, 2 * Math.PI);
+    ctx.fillStyle = color;
+    ctx.fill();
+
+    if ((isSel || isHov) && !dim) {
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.arc(nd.x, nd.y, r + 2.5, 0, 2 * Math.PI);
+      ctx.strokeStyle = isSel ? colors.accent : colors.fg;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+
+  // ── 屏幕坐标遍：标签（缩放分级 + 数量上限，避免糊屏） ──
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = "11px system-ui, 'Microsoft YaHei', sans-serif";
+  ctx.textBaseline = "middle";
+  const labelBudget = Math.min(110, Math.round(14 * Math.max(0.6, k)));
+  const labeled = new Set<string>();
+  if (active !== null) {
+    // focus 模式：只标 active + 邻居
+    labeled.add(active);
+    const nb = adj.get(active);
+    if (nb) for (const id of nb) labeled.add(id);
+  } else {
+    for (let c = 0; c < Math.min(labelBudget, hubOrder.length); c++) {
+      const nd = sim.nodes[hubOrder[c]];
+      if (nd.r * k < 3) continue; // 太小的节点不标
+      labeled.add(nd.id);
+    }
+  }
+  for (const id of labeled) {
+    const idx = sim.indexOf.get(id);
+    if (idx === undefined) continue;
+    const nd = sim.nodes[idx];
+    const g = nodeById.get(id);
+    if (!g) continue;
+    const sx = nd.x * k + tx;
+    const sy = nd.y * k + ty;
+    if (sx < -60 || sx > size.w + 60 || sy < -40 || sy > size.h + 40) continue;
+    const r = Math.max(nd.r, minScreenR) * k;
+    let text = g.gist.length > 20 ? g.gist.slice(0, 20) + "…" : g.gist;
+    if (!text) text = id.slice(0, 8);
+    const tw = ctx.measureText(text).width;
+    const px = 6;
+    const bw = tw + px * 2;
+    const bh = 18;
+    const bx = clamp(sx - bw / 2, 4, size.w - bw - 4);
+    const byy = sy + r + 6;
+    if (byy + bh > size.h) continue;
+    ctx.globalAlpha = 0.82;
+    ctx.fillStyle = colors.panel;
+    roundRectPath(ctx, bx, byy, bw, bh, 5);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = colors.fg;
+    ctx.fillText(text, bx + px, byy + bh / 2 + 0.5);
+  }
+  ctx.globalAlpha = 1;
 }
 
 export default function GraphView(): ReactElement {
@@ -189,9 +428,14 @@ export default function GraphView(): ReactElement {
   const [objects, setObjects] = useState<ObjRow[] | null>(null);
   const [ents, setEnts] = useState<{ entities: EntityRow[]; xrefs: XrefRow[] } | null>(null);
   const [size, setSize] = useState({ w: 800, h: 520 });
+  const [transform, setTransform] = useState({ k: 1, x: 0, y: 0 });
+  const [frame, setFrame] = useState(0); // 力导向分帧推进的渲染触发器
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const userMovedRef = useRef(false); // 用户手动缩放/平移后停止自动 fit
+  const sizeRef = useRef(size);
+  const dragRef = useRef({ active: false, moved: 0, lastX: 0, lastY: 0 });
 
   const load = () => {
     api
@@ -241,6 +485,9 @@ export default function GraphView(): ReactElement {
     ro.observe(el);
     return () => ro.disconnect();
   }, [tab]);
+  useEffect(() => {
+    sizeRef.current = size;
+  }, [size]);
 
   // 节点详情（检查器）
   useEffect(() => {
@@ -256,15 +503,18 @@ export default function GraphView(): ReactElement {
       .catch(() => setDetail(null));
   }, [selected]);
 
-  const layout = useMemo(
-    () => computeLayout(ov?.nodes ?? [], size.w, size.h),
-    [ov, size],
+  // ── 力导向模拟器（ov 变化时重建；确定性布局） ──────────────────────
+  const sim = useMemo<ForceSim | null>(
+    () => (ov && ov.nodes.length > 0 ? createForceSim(ov.nodes, ov.edges) : null),
+    [ov],
   );
+
   const nodeById = useMemo(() => {
     const m = new Map<string, GNode>();
     for (const n of ov?.nodes ?? []) m.set(n.id, n);
     return m;
   }, [ov]);
+
   const adj = useMemo(() => {
     const m = new Map<string, Set<string>>();
     for (const e of ov?.edges ?? []) {
@@ -276,129 +526,181 @@ export default function GraphView(): ReactElement {
     return m;
   }, [ov]);
 
+  // 标签优先级（半径降序）+ 顶部枢纽（柔光）
+  const simMeta = useMemo(() => {
+    if (!sim) return { hubOrder: [] as number[], hubs: new Set<number>() };
+    const hubOrder = sim.nodes.map((_, i) => i).sort((a, b) => sim.nodes[b].r - sim.nodes[a].r);
+    const hubs = new Set(hubOrder.slice(0, Math.min(20, hubOrder.length)));
+    return { hubOrder, hubs };
+  }, [sim]);
+
+  const typesPresent = useMemo(() => {
+    const s = new Set<string>();
+    for (const n of ov?.nodes ?? []) s.add(n.unit_type);
+    return [...s].sort();
+  }, [ov]);
+
+  // ── 分帧推进模拟（不阻塞主线程；收敛即停） ─────────────────────────
+  useEffect(() => {
+    if (!sim || tab !== "community") return;
+    userMovedRef.current = false;
+    let cancelled = false;
+    let raf = 0;
+    const n = sim.nodes.length;
+    const ticksPerFrame = n <= 800 ? 3 : n <= 3000 ? 2 : 1;
+    const fitNow = () => {
+      if (userMovedRef.current) return;
+      setTransform(fitTransform(bounds(sim.nodes), sizeRef.current));
+    };
+    const loop = () => {
+      if (cancelled) return;
+      let ticks = 0;
+      while (ticks < ticksPerFrame && !sim.converged) {
+        sim.tick();
+        ticks++;
+      }
+      fitNow();
+      setFrame((f) => f + 1);
+      if (!sim.converged) raf = requestAnimationFrame(loop);
+    };
+    fitNow();
+    setFrame((f) => f + 1);
+    raf = requestAnimationFrame(loop);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [sim, tab]);
+
+  // 尺寸变化重新 fit（用户未手动调整时）
+  useEffect(() => {
+    if (!sim || userMovedRef.current) return;
+    setTransform(fitTransform(bounds(sim.nodes), size));
+  }, [size, sim]);
+
+  // 滚轮缩放（非 passive，才能 preventDefault）
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || tab !== "community") return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      setTransform((tr) => {
+        const factor = Math.exp(-e.deltaY * 0.0015);
+        const k2 = clamp(tr.k * factor, 0.2, 4);
+        const wx = (mx - tr.x) / tr.k;
+        const wy = (my - tr.y) / tr.k;
+        return { k: k2, x: mx - wx * k2, y: my - wy * k2 };
+      });
+      userMovedRef.current = true;
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [tab, sim]);
+
   // ── canvas 绘制 ─────────────────────────────────────────────────────
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || tab !== "community" || !ov) return;
+    if (!canvas || tab !== "community" || !sim || !ov) return;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = size.w * dpr;
     canvas.height = size.h * dpr;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, size.w, size.h);
-
     const styles = getComputedStyle(document.documentElement);
-    const muted = styles.getPropertyValue("--muted").trim() || "#8a8f98";
-    const accent = styles.getPropertyValue("--accent").trim() || "#6366f1";
-    const fg = styles.getPropertyValue("--fg").trim() || "#20242b";
+    const colors: ThemeColors = {
+      fg: styles.getPropertyValue("--fg").trim() || "#20242b",
+      muted: styles.getPropertyValue("--muted").trim() || "#8a8f98",
+      accent: styles.getPropertyValue("--accent").trim() || "#6366f1",
+      panel: styles.getPropertyValue("--panel").trim() || "#161c24",
+    };
+    renderGraph({
+      ctx,
+      sim,
+      transform,
+      size,
+      dpr,
+      hover,
+      selected,
+      edgeSel,
+      ov,
+      nodeById,
+      adj,
+      hubOrder: simMeta.hubOrder,
+      hubs: simMeta.hubs,
+      colors,
+    });
+  }, [frame, ov, sim, transform, size, hover, selected, edgeSel, adj, nodeById, simMeta, tab]);
 
-    const active = selected ?? hover;
-    const neigh = active ? (adj.get(active) ?? new Set<string>()) : null;
-    const nodeDim = (id: string) =>
-      active !== null && id !== active && !neigh!.has(id);
+  // ── 鼠标交互（平移 / 悬停 / 点选） ──────────────────────────────────
+  const toWorld = (e: { clientX: number; clientY: number }) => {
+    const rect = canvasRef.current!.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    return { mx, my, wx: (mx - transform.x) / transform.k, wy: (my - transform.y) / transform.k };
+  };
 
-    // 社区椭圆底色
-    for (const b of layout.boxes) {
-      ctx.beginPath();
-      ctx.ellipse(b.cx, b.cy, b.rx, b.ry, 0, 0, 2 * Math.PI);
-      ctx.globalAlpha = 0.09;
-      ctx.fillStyle = communityColor(b.c);
-      ctx.fill();
-      ctx.globalAlpha = 0.35;
-      ctx.strokeStyle = communityColor(b.c);
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    }
-
-    // 边
-    ctx.lineWidth = 1;
-    for (const e of ov.edges) {
-      const a = layout.pos.get(e.source);
-      const b = layout.pos.get(e.target);
-      if (!a || !b) continue;
-      const touches = active !== null && (e.source === active || e.target === active);
-      ctx.globalAlpha = active === null ? 0.35 : touches ? 0.95 : 0.06;
-      ctx.strokeStyle = touches ? accent : muted;
-      ctx.lineWidth = touches ? 1.8 : 1;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.stroke();
-    }
-
-    // 节点
-    for (const n of ov.nodes) {
-      const p = layout.pos.get(n.id);
-      if (!p) continue;
-      ctx.globalAlpha = nodeDim(n.id) ? 0.25 : 1;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, nodeRadius(n), 0, 2 * Math.PI);
-      ctx.fillStyle = TYPE_COLORS[n.unit_type] ?? TYPE_FALLBACK;
-      ctx.fill();
-      if (n.id === hover || n.id === selected) {
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = n.id === selected ? accent : fg;
-        ctx.lineWidth = 2;
-        ctx.stroke();
+  const hitNode = (wx: number, wy: number): string | null => {
+    if (!sim) return null;
+    const tol = 6 / transform.k;
+    let best: string | null = null;
+    let bestD = Infinity;
+    for (const nd of sim.nodes) {
+      const d = Math.hypot(nd.x - wx, nd.y - wy);
+      const hitR = Math.max(nd.r, 2 / transform.k) + tol;
+      if (d < hitR && d < bestD) {
+        bestD = d;
+        best = nd.id;
       }
     }
-
-    // 悬停标签
-    if (hover && nodeById.has(hover)) {
-      const p = layout.pos.get(hover)!;
-      const n = nodeById.get(hover)!;
-      ctx.globalAlpha = 1;
-      ctx.font = "11px system-ui, sans-serif";
-      const label = n.gist.length > 24 ? n.gist.slice(0, 24) + "…" : n.gist;
-      const tw = ctx.measureText(label).width;
-      ctx.fillStyle = fg;
-      ctx.fillText(label, Math.min(p.x + 8, size.w - tw - 4), p.y - 8);
-    }
-    ctx.globalAlpha = 1;
-  }, [ov, layout, size, hover, selected, adj, nodeById, tab]);
-
-  // ── 鼠标交互 ────────────────────────────────────────────────────────
-  const toLocal = (e: RMouseEvent): Pos => {
-    const rect = canvasRef.current!.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    return best;
   };
 
   const onMove = (e: RMouseEvent) => {
-    if (!ov) return;
-    const p = toLocal(e);
-    let best: string | null = null;
-    let bestD = 12;
-    for (const n of ov.nodes) {
-      const q = layout.pos.get(n.id);
-      if (!q) continue;
-      const d = Math.hypot(p.x - q.x, p.y - q.y);
-      if (d < bestD) {
-        bestD = d;
-        best = n.id;
+    const d = dragRef.current;
+    if (d.active) {
+      const dx = e.clientX - d.lastX;
+      const dy = e.clientY - d.lastY;
+      d.moved += Math.abs(dx) + Math.abs(dy);
+      d.lastX = e.clientX;
+      d.lastY = e.clientY;
+      if (d.moved > 3) {
+        setTransform((tr) => ({ ...tr, x: tr.x + dx, y: tr.y + dy }));
+        userMovedRef.current = true;
       }
+      return;
     }
-    setHover(best);
+    if (!sim) return;
+    const { wx, wy } = toWorld(e);
+    setHover(hitNode(wx, wy));
   };
 
-  const onClick = (e: RMouseEvent) => {
-    if (!ov) return;
-    const p = toLocal(e);
-    if (hover) {
-      setSelected(hover);
+  const onDown = (e: RMouseEvent) => {
+    dragRef.current = { active: true, moved: 0, lastX: e.clientX, lastY: e.clientY };
+  };
+
+  const onUp = (e: RMouseEvent) => {
+    const d = dragRef.current;
+    d.active = false;
+    if (d.moved > 3 || !sim || !ov) return; // 拖拽平移，不算点击
+    const { wx, wy } = toWorld(e);
+    const nodeHit = hitNode(wx, wy);
+    if (nodeHit) {
+      setSelected(nodeHit);
       setEdgeSel(null);
       return;
     }
-    // 边命中测试
     let hit: GEdge | null = null;
-    let bestD = 5;
+    let bestD = 5 / transform.k;
     for (const ed of ov.edges) {
-      const a = layout.pos.get(ed.source);
-      const b = layout.pos.get(ed.target);
-      if (!a || !b) continue;
-      const d = distToSegment(p.x, p.y, a, b);
-      if (d < bestD) {
-        bestD = d;
+      const ai = sim.indexOf.get(ed.source);
+      const bi = sim.indexOf.get(ed.target);
+      if (ai === undefined || bi === undefined) continue;
+      const dd = distToSegment(wx, wy, sim.nodes[ai], sim.nodes[bi]);
+      if (dd < bestD) {
+        bestD = dd;
         hit = ed;
       }
     }
@@ -409,6 +711,29 @@ export default function GraphView(): ReactElement {
       setSelected(null);
       setEdgeSel(null);
     }
+  };
+
+  const onLeave = () => {
+    setHover(null);
+    dragRef.current.active = false;
+  };
+
+  const zoomBy = (factor: number) => {
+    const cx = size.w / 2;
+    const cy = size.h / 2;
+    setTransform((tr) => {
+      const k2 = clamp(tr.k * factor, 0.2, 4);
+      const wx = (cx - tr.x) / tr.k;
+      const wy = (cy - tr.y) / tr.k;
+      return { k: k2, x: cx - wx * k2, y: cy - wy * k2 };
+    });
+    userMovedRef.current = true;
+  };
+
+  const fitView = () => {
+    if (!sim) return;
+    setTransform(fitTransform(bounds(sim.nodes), size));
+    userMovedRef.current = false;
   };
 
   const recompute = () => {
@@ -458,6 +783,7 @@ export default function GraphView(): ReactElement {
   }, [ov]);
 
   const empty = ov !== null && ov.nodes.length === 0;
+  const cursor = dragRef.current.active ? "grabbing" : hover !== null ? "pointer" : "grab";
 
   return (
     <div className="flex h-full flex-col p-6">
@@ -515,10 +841,12 @@ export default function GraphView(): ReactElement {
             ) : (
               <canvas
                 ref={canvasRef}
-                style={{ width: size.w, height: size.h, display: "block" }}
+                style={{ width: size.w, height: size.h, display: "block", cursor }}
+                onMouseDown={onDown}
                 onMouseMove={onMove}
-                onMouseLeave={() => setHover(null)}
-                onClick={onClick}
+                onMouseUp={onUp}
+                onMouseLeave={onLeave}
+                onDoubleClick={fitView}
               />
             )}
             {ov && ov.truncated && (
@@ -528,6 +856,56 @@ export default function GraphView(): ReactElement {
                 </NotificationStrip>
               </div>
             )}
+
+            {/* 类型图例（右上） */}
+            {ov && !empty && typesPresent.length > 0 && (
+              <div className="absolute right-3 top-3 rounded-lg border border-[var(--border)] bg-[var(--panel)]/90 px-3 py-2 text-[10px] shadow-sm backdrop-blur">
+                <p className="mb-1.5 font-medium text-[var(--fg)]">{t("graph.legend.title")}</p>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                  {typesPresent.map((ty) => (
+                    <span key={ty} className="flex items-center gap-1.5 text-[var(--muted)]">
+                      <span
+                        className="inline-block h-2.5 w-2.5 rounded-full"
+                        style={{ background: TYPE_COLORS[ty] ?? TYPE_FALLBACK }}
+                      />
+                      {ty}
+                    </span>
+                  ))}
+                </div>
+                <p className="mt-1.5 border-t border-[var(--border)] pt-1.5 text-[var(--muted)]">
+                  {t("graph.legend.size")}
+                </p>
+              </div>
+            )}
+
+            {/* 缩放控件（右下） */}
+            {ov && !empty && (
+              <div className="absolute bottom-3 right-3 flex flex-col overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--panel)]/90 shadow-sm backdrop-blur">
+                <button
+                  className="px-2.5 py-1 text-sm leading-none text-[var(--fg)] hover:bg-[var(--hover)]"
+                  title={t("graph.zoom.in")}
+                  onClick={() => zoomBy(1.3)}
+                >
+                  +
+                </button>
+                <button
+                  className="border-t border-[var(--border)] px-2.5 py-1 text-sm leading-none text-[var(--fg)] hover:bg-[var(--hover)]"
+                  title={t("graph.zoom.out")}
+                  onClick={() => zoomBy(1 / 1.3)}
+                >
+                  −
+                </button>
+                <button
+                  className="border-t border-[var(--border)] px-2.5 py-1 text-[10px] leading-none text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--fg)]"
+                  title={t("graph.zoom.fit")}
+                  onClick={fitView}
+                >
+                  {t("graph.zoom.fit.short")}
+                </button>
+              </div>
+            )}
+
+            {/* 社区徽标（左下） */}
             {communitySizes.length > 0 && (
               <div className="absolute bottom-3 left-3 flex flex-wrap gap-1.5">
                 {communitySizes.map(([c, n]) => (
@@ -542,6 +920,13 @@ export default function GraphView(): ReactElement {
                     {t("graph.community.n", { n: c })} · {n}
                   </span>
                 ))}
+              </div>
+            )}
+
+            {/* 操作提示（顶部居中） */}
+            {ov && !empty && (
+              <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-full bg-[var(--panel)]/80 px-3 py-1 text-[10px] text-[var(--muted)] backdrop-blur">
+                {t("graph.hint")}
               </div>
             )}
           </div>

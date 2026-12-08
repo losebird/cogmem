@@ -47,6 +47,14 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/v1/bridges" && m != "GET" {
         return Some(Scope::Admin);
     }
+    // 会话 threads（P3）：只读查询 read_only 档；导入/导出/删除/批量/watcher
+    // 均为治理动作，仅 admin（外部 MCP 无导入与删除权）
+    if path == "/v1/threads" || path.starts_with("/v1/threads/") {
+        return match m {
+            "GET" => Some(Scope::ReadOnly),
+            _ => Some(Scope::Admin),
+        };
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),
@@ -195,6 +203,21 @@ mod tests {
         assert_eq!(min_scope_for(&Method::GET, "/v1/stats"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::GET, "/v1/activity"), Some(Scope::ReadOnly));
         assert_eq!(min_scope_for(&Method::POST, "/v1/sleep/run"), Some(Scope::Admin));
+        // P3 会话 threads：读只读档，写治理 admin 档
+        assert_eq!(min_scope_for(&Method::GET, "/v1/threads"), Some(Scope::ReadOnly));
+        assert_eq!(min_scope_for(&Method::GET, "/v1/threads/thr_1"), Some(Scope::ReadOnly));
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/threads/import"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/threads/watcher/scan"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(
+            min_scope_for(&Method::DELETE, "/v1/threads/thr_1"),
+            Some(Scope::Admin)
+        );
     }
 
     #[test]

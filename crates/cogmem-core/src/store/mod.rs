@@ -9,5 +9,7 @@ pub mod db;
 pub mod okf;
 pub mod projection;
 pub mod redact;
+pub mod threads;
 pub mod vfs;
+pub mod watcher;
 pub mod working_memory;

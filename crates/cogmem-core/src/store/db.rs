@@ -14,6 +14,9 @@ use super::actor::{ActorHandle, spawn_writer};
 
 /// 内嵌迁移 DDL（编译期焊入，保证二进制与 schema 一致）。
 pub const MIGRATIONS: &str = include_str!("../../../../migrations/001_cognitive_memory_core.sql");
+/// P3 增量迁移：会话 threads 表（幂等 DDL，随 001 一并执行）。
+pub const MIGRATIONS_THREADS: &str =
+    include_str!("../../../../migrations/002_session_threads.sql");
 
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
@@ -38,6 +41,7 @@ impl Engine {
         {
             let conn = open_configured(&db_path)?;
             conn.execute_batch(MIGRATIONS)?;
+            conn.execute_batch(MIGRATIONS_THREADS)?;
             super::backup::ensure_search_table(&conn)?;
         }
 

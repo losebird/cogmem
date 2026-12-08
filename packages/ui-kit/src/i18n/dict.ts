@@ -97,8 +97,6 @@ export const zh = {
   "advice.subtitle": "动作预检：制度引文与经验提示",
   "impasse.subtitle": "断点裁决与规则提案",
 
-  "empty.threads.title": "会话视图",
-  "empty.threads.desc": "会话导入与转录浏览将在后续版本交付。",
   "empty.materials.title": "资料视图",
   "empty.materials.desc": "外部资料的摄取与浏览将在后续版本交付。",
   "empty.graph.title": "图谱视图",
@@ -161,6 +159,31 @@ export const zh = {
   "memories.f.created": "创建",
   "memories.f.updated": "更新",
   "chips.locked.title": "公司级制度，锁定不可剔除",
+
+  /* ── P3 会话视图（threads）追加块：并发 PR 只在此块之后追加 ── */
+  "threads.subtitle": "自动归档本机 AI 工具会话，支持检索、增量扫描与转录浏览",
+  "threads.host.all": "全部接入端",
+  "threads.search": "搜索会话…",
+  "threads.scan": "扫描增量",
+  "threads.scan.done": "扫描完成：新增 {i} · 更新 {u} · 未变 {s}",
+  "threads.scan.errors": "（{n} 个文件出错）",
+  "threads.watcher.running": "监视运行中",
+  "threads.watcher.stopped": "监视未启动",
+  "threads.watcher.last": "上次扫描 {t}",
+  "threads.empty.title": "还没有会话记录",
+  "threads.empty.desc": "点击「扫描增量」导入本机 AI 工具会话，或通过 REST 导入单个文件。",
+  "threads.messages": "{n} 条消息",
+  "threads.chip.impasse": "僵局求证 ×{n}",
+  "threads.chip.skills": "已验证技能 ×{n}",
+  "threads.chip.crystals": "结晶贡献 ×{n}",
+  "threads.chip.prefs": "偏好提取 ×{n}",
+  "threads.action.distill": "提炼记忆",
+  "threads.distill.pending": "提炼队列由后续版本（蒸馏 P4）交付，该会话尚未入队。",
+  "threads.detail.back": "返回列表",
+  "threads.detail.meta": "{host} · {n} 条消息 · {t}",
+  "threads.role.user": "用户",
+  "threads.role.assistant": "助手",
+  "threads.load.fail": "会话加载失败",
 } as const;
 
 export type MsgKey = keyof typeof zh;
@@ -260,8 +283,6 @@ export const en: Record<MsgKey, string> = {
   "advice.subtitle": "Precheck for actions: policy citations and advisories",
   "impasse.subtitle": "Resolve impasses and turn choices into rule proposals",
 
-  "empty.threads.title": "Threads",
-  "empty.threads.desc": "Thread import and transcript browsing ship in a later release.",
   "empty.materials.title": "Materials",
   "empty.materials.desc": "Ingesting and browsing external materials ships in a later release.",
   "empty.graph.title": "Graph",
@@ -324,4 +345,32 @@ export const en: Record<MsgKey, string> = {
   "memories.f.created": "Created",
   "memories.f.updated": "Updated",
   "chips.locked.title": "Company-tier policy, locked and not removable",
+
+  /* ── P3 threads view append block: concurrent PRs append after this block ── */
+  "threads.subtitle":
+    "Archive local AI-tool sessions with search, incremental scan and transcript browsing",
+  "threads.host.all": "All hosts",
+  "threads.search": "Search threads…",
+  "threads.scan": "Scan for new",
+  "threads.scan.done": "Scan done: {i} imported, {u} updated, {s} unchanged",
+  "threads.scan.errors": "({n} file errors)",
+  "threads.watcher.running": "Watcher running",
+  "threads.watcher.stopped": "Watcher stopped",
+  "threads.watcher.last": "Last scan {t}",
+  "threads.empty.title": "No threads yet",
+  "threads.empty.desc":
+    "Scan local AI-tool sessions, or import a single file via the REST API.",
+  "threads.messages": "{n} messages",
+  "threads.chip.impasse": "Impasse checks ×{n}",
+  "threads.chip.skills": "Verified skills ×{n}",
+  "threads.chip.crystals": "Crystal contributions ×{n}",
+  "threads.chip.prefs": "Preference extracts ×{n}",
+  "threads.action.distill": "Distill memory",
+  "threads.distill.pending":
+    "The distill queue ships with a later release; this thread is not queued yet.",
+  "threads.detail.back": "Back to list",
+  "threads.detail.meta": "{host} · {n} messages · {t}",
+  "threads.role.user": "User",
+  "threads.role.assistant": "Assistant",
+  "threads.load.fail": "Failed to load threads",
 };

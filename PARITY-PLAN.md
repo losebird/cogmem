@@ -98,10 +98,11 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 变更：扫描本地 AI 工具会话目录（Claude Code/Codex）、watcher 增量同步、转录视图、导入/导出
 - 结果：导入真实会话fixture，转录渲染，导出 roundtrip 一致
 - 验证：
-  - [ ] unit：watcher 增量去重测试
-  - [ ] live：导入 fixture 会话 + 导出 roundtrip sha256 一致
-  - [ ] perf：1000 消息会话导入 p95 < 5s；先测 trunk 基线
-- 评审门控：是
+  - [x] unit：`cargo test` 97/24/7/28/3 绿（worktree）；合并后主树复跑 97/24/7/30/3 绿；`scan_incremental_dedup` 与 `export_roundtrip_transcript_sha256_stable` 在内
+  - [x] live：P3-threads-light / P3-thread-transcript 读回，结果 chips 可见；watcher start→scan→stop 仅触及 fixture 根；导出 `transcript_sha256` 跨引擎相等
+  - [x] perf：1000 消息导入 ~62ms（5 次单跑 62/62/62/63/63），< 5s 盒 PASS；trunk 无 thread 模型故无基线，已记录
+- 评审门控：是——操作者已口头合并（2026-12-08）；合并 commit f52761a；分支即 GitHub PR #11
+- 遗留：结果 chips 的 skills/crystals/preferences 连接约定（`origin_uri='thread://<id>'`）待 P4 蒸馏写入，fresh 导入诚实显示 0；无 UI 文件导入按钮（REST 已覆盖）；host 身份为适配器注册的自由字符串
 
 ### P4 蒸馏队列与分诊 UX
 **Why**：内核已有 triage_distill/sleep_worker，缺用户面队列与分诊审阅；这是记忆质量的闸门。

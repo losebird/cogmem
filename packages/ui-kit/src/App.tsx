@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, getWs } from "./api";
+import ChatView from "./components/ChatView";
 import ContextChips from "./components/ContextChips";
 import DistillQueue from "./components/DistillQueue";
 import GraphView from "./components/GraphView";
@@ -38,6 +39,10 @@ function Shell({
 }) {
   const { t, lang } = useI18n();
   const [view, setView] = useState<ViewId>("home");
+  // ── P7 对话助手追加块（并发合并：新状态只加在本块内） ──
+  // 首页提问条带入的待问问题；记忆引用 chip 深链到检查器
+  const [chatSeed, setChatSeed] = useState<string | null>(null);
+  const [memInspector, setMemInspector] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -169,10 +174,29 @@ function Shell({
     switch (view) {
       case "home":
         return (
-          <Home onNavigate={go} onOpenSearch={() => setPaletteOpen(true)} />
+          <Home
+            onNavigate={go}
+            onOpenSearch={() => setPaletteOpen(true)}
+            onAsk={(q) => {
+              setChatSeed(q);
+              go("chat");
+            }}
+          />
         );
       case "memories":
-        return <MemoriesView />;
+        return <MemoriesView initialInspector={memInspector} />;
+      case "chat":
+        // ── P7 对话助手追加块（并发合并：新 case 只加在本块内） ──
+        return (
+          <ChatView
+            seedQuestion={chatSeed}
+            onSeedConsumed={() => setChatSeed(null)}
+            onOpenMemory={(id) => {
+              setMemInspector(id);
+              go("memories");
+            }}
+          />
+        );
       case "context":
         return <ContextChips />;
       case "skills":

@@ -72,7 +72,6 @@ export const ALL_ENTRIES: NavEntry[] = NAV_GROUPS.flatMap((g) => g.entries);
 export const PLACEHOLDER_VIEWS: ViewId[] = [
   "materials",
   "wiki",
-  "chat",
   "identity",
 ];
 

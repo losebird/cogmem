@@ -17,7 +17,7 @@ pub const CALENDAR_DAYS: i64 = 91;
 /// - `memories` = 活跃且未静音的语义单元；
 /// - `keywords` = 活跃语义单元 labels_json 的去重标签数；
 /// - `crystals` = 活跃结晶（unit_type='crystal'）；
-/// - `wiki_topics` = Wiki 主题页由 P6 生成，此前恒为 0（如实）。
+/// - `wiki_topics` = 已生成的 Wiki 主题页数（P6；未生成时为 0）。
 pub fn stats(conn: &Connection, ws: &str) -> Result<Value> {
     let memories: i64 = conn.query_row(
         "SELECT COUNT(*) FROM semantic_units
@@ -40,11 +40,16 @@ pub fn stats(conn: &Connection, ws: &str) -> Result<Value> {
         params![ws],
         |r| r.get(0),
     )?;
+    let wiki_topics: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM wiki_topics WHERE workspace_id = ?1",
+        params![ws],
+        |r| r.get(0),
+    )?;
     Ok(json!({
         "memories": memories,
         "keywords": keywords,
         "crystals": crystals,
-        "wiki_topics": 0,
+        "wiki_topics": wiki_topics,
     }))
 }
 

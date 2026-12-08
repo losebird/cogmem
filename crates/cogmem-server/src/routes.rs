@@ -89,6 +89,8 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::distill::router())
         // 知识图谱（P5）：总览/社区/节点详情/词表/消歧 + 重算与同步触发器
         .merge(crate::graph::router())
+        // Wiki（P6）：主题页生成/列表/详情/导出 + 知识树浏览（P6 追加块）
+        .merge(crate::wiki::router())
         // Streamable HTTP MCP（issue #8）：任意 MCP 宿主免子进程直挂；
         // 同一 rmcp 服务与工具面，POST/GET(SSE)/DELETE 由服务内部分派
         .route_service("/mcp", crate::mcp::CogmemMcp::http_service(state.clone()))

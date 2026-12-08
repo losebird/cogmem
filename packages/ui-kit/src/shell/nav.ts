@@ -68,10 +68,9 @@ export const NAV_GROUPS: NavGroup[] = [
 
 export const ALL_ENTRIES: NavEntry[] = NAV_GROUPS.flatMap((g) => g.entries);
 
-/** 尚未构建、渲染空态页的视图。 */
+/** 尚未构建、渲染空态页的视图。（P6：wiki 已落地，移出占位表） */
 export const PLACEHOLDER_VIEWS: ViewId[] = [
   "materials",
-  "wiki",
   "chat",
   "identity",
 ];

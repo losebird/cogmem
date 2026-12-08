@@ -25,6 +25,7 @@ export type IconName =
   | "mute"
   | "box"
   | "bell"
+  | "lock"
   | "send";
 
 const PATHS: Record<IconName, ReactElement> = {
@@ -156,6 +157,12 @@ const PATHS: Record<IconName, ReactElement> = {
     <>
       <path d="M12 4a6 6 0 0 1 6 6v3.5l1.8 3H4.2l1.8-3V10a6 6 0 0 1 6-6z" />
       <path d="M10 16.5a2 2 0 0 0 4 0" />
+    </>
+  ),
+  lock: (
+    <>
+      <rect x="5" y="10.5" width="14" height="9.5" rx="2" />
+      <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" />
     </>
   ),
   send: (

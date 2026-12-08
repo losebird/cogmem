@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod events;
 pub mod mcp;
+pub mod memories;
 pub mod routes;
 pub mod state;
 pub mod stats;

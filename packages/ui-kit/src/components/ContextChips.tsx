@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
+import { Icon } from "../shell/icons";
 import { PageHeader } from "../shell/ui";
 
 /**
@@ -11,6 +12,7 @@ import { PageHeader } from "../shell/ui";
  */
 export default function ContextChips() {
   const { t } = useI18n();
+  const lockedTitle = t("chips.locked.title");
   const [query, setQuery] = useState("");
   const [pack, setPack] = useState<any>(null);
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
@@ -82,8 +84,13 @@ export default function ContextChips() {
                       ? "border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-fg)]"
                       : "bg-[var(--accent-soft)] text-[var(--accent-fg)]"
                   }`}
-                  title={`${p.rule_text}\n${p.doc_uri}`}
+                  title={`${p.rule_text}\n${p.doc_uri}${p.locked ? `\n${lockedTitle}` : ""}`}
                 >
+                  {p.locked && (
+                    <span className="mr-1 inline-flex translate-y-[2px]">
+                      <Icon name="lock" size={11} />
+                    </span>
+                  )}
                   {p.locked && "[TRUSTED_POLICY] "}
                   {p.scope_tier}/{p.effect} · {p.title}
                 </span>

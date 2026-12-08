@@ -1305,6 +1305,336 @@ async fn propose_memory_is_searchable_as_draft_ryow() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+// ── P2 记忆视图（列表 / 批量 preview+commit / 409 / 幂等 / 10k p95） ────
+
+/// 直插语义单元（测试种子；列齐 NOT NULL 无默认者）。
+fn seed_memory(
+    conn: &mut rusqlite::Connection,
+    ws: &str,
+    id: &str,
+    unit_type: &str,
+    scope: &str,
+    state: &str,
+    gist: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO semantic_units (id, workspace_id, space_id, scope_tier, unit_type, gist,
+            lifecycle_state, created_at, updated_at, last_accessed_at, origin_uri, content_sha256)
+         VALUES (?1, ?2, 'default', ?3, ?4, ?5, ?6,
+                 '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z',
+                 '2026-12-01T00:00:00.000Z', 'seed://p2', 'sha')",
+        rusqlite::params![id, ws, scope, unit_type, gist, state],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memories_list_bulk_flow_and_conflict() {
+    let env = test_env();
+    let app = router(env.state.clone());
+    let ro = env.state.tokens.read_only_token();
+    let as_ = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+
+    // 无 token → 401
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/memories", None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // 种子：3 active + 1 archived
+    env.state
+        .engine
+        .writer()
+        .write_json(|conn| {
+            seed_memory(conn, "ws-p2", "su_1", "fact", "company", "active", "红线：禁止裸金属操作")?;
+            seed_memory(conn, "ws-p2", "su_2", "preference", "personal", "active", "客户偏好 PDF 报表")?;
+            seed_memory(conn, "ws-p2", "su_3", "decision", "workspace", "active", "发版窗口定在周五")?;
+            seed_memory(conn, "ws-p2", "su_4", "learning", "personal", "archived", "旧教训归档")?;
+            Ok(json!({}))
+        })
+        .unwrap();
+
+    // read_only 可列表；counts 与筛选
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/memories?workspace_id=ws-p2", Some(&ro), None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["total"], 4);
+    assert_eq!(v["counts"]["all"], 4);
+    assert_eq!(v["counts"]["active"], 3);
+    assert_eq!(v["counts"]["archived"], 1);
+
+    // q 子串 + scope 筛选
+    let r = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/memories?workspace_id=ws-p2&q=红线&scope=company",
+            Some(&ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["items"][0]["id"], "su_1");
+
+    // archived tab
+    let r = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/memories?workspace_id=ws-p2&state=archived",
+            Some(&ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["items"][0]["lifecycle_state"], "archived");
+
+    // 批量写路径仅 admin：agent → 403
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/preview",
+            Some(&as_),
+            None,
+            Some(json!({"workspace_id": "ws-p2", "op": "delete", "ids": ["su_2"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // preview：缺失 id 标记 missing，不计入 count
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/preview",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-p2", "op": "move", "target_state": "archived",
+                "ids": ["su_2", "su_3", "su_nope"]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let pv = body_json(r).await;
+    assert_eq!(pv["count"], 2);
+    assert!(
+        pv["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "su_nope" && i["reason"] == "missing"),
+        "preview: {pv}"
+    );
+
+    // commit：move → archived
+    let expected: Vec<Value> = pv["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["eligible"] == true)
+        .map(|i| json!({"id": i["id"], "revision": i["revision"]}))
+        .collect();
+    let body = json!({
+        "workspace_id": "ws-p2", "op": "move", "target_state": "archived",
+        "idempotency_key": "k-bulk-1", "expected": expected,
+    });
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/commit",
+            Some(&admin),
+            None,
+            Some(body.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let cv = body_json(r).await;
+    assert_eq!(cv["ok"], 2);
+    assert_eq!(cv["replayed"], false);
+
+    // 提交生效：archived 3 条
+    let r = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/memories?workspace_id=ws-p2&state=archived",
+            Some(&ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(r).await["total"], 3);
+
+    // 同键重放 → replayed=true 且不重复执行
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/commit",
+            Some(&admin),
+            None,
+            Some(body),
+        ))
+        .await
+        .unwrap();
+    let cv = body_json(r).await;
+    assert_eq!(cv["replayed"], true);
+    assert_eq!(cv["ok"], 2);
+
+    // 409：preview 后外部改动 updated_at → commit 冲突
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/preview",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-p2", "op": "delete", "ids": ["su_4"]})),
+        ))
+        .await
+        .unwrap();
+    let pv = body_json(r).await;
+    let rev = pv["items"][0]["revision"].as_str().unwrap().to_string();
+    env.state
+        .engine
+        .writer()
+        .write_json(|conn| {
+            conn.execute(
+                "UPDATE semantic_units SET updated_at = '2027-01-01T00:00:00.000Z' WHERE id = 'su_4'",
+                [],
+            )?;
+            Ok(json!({}))
+        })
+        .unwrap();
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/commit",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-p2", "op": "delete", "idempotency_key": "k-bulk-2",
+                "expected": [{"id": "su_4", "revision": rev}]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+
+    // 删除 happy path：重新 preview 取新 revision → commit → removed 退出全 tab
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/preview",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-p2", "op": "delete", "ids": ["su_4"]})),
+        ))
+        .await
+        .unwrap();
+    let pv = body_json(r).await;
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/commit",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-p2", "op": "delete", "idempotency_key": "k-bulk-3",
+                "expected": [{"id": "su_4", "revision": pv["items"][0]["revision"]}]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["ok"], 1);
+    let r = app
+        .oneshot(req("GET", "/v1/memories?workspace_id=ws-p2", Some(&ro), None, None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(r).await["total"], 3);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// 性能门禁：10k 行种子下列表 p95 < 100ms（PARITY-PLAN P2 验收）。
+#[tokio::test]
+async fn memories_list_p95_below_100ms_at_10k_rows() {
+    let env = test_env();
+    let app = router(env.state.clone());
+    let ro = env.state.tokens.read_only_token();
+
+    env.state
+        .engine
+        .writer()
+        .write_json(|conn| {
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (
+                    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+                 INSERT INTO semantic_units
+                    (id, workspace_id, space_id, scope_tier, unit_type, gist, lifecycle_state,
+                     created_at, updated_at, last_accessed_at, origin_uri, content_sha256)
+                 SELECT 'su_p' || i, 'ws-perf', 'default', 'workspace', 'fact',
+                        'seed perf memory ' || i, 'active',
+                        '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z',
+                        '2026-12-01T00:00:00.000Z', 'seed://perf', 'sha'
+                 FROM n",
+                [],
+            )?;
+            Ok(json!({}))
+        })
+        .unwrap();
+
+    let mut lat = Vec::new();
+    for _ in 0..60 {
+        let t0 = std::time::Instant::now();
+        let r = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                "/v1/memories?workspace_id=ws-perf&limit=50",
+                Some(&ro),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = body_json(r).await;
+        lat.push(t0.elapsed().as_millis() as u64);
+    }
+    lat.sort_unstable();
+    let p95 = lat[(lat.len() as f64 * 0.95).ceil() as usize - 1];
+    println!(
+        "memories_list p95 = {p95}ms @ 10k rows (n=60, max={}ms)",
+        lat[lat.len() - 1]
+    );
+    assert!(p95 < 100, "p95 {p95}ms >= 100ms gate");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 // ── P1b 首页只读聚合（stats / activity） ───────────────────────────────
 
 #[tokio::test]

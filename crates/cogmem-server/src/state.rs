@@ -203,6 +203,8 @@ pub struct AppState {
     pub events: Arc<crate::events::EventBus>,
     /// LLM 双模型路由（issue #4）：凭据存在时构造；None = Zero-LLM 降级。
     pub llm: Option<Arc<cogmem_core::config::model_router::LlmRouter>>,
+    /// 会话 watcher 生命周期（P3）：手动启停 + 增量扫描。
+    pub threads_watcher: Arc<crate::threads::WatcherCtl>,
 }
 
 impl AppState {
@@ -224,6 +226,7 @@ impl AppState {
                 )
             })
             .map(Arc::new);
+        let threads_watcher = Arc::new(crate::threads::WatcherCtl::new(engine.clone()));
         Self {
             engine,
             tokens,
@@ -235,6 +238,7 @@ impl AppState {
             ),
             events: Arc::new(crate::events::EventBus::default()),
             llm,
+            threads_watcher,
         }
     }
 

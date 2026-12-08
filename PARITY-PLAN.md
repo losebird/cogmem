@@ -195,7 +195,7 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
   - [x] live：NSIS 静装 %LOCALAPPDATA%\CogMem（侧车 cogmem.exe 与主程序同目录）→隔离 COGMEM_HOME 启动→截图 P10-installed-onboarding / P10-installed-home 读回真实 UI；导入→蒸馏 smoke SMOKE_OK（6 消息 imported→enqueue queued→process done，队列行 queued→done，3 候选待分诊）
   - [x] perf：安装包 16,794,357 B = 16.0 MiB < 150MB；trunk 基线 N/A（trunk 无安装包产物，P10 首次打包，同 P3/P5 先例）
 - 评审门控：否
-- 遗留：mac/linux 打包仅 CI 可证（release.yml 矩阵上传 workflow artifact，本机无两平台运行时）；macOS x64 dmg 在 arm64 runner 交叉编译（bundler 标 experimental）；WebView2 用默认 downloadBootstrapper（Win11 自带）；tauri-cli 每次 tauri build 会重写 apps/desktop/Cargo.toml（`features = []` 规范化），随本包提交
+- 遗留：mac/linux 打包仅 CI 可证（release.yml 矩阵上传 workflow artifact，本机无两平台运行时）；macOS x64 dmg 在 arm64 runner 交叉编译（bundler 标 experimental）；WebView2 用默认 downloadBootstrapper（Win11 自带）；tauri-cli 每次 tauri build 会重写 apps/desktop/Cargo.toml（`features = []` 规范化），随本包提交；externalBin 使干净 checkout 的 cargo test/CI 构建失败，已修 9222c4f（build.rs 缺侧车时生成 0 字节占位 + cargo:warning；main.rs 探测跳过 0 字节候选；release 腿仍先 stage 真二进制）
 
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 

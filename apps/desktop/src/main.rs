@@ -203,7 +203,8 @@ fn resolve_cogmem_bin() -> Option<PathBuf> {
             // 开发树里本目录只有 cogmem-desktop，不会误命中。
             for name in ["cogmem", "cogmem.exe"] {
                 let cand = dir.join(name);
-                if cand.is_file() {
+                // 跳过 0 字节占位侧车（build.rs 在干净 checkout 生成，见其注释）
+                if cand.is_file() && cand.metadata().map(|m| m.len() > 0).unwrap_or(false) {
                     return Some(cand);
                 }
             }

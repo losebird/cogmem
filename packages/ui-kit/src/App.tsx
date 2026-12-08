@@ -225,7 +225,8 @@ function Shell({
       case "context":
         return <ContextChips />;
       case "skills":
-        return <SkillWorldPanel />;
+        // ── FX2 追加块：技能页联动批量审阅（并发合并：只加在本块内） ──
+        return <SkillWorldPanel onNavigate={go} />;
       case "workspace":
         return <ExtendedMindWorkspace />;
       case "digest":

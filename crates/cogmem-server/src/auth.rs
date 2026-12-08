@@ -85,6 +85,24 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/v1/chat" {
         return Some(Scope::ReadOnly);
     }
+    // P9 追加：红线干跑为零 LLM 只读（POST read_only，同 context-pack 先例）；
+    // onboarding/设置/实验室/诊断/首页追加：读 read_only，写治理 admin
+    if path == "/v1/redline/dryrun" {
+        return Some(Scope::ReadOnly);
+    }
+    if path == "/v1/settings/llm"
+        || path.starts_with("/v1/settings/llm/")
+        || path == "/v1/labs"
+        || path.starts_with("/v1/onboarding/")
+        || path == "/v1/diagnostics"
+        || path == "/v1/home-extras"
+        || path == "/v1/policies/docs"
+    {
+        return Some(match m {
+            "GET" => Scope::ReadOnly,
+            _ => Scope::Admin,
+        });
+    }
     match (m, path) {
         ("POST", "/v1/observe") => Some(Scope::AgentStandard),
         ("PUT", "/v1/working-memory") => Some(Scope::Admin),

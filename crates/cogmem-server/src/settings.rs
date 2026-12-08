@@ -1,0 +1,393 @@
+//! P9 设置/实验室/Onboarding/诊断 REST。
+//!
+//! - 服务商配置：凭据仍走既有 `<home>/credentials.json` 通道（[`Credentials`]），
+//!   响应**绝不**回显 api_key；保存后运行中的路由器不热替换（重启生效，UI 如实标注），
+//!   验证/取模型列表用请求内凭据即时执行；
+//! - 实验室：`<home>/labs.json` 开关，实验特性以 [`LabsConfig::enabled`] 为门隔离；
+//! - Onboarding：首启标记 `<home>/onboarding.json`；fresh = 真相源无任何数据；
+//! - 诊断：只读聚合真相源计数 / FTS 投影健康 / 投影状态，恢复动作复用既有
+//!   `/v1/rebuild`、`/v1/export`、`/v1/restore`。
+
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Json;
+use cogmem_core::config::credentials::{
+    DEFAULT_REFLEX_MODEL, DEFAULT_SYNTHESIS_MODEL, Credentials,
+};
+use cogmem_core::config::labs::{KNOWN_LABS, LabsConfig};
+use cogmem_core::error::{CogMemError, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/settings/llm",
+            get(get_llm_settings).post(save_llm_settings),
+        )
+        .route("/v1/settings/llm/validate", post(validate_llm))
+        .route("/v1/settings/llm/models", post(list_models))
+        .route("/v1/labs", get(get_labs).put(put_labs))
+        .route("/v1/onboarding/status", get(onboarding_status))
+        .route("/v1/onboarding/complete", post(onboarding_complete))
+        .route("/v1/diagnostics", get(diagnostics))
+}
+
+fn err(e: CogMemError) -> Response {
+    let code =
+        StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (code, Json(json!({ "error": e.to_string() }))).into_response()
+}
+
+fn ok(v: Value) -> Response {
+    (StatusCode::OK, Json(v)).into_response()
+}
+
+// ── 服务商配置 ─────────────────────────────────────────────────────────
+
+/// `GET /v1/settings/llm` — 当前服务商状态（read_only；绝不含 api_key）。
+async fn get_llm_settings(State(state): State<AppState>) -> Response {
+    let creds = Credentials::load(state.engine.home());
+    ok(match creds {
+        Some(c) => json!({
+            "configured": true,
+            "provider": c.provider,
+            "reflex_model": c.reflex_model,
+            "synthesis_model": c.synthesis_model,
+            "base_url_set": c.base_url.as_deref().unwrap_or("").trim().chars().count() > 0,
+            "bearer_auth": c.bearer_auth,
+            "rerank": c.rerank,
+        }),
+        None => json!({ "configured": false }),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmBody {
+    provider: String,
+    api_key: String,
+    #[serde(default)]
+    reflex_model: Option<String>,
+    #[serde(default)]
+    synthesis_model: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    bearer_auth: bool,
+    #[serde(default)]
+    rerank: bool,
+}
+
+impl LlmBody {
+    fn to_credentials(&self) -> Result<Credentials> {
+        let c = Credentials {
+            provider: self.provider.clone(),
+            api_key: self.api_key.clone(),
+            reflex_model: self
+                .reflex_model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_REFLEX_MODEL.to_string()),
+            synthesis_model: self
+                .synthesis_model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SYNTHESIS_MODEL.to_string()),
+            rerank: self.rerank,
+            base_url: self.base_url.clone(),
+            bearer_auth: self.bearer_auth,
+        };
+        c.validated()?;
+        // 离线构造复验（provider 方言支持面）
+        cogmem_core::config::model_router::LlmRouter::from_credentials(&c)?;
+        Ok(c)
+    }
+}
+
+/// `POST /v1/settings/llm` — 保存凭据（admin）。响应不含 api_key。
+async fn save_llm_settings(State(state): State<AppState>, Json(body): Json<LlmBody>) -> Response {
+    let creds = match body.to_credentials() {
+        Ok(c) => c,
+        Err(e) => return err(e),
+    };
+    if let Err(e) = creds.save(state.engine.home()) {
+        return err(CogMemError::Invalid(format!("save credentials: {e}")));
+    }
+    ok(json!({
+        "saved": true,
+        "provider": creds.provider,
+        // 运行中的 LlmRouter 不热替换：重启守护进程后 critic/rerank 生效（如实标注）
+        "applies_after_restart": true,
+    }))
+}
+
+/// `POST /v1/settings/llm/validate` — 验证凭据（admin）。
+/// body 缺省用已保存凭据；先离线构造，再 15s 超时活体探针（零成本单轮补全）。
+/// 响应只含 ok/error/延迟，绝不含 api_key。
+async fn validate_llm(State(state): State<AppState>, Json(body): Json<Option<LlmBody>>) -> Response {
+    let creds = match body {
+        Some(b) => match b.to_credentials() {
+            Ok(c) => c,
+            Err(e) => return err(e),
+        },
+        None => match Credentials::load(state.engine.home()) {
+            Some(c) => c,
+            None => {
+                return err(CogMemError::Invalid(
+                    "no credentials saved; submit provider + api_key".into(),
+                ))
+            }
+        },
+    };
+    let router = match cogmem_core::config::model_router::LlmRouter::from_credentials(&creds) {
+        Ok(r) => r,
+        Err(e) => return err(e),
+    };
+    let t0 = std::time::Instant::now();
+    let probe = tokio::time::timeout(
+        Duration::from_secs(15),
+        router.complete("Reply with the single word: OK", false),
+    )
+    .await;
+    match probe {
+        Ok(Ok(_)) => ok(json!({
+            "ok": true,
+            "provider": creds.provider,
+            "latency_ms": t0.elapsed().as_millis() as u64,
+        })),
+        Ok(Err(e)) => ok(json!({
+            "ok": false,
+            "provider": creds.provider,
+            "error": e.to_string(),
+            "latency_ms": t0.elapsed().as_millis() as u64,
+        })),
+        Err(_) => ok(json!({
+            "ok": false,
+            "provider": creds.provider,
+            "error": "probe timeout (15s)",
+            "latency_ms": 15_000u64,
+        })),
+    }
+}
+
+/// `POST /v1/settings/llm/models` — 拉取模型列表（admin；仅网络动作）。
+/// OpenAI 兼容方言走 GET {base}/models；anthropic 走 GET {base}/v1/models。
+/// body 缺省用已保存凭据。失败返回错误信息（UI 回落手输模型名）。
+async fn list_models(State(state): State<AppState>, Json(body): Json<Option<LlmBody>>) -> Response {
+    let creds = match body {
+        Some(b) => match b.to_credentials() {
+            Ok(c) => c,
+            Err(e) => return err(e),
+        },
+        None => match Credentials::load(state.engine.home()) {
+            Some(c) => c,
+            None => {
+                return err(CogMemError::Invalid(
+                    "no credentials saved; submit provider + api_key".into(),
+                ))
+            }
+        },
+    };
+    let base = creds
+        .base_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| {
+            if creds.provider == "anthropic" {
+                "https://api.anthropic.com".to_string()
+            } else {
+                "https://api.deepseek.com".to_string()
+            }
+        });
+    let url = if creds.provider == "anthropic" {
+        format!("{base}/v1/models")
+    } else {
+        format!("{base}/models")
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return err(CogMemError::Invalid(format!("http client: {e}"))),
+    };
+    let mut req = client.get(&url);
+    if creds.provider == "anthropic" {
+        req = req.header("anthropic-version", "2023-06-01");
+        if creds.bearer_auth {
+            req = req.bearer_auth(&creds.api_key);
+        } else {
+            req = req.header("x-api-key", &creds.api_key);
+        }
+    } else {
+        req = req.bearer_auth(&creds.api_key);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let models: Vec<String> = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("data")
+                        .and_then(|d| d.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
+                                .map(|s| s.to_string())
+                                .collect()
+                        })
+                })
+                .unwrap_or_default();
+            ok(json!({ "models": models }))
+        }
+        Ok(resp) => err(CogMemError::Invalid(format!(
+            "model list fetch failed: HTTP {}",
+            resp.status()
+        ))),
+        Err(e) => err(CogMemError::Invalid(format!("model list fetch failed: {e}"))),
+    }
+}
+
+// ── 实验室开关 ─────────────────────────────────────────────────────────
+
+/// `GET /v1/labs` — 注册表 + 当前开关（read_only）。
+async fn get_labs(State(state): State<AppState>) -> Response {
+    let labs = LabsConfig::load(state.engine.home());
+    ok(json!({
+        "labs": KNOWN_LABS.iter().map(|id| json!({
+            "id": id,
+            "enabled": labs.enabled(id),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct LabsBody {
+    flags: std::collections::BTreeMap<String, bool>,
+}
+
+/// `PUT /v1/labs` — 置开关（admin；未登记 ID 拒绝）。
+async fn put_labs(State(state): State<AppState>, Json(body): Json<LabsBody>) -> Response {
+    let mut labs = LabsConfig::load(state.engine.home());
+    for (id, on) in &body.flags {
+        if let Err(e) = labs.set(id, *on) {
+            return err(e);
+        }
+    }
+    if let Err(e) = labs.save(state.engine.home()) {
+        return err(CogMemError::Invalid(format!("save labs: {e}")));
+    }
+    ok(json!({
+        "labs": KNOWN_LABS.iter().map(|id| json!({
+            "id": id,
+            "enabled": labs.enabled(id),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+// ── Onboarding ─────────────────────────────────────────────────────────
+
+/// `GET /v1/onboarding/status` — 首启状态（read_only）。
+/// fresh = 真相源无任何语义记忆/事件/会话；completed = onboarding.json 已落盘。
+async fn onboarding_status(State(state): State<AppState>) -> Response {
+    let home = state.engine.home().to_path_buf();
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = engine.read_conn()?;
+        let count = |sql: &str| -> i64 {
+            conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0)
+        };
+        let fresh = count("SELECT COUNT(*) FROM semantic_units") == 0
+            && count("SELECT COUNT(*) FROM event_traces") == 0
+            && count("SELECT COUNT(*) FROM threads") == 0;
+        Ok(json!({
+            "fresh": fresh,
+            "completed": home.join("onboarding.json").exists(),
+        }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// `POST /v1/onboarding/complete` — 落盘首启完成标记（admin；幂等）。
+async fn onboarding_complete(State(state): State<AppState>) -> Response {
+    let home = state.engine.home().to_path_buf();
+    let body = json!({
+        "completed_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
+    match std::fs::write(home.join("onboarding.json"), body.to_string()) {
+        Ok(_) => ok(json!({ "completed": true })),
+        Err(e) => err(CogMemError::Invalid(format!("write onboarding.json: {e}"))),
+    }
+}
+
+// ── 存储诊断 ───────────────────────────────────────────────────────────
+
+/// `GET /v1/diagnostics` — 存储诊断只读聚合（read_only）。
+/// 恢复动作复用既有端点：`POST /v1/rebuild`（admin）、`/v1/export`、`/v1/restore`（admin）。
+async fn diagnostics(State(state): State<AppState>) -> Response {
+    let home = state.engine.home().to_path_buf();
+    let engine = state.engine.clone();
+    let projection = state.engine.projection_status().ok();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = engine.read_conn()?;
+        let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
+        let db_bytes = std::fs::metadata(home.join("cogmem.db")).map(|m| m.len()).unwrap_or(0);
+        let fts_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='search_fts'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)?;
+        let fts_rows: i64 = if fts_exists {
+            conn.query_row("SELECT COUNT(*) FROM search_fts", [], |r| r.get(0))?
+        } else {
+            0
+        };
+        // FTS 是纯投影：真相源应索引行数（active/draft 非静音语义 + 非 tombstone 事件）
+        let expected: i64 = count(
+            "SELECT (SELECT COUNT(*) FROM semantic_units
+                      WHERE lifecycle_state IN ('active','draft') AND muted = 0)
+                  + (SELECT COUNT(*) FROM event_traces WHERE event_type != 'tombstone')",
+        )?;
+        let onboarding_done = home.join("onboarding.json").exists();
+        Ok(json!({
+            "db_bytes": db_bytes,
+            "counts": {
+                "semantic_units": count("SELECT COUNT(*) FROM semantic_units")?,
+                "semantic_active": count("SELECT COUNT(*) FROM semantic_units WHERE lifecycle_state='active' AND muted=0")?,
+                "event_traces": count("SELECT COUNT(*) FROM event_traces")?,
+                "procedural_skills": count("SELECT COUNT(*) FROM procedural_skills")?,
+                "threads": count("SELECT COUNT(*) FROM threads")?,
+                "policies_active": count("SELECT COUNT(*) FROM world_policies WHERE lifecycle_state='active'")?,
+                "policies_superseded": count("SELECT COUNT(*) FROM world_policies WHERE lifecycle_state='superseded'")?,
+                "distill_queue": count("SELECT COUNT(*) FROM distill_queue")?,
+            },
+            "search_index": {
+                "exists": fts_exists,
+                "rows": fts_rows,
+                "expected": expected,
+                "consistent": fts_exists && fts_rows == expected,
+            },
+            "credentials_configured": Credentials::load(&home).is_some(),
+            "onboarding_completed": onboarding_done,
+            "projection": projection.map(|p| serde_json::to_value(p).unwrap_or(Value::Null)),
+        }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}

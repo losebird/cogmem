@@ -27,7 +27,10 @@ export type IconName =
   | "box"
   | "bell"
   | "lock"
-  | "send";
+  | "send"
+  /* P9 追加 */
+  | "shield"
+  | "gauge";
 
 const PATHS: Record<IconName, ReactElement> = {
   home: (
@@ -175,6 +178,20 @@ const PATHS: Record<IconName, ReactElement> = {
     <>
       <path d="M12 19V5" />
       <path d="m6 11 6-6 6 6" />
+    </>
+  ),
+  // P9 追加
+  shield: (
+    <>
+      <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z" />
+      <path d="m9 11.5 2 2 4-4.5" />
+    </>
+  ),
+  gauge: (
+    <>
+      <path d="M4 14a8 8 0 1 1 16 0" />
+      <path d="M12 14l3.5-3.5" />
+      <path d="M3 18h18" />
     </>
   ),
 };

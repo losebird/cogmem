@@ -74,8 +74,50 @@ pub struct Verdict {
     pub evaluated: usize,
 }
 
+/// P9 红线试跑：全量适用规则 + 命中标记（零 LLM 只读面）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleHit {
+    pub id: String,
+    pub scope_tier: String,
+    pub effect: String,
+    pub title: String,
+    pub rule_text: String,
+    pub doc_uri: String,
+    pub hit: bool,
+}
+
 /// 对 (object, action, params) 求全部适用 active 规则并三级裁决。
 pub fn evaluate(conn: &Connection, workspace_id: &str, facts: &PolicyFacts) -> Result<Verdict> {
+    let (decision, rules, evaluated) = evaluate_verbose(conn, workspace_id, facts)?;
+    let mut matched: Vec<PolicyCitation> = rules
+        .iter()
+        .filter(|r| r.hit)
+        .map(|r| PolicyCitation {
+            policy_id: r.id.clone(),
+            scope_tier: r.scope_tier.clone(),
+            effect: r.effect.clone(),
+            title: r.title.clone(),
+            rule_text: r.rule_text.clone(),
+            doc_uri: r.doc_uri.clone(),
+            hit: true,
+        })
+        .collect();
+    // 裁决 = 命中集合的最大严格度；deny > require > warn（稳定序，同级保持查询序）
+    matched.sort_by(|a, b| effect_to_decision(&b.effect).cmp(&effect_to_decision(&a.effect)));
+    Ok(Verdict {
+        decision,
+        matched,
+        evaluated,
+    })
+}
+
+/// 求值全量适用规则：返回 (裁决, 带命中标记的规则全集, 参与求值数)。
+/// `evaluate` 与 P9 红线试跑器共用此真相路径（零 LLM）。
+pub fn evaluate_verbose(
+    conn: &Connection,
+    workspace_id: &str,
+    facts: &PolicyFacts,
+) -> Result<(Decision, Vec<RuleHit>, usize)> {
     let now_s = now();
     let mut stmt = conn.prepare(
         "SELECT id, scope_tier, effect, title, rule_text, rule_expr_json, doc_uri
@@ -110,7 +152,7 @@ pub fn evaluate(conn: &Connection, workspace_id: &str, facts: &PolicyFacts) -> R
         .collect::<Vec<_>>();
 
     let params_str = facts.params.to_string();
-    let mut hits: Vec<(Decision, PolicyCitation)> = Vec::new();
+    let mut rules: Vec<RuleHit> = Vec::new();
     for (id, tier, effect, title, rule_text, expr, doc_uri) in &rows {
         let hit = match expr {
             // 无表达式 = 无条件适用（如"此类操作必须确认"）
@@ -125,32 +167,26 @@ pub fn evaluate(conn: &Connection, workspace_id: &str, facts: &PolicyFacts) -> R
                 }
             },
         };
-        if hit {
-            hits.push((
-                effect_to_decision(effect),
-                PolicyCitation {
-                    policy_id: id.clone(),
-                    scope_tier: tier.clone(),
-                    effect: effect.clone(),
-                    title: title.clone(),
-                    rule_text: rule_text.clone(),
-                    doc_uri: doc_uri.clone(),
-                    hit: true,
-                },
-            ));
-        }
+        rules.push(RuleHit {
+            id: id.clone(),
+            scope_tier: tier.clone(),
+            effect: effect.clone(),
+            title: title.clone(),
+            rule_text: rule_text.clone(),
+            doc_uri: doc_uri.clone(),
+            hit,
+        });
     }
 
     // 裁决 = 命中集合的最大严格度；deny > require > warn
-    let decision = hits.iter().map(|(d, _)| *d).max().unwrap_or(Decision::Allow);
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
-    let matched = hits.into_iter().map(|(_, c)| c).collect();
+    let decision = rules
+        .iter()
+        .filter(|r| r.hit)
+        .map(|r| effect_to_decision(&r.effect))
+        .max()
+        .unwrap_or(Decision::Allow);
 
-    Ok(Verdict {
-        decision,
-        matched,
-        evaluated: rows.len(),
-    })
+    Ok((decision, rules, rows.len()))
 }
 
 #[cfg(test)]

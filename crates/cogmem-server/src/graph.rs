@@ -247,7 +247,7 @@ async fn objects(State(state): State<AppState>, Query(q): Query<OverviewQuery>) 
     read_task!(state, ws, |conn: &Connection, ws: &str| -> Result<Value> {
         let mut stmt = conn.prepare(
             "SELECT id, system_id, name, display_name, aliases_json, primary_key,
-                    schema_version, updated_at
+                    schema_version, updated_at, fields_json
              FROM world_objects WHERE workspace_id = ?1
              ORDER BY system_id, name",
         )?;
@@ -263,6 +263,7 @@ async fn objects(State(state): State<AppState>, Query(q): Query<OverviewQuery>) 
                     "primary_key": r.get::<_, String>(5)?,
                     "schema_version": r.get::<_, i64>(6)?,
                     "updated_at": r.get::<_, String>(7)?,
+                    "fields": r.get::<_, String>(8)?,
                 }))
             })?
             .collect();

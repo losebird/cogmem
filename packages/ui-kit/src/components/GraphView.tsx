@@ -70,6 +70,7 @@ interface ObjRow {
   primary_key: string;
   schema_version: number;
   updated_at: string;
+  fields?: string;
 }
 interface EntityRow {
   id: string;
@@ -426,6 +427,8 @@ export default function GraphView(): ReactElement {
   const [selected, setSelected] = useState<string | null>(null);
   const [edgeSel, setEdgeSel] = useState<GEdge | null>(null);
   const [hover, setHover] = useState<string | null>(null);
+  const [selObj, setSelObj] = useState<string | null>(null);
+  const [selActions, setSelActions] = useState<any[] | null>(null);
   const [detail, setDetail] = useState<NodeDetail | null>(null);
   const [objects, setObjects] = useState<ObjRow[] | null>(null);
   const [ents, setEnts] = useState<{ entities: EntityRow[]; xrefs: XrefRow[] } | null>(null);
@@ -476,6 +479,27 @@ export default function GraphView(): ReactElement {
         .catch(() => setEnts({ entities: [], xrefs: [] }));
     }
   }, [tab, objects, ents]);
+
+  useEffect(() => {
+    if (tab !== "objects" || !selObj) {
+      setSelActions(null);
+      return;
+    }
+    api
+      .get(
+        `/v1/ontology/inspect?workspace_id=${encodeURIComponent(getWs())}&object_id=${encodeURIComponent(selObj)}`,
+      )
+      .then((v: any) => setSelActions(Array.isArray(v?.actions) ? v.actions : []))
+      .catch(() => setSelActions([]));
+  }, [tab, selObj]);
+
+  const alignOf = (eid: string) => {
+    const xs = (ents?.xrefs ?? []).filter((x: any) => x.canonical_entity_id === eid);
+    if (xs.some((x: any) => x.verified)) return t("graph.ent.align.verified");
+    const systems = new Set(xs.map((x: any) => x.system_id));
+    if (systems.size >= 2) return t("graph.ent.align.multi");
+    return t("graph.ent.align.single");
+  };
 
   // 容器尺寸 → canvas
   useEffect(() => {
@@ -1025,40 +1049,113 @@ export default function GraphView(): ReactElement {
       )}
 
       {tab === "objects" && (
-        <Card className="p-2">
-          {objects === null ? (
-            <p className="p-3 text-sm text-[var(--muted)]">…</p>
-          ) : objects.length === 0 ? (
-            <p className="p-3 text-sm text-[var(--muted)]">{t("graph.objects.empty")}</p>
-          ) : (
-            <table className="w-full text-left text-xs">
-              <thead className="text-[var(--muted)]">
-                <tr>
-                  <th className="px-2 py-1.5 font-medium">{t("graph.col.object")}</th>
-                  <th className="px-2 py-1.5 font-medium">{t("graph.col.system")}</th>
-                  <th className="px-2 py-1.5 font-medium">{t("graph.col.aliases")}</th>
-                  <th className="px-2 py-1.5 font-medium">{t("graph.col.key")}</th>
-                  <th className="px-2 py-1.5 font-medium">{t("graph.col.version")}</th>
-                  <th className="px-2 py-1.5 font-medium">{t("graph.col.updated")}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border)]">
-                {objects.map((o) => (
-                  <tr key={o.id}>
-                    <td className="px-2 py-1.5 font-medium">{o.display_name || o.name}</td>
-                    <td className="px-2 py-1.5 text-[var(--muted)]">{o.system_id}</td>
-                    <td className="px-2 py-1.5 text-[var(--muted)]">
-                      {o.aliases.join(", ") || "—"}
-                    </td>
-                    <td className="px-2 py-1.5 text-[var(--muted)]">{o.primary_key}</td>
-                    <td className="px-2 py-1.5 text-[var(--muted)]">v{o.schema_version}</td>
-                    <td className="px-2 py-1.5 text-[var(--muted)]">{o.updated_at}</td>
-                  </tr>
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-[220px_1fr_1fr]">
+          <Card className="p-2">
+            <div className="mb-1 text-xs font-semibold text-[var(--muted)]">
+              {t("graph.obj.pick")}
+            </div>
+            {objects === null ? (
+              <p className="p-2 text-xs text-[var(--muted)]">…</p>
+            ) : objects.length === 0 ? (
+              <p className="p-2 text-xs text-[var(--muted)]">{t("graph.objects.empty")}</p>
+            ) : (
+              <div className="flex max-h-72 flex-col gap-1 overflow-auto">
+                {objects.map((o: any) => (
+                  <button
+                    key={o.id}
+                    onClick={() => setSelObj(o.id)}
+                    className={
+                      "rounded px-2 py-1 text-left text-xs " +
+                      (selObj === o.id
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-fg)]"
+                        : "hover:bg-[var(--hover)]")
+                    }
+                  >
+                    {o.display_name || o.name}
+                    <span className="ml-1 text-[var(--muted)]">· {o.system_id}</span>
+                  </button>
                 ))}
-              </tbody>
-            </table>
-          )}
-        </Card>
+              </div>
+            )}
+          </Card>
+          <Card className="p-2">
+            <div className="mb-1 text-xs font-semibold text-[var(--muted)]">
+              {t("graph.obj.fields")}
+            </div>
+            {(() => {
+              const o = (objects ?? []).find((x: any) => x.id === selObj);
+              if (!o)
+                return (
+                  <p className="p-2 text-xs text-[var(--muted)]">
+                    {t("graph.obj.pick_hint")}
+                  </p>
+                );
+              let fields: any[] = [];
+              try {
+                fields = JSON.parse(o.fields ?? "[]");
+              } catch {
+                fields = [];
+              }
+              if (!Array.isArray(fields) || fields.length === 0)
+                return (
+                  <p className="p-2 text-xs text-[var(--muted)]">
+                    {t("graph.obj.fields_none")}
+                  </p>
+                );
+              return (
+                <ul className="flex max-h-72 flex-col gap-1 overflow-auto text-xs">
+                  {fields.map((f: any, i: number) => (
+                    <li key={i} className="flex gap-2">
+                      <span className="font-mono text-[var(--muted)]">
+                        {typeof f === "string"
+                          ? f
+                          : (f.name ?? f.label ?? JSON.stringify(f))}
+                      </span>
+                      {typeof f === "object" &&
+                        (f.desc ?? f.description ?? f.type) && (
+                          <span className="text-[var(--muted)]">
+                            {f.desc ?? f.description ?? f.type}
+                          </span>
+                        )}
+                    </li>
+                  ))}
+                </ul>
+              );
+            })()}
+          </Card>
+          <Card className="p-2">
+            <div className="mb-1 text-xs font-semibold text-[var(--muted)]">
+              {t("graph.obj.actions")}
+            </div>
+            {selActions === null ? (
+              <p className="p-2 text-xs text-[var(--muted)]">…</p>
+            ) : selActions.length === 0 ? (
+              <p className="p-2 text-xs text-[var(--muted)]">
+                {t("graph.obj.noaction")}
+              </p>
+            ) : (
+              <ul className="flex max-h-72 flex-col gap-1 overflow-auto text-xs">
+                {selActions.map((a: any, i: number) => (
+                  <li key={i} className="flex items-center gap-2">
+                    <span className="font-medium">
+                      {a.action_name ?? a.name}
+                    </span>
+                    {a.risk_level && (
+                      <span className="rounded bg-[var(--warn-bg)] px-1 text-[10px] text-[var(--warn-fg)]">
+                        {a.risk_level}
+                      </span>
+                    )}
+                    {a.requires_confirmation && (
+                      <span className="text-[var(--muted)]">
+                        {t("graph.obj.confirm")}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
+        </div>
       )}
 
       {tab === "entities" && (
@@ -1076,6 +1173,7 @@ export default function GraphView(): ReactElement {
                     <th className="px-2 py-1.5 font-medium">{t("graph.field.type")}</th>
                     <th className="px-2 py-1.5 font-medium">{t("graph.col.aliases")}</th>
                     <th className="px-2 py-1.5 font-medium">{t("graph.col.xrefs")}</th>
+                    <th className="px-2 py-1.5 font-medium">{t("graph.ent.align")}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border)]">
@@ -1088,6 +1186,9 @@ export default function GraphView(): ReactElement {
                       </td>
                       <td className="px-2 py-1.5 text-[var(--muted)]">
                         {ents.xrefs.filter((x) => x.canonical_entity_id === e.id).length}
+                      </td>
+                      <td className="px-2 py-1.5 text-[var(--muted)]">
+                        {alignOf(e.id)}
                       </td>
                     </tr>
                   ))}

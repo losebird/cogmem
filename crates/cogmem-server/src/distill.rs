@@ -27,6 +27,8 @@ pub fn router() -> Router<AppState> {
         .route("/v1/distill/queue", get(queue_status))
         .route("/v1/distill/enqueue", post(enqueue))
         .route("/v1/distill/process", post(process))
+        .route("/v1/distill/retry", post(retry_item))
+        .route("/v1/distill/cancel", post(cancel_item))
         .route("/v1/distill/candidates", get(list_candidates))
         .route("/v1/distill/candidates/{id}/decide", post(decide))
 }
@@ -126,6 +128,49 @@ struct CandidatesQuery {
     /// pending | accepted | merged | rejected；缺省全部。
     #[serde(default)]
     state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ItemBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    id: String,
+}
+
+/// POST /v1/distill/retry — 失败项重试（admin）：failed → queued。
+async fn retry_item(State(state): State<AppState>, Json(body): Json<ItemBody>) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let id = body.id;
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| -> Result<serde_json::Value, CogMemError> {
+            let done = distill_queue::retry(conn, &ws, &id)?;
+            Ok(serde_json::json!({ "retried": done }))
+        })
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(j) => task_err(j),
+    }
+}
+
+/// POST /v1/distill/cancel — 排队项取消（admin）：queued → cancelled。
+async fn cancel_item(State(state): State<AppState>, Json(body): Json<ItemBody>) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let id = body.id;
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| -> Result<serde_json::Value, CogMemError> {
+            let done = distill_queue::cancel(conn, &ws, &id)?;
+            Ok(serde_json::json!({ "cancelled": done }))
+        })
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(j) => task_err(j),
+    }
 }
 
 /// `GET /v1/distill/candidates` — 分诊候选列表（含线程标题与源文摘录）。

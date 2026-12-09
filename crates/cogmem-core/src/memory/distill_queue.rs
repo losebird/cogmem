@@ -540,6 +540,26 @@ pub struct CandidateRow {
 }
 
 /// 候选列表（读路径）：state 过滤（pending | accepted | merged | rejected | 全部）。
+/// 重试：failed → queued（清 last_error；attempts 留审计不清零）。
+pub fn retry(conn: &Connection, ws: &str, id: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE distill_queue SET state = 'queued', last_error = ''
+          WHERE workspace_id = ?1 AND id = ?2 AND state = 'failed'",
+        params![ws, id],
+    )?;
+    Ok(n > 0)
+}
+
+/// 取消：queued → cancelled（终态；与 done 区分，不再被消费）。
+pub fn cancel(conn: &Connection, ws: &str, id: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE distill_queue SET state = 'cancelled'
+          WHERE workspace_id = ?1 AND id = ?2 AND state = 'queued'",
+        params![ws, id],
+    )?;
+    Ok(n > 0)
+}
+
 pub fn list_candidates(
     conn: &Connection,
     ws: &str,

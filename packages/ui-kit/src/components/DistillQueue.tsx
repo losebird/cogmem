@@ -75,6 +75,8 @@ function StateBadge({ state }: { state: string }): ReactElement {
       ? t("distill.state.queued")
       : state === "done"
         ? t("distill.state.done")
+        : state === "cancelled"
+          ? t("distill.state.cancelled")
         : state === "failed"
           ? t("distill.state.failed")
           : state;
@@ -123,6 +125,13 @@ export default function DistillQueue(): ReactElement {
     const id = window.setInterval(load, POLL_MS);
     return () => window.clearInterval(id);
   }, [load]);
+
+  const act = (op: "retry" | "cancel", id: string) => {
+    api
+      .post(`/v1/distill/${op}`, { workspace_id: getWs(), id })
+      .then(load)
+      .catch((e: any) => setNotice({ tone: "danger", text: String(e.message ?? e) }));
+  };
 
   const processNow = () => {
     setProcessing(true);
@@ -249,6 +258,16 @@ export default function DistillQueue(): ReactElement {
                       : t("distill.scope.thread")}
                   </span>
                   <StateBadge state={it.state} />
+                  {it.state === "failed" && (
+                    <Btn variant="secondary" onClick={() => act("retry", it.id)}>
+                      {t("distill.retry")}
+                    </Btn>
+                  )}
+                  {it.state === "queued" && (
+                    <Btn variant="secondary" onClick={() => act("cancel", it.id)}>
+                      {t("distill.cancel")}
+                    </Btn>
+                  )}
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
                   <span>{t("distill.col.candidates")}: {it.candidate_count}</span>

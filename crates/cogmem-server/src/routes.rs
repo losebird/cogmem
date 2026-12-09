@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/digest/batch", post(digest_batch))
         // 文档摄取（issue #5）
         .route("/v1/ingest/document", post(ingest_document))
+        .route("/v1/ingest/documents", get(list_documents))
         // SSE 事件流（issue #2）：实时流 + 游标轮询
         .route("/v1/events", get(events_sse))
         .route("/v1/events/poll", get(events_poll))
@@ -1201,6 +1202,46 @@ async fn digest(State(state): State<AppState>, Query(q): Query<ProposalsQuery>) 
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
         proposal::digest(&conn, &ws)
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct DocumentsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// `GET /v1/ingest/documents` — 已摄取文档聚合列表（read_only）：
+/// 按 metadata.filename 分组（分块数 / 最近入档时间），供「资料」视图。
+async fn list_documents(State(state): State<AppState>, Query(q): Query<DocumentsQuery>) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(metadata_json, '$.filename') AS f,
+                    COUNT(*) AS n,
+                    MAX(created_at) AS last
+               FROM semantic_units
+              WHERE workspace_id = ?1 AND unit_type = 'context'
+              GROUP BY f ORDER BY last DESC",
+        )?;
+        let docs = stmt
+            .query_map(rusqlite::params![ws], |r| {
+                Ok(json!({
+                    "filename": r.get::<_, String>(0)?,
+                    "chunks": r.get::<_, i64>(1)?,
+                    "last_ingested": r.get::<_, String>(2)?,
+                }))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        Ok(json!({ "documents": docs }))
     });
     match fut.await {
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),

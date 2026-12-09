@@ -16,6 +16,8 @@ import { OnboardingWizard } from "./components/OnboardingWizard";
 import RedlineView from "./components/RedlineView";
 import SettingsView from "./components/SettingsView";
 import WikiView from "./components/WikiView";
+import MaterialsView from "./components/MaterialsView";
+import IdentityView from "./components/IdentityView";
 import { I18nProvider, useI18n } from "./i18n";
 import { useShellPrefs, type ShellPrefs } from "./prefs";
 import { ALL_ENTRIES, PLACEHOLDER_KEYS, type ViewId } from "./shell/nav";
@@ -269,6 +271,10 @@ function Shell({
         return <RedlineView />;
       case "wiki":
         return <WikiView />;
+      case "materials":
+        return <MaterialsView />;
+      case "identity":
+        return <IdentityView />;
       default: {
         const k = PLACEHOLDER_KEYS[view];
         const e = ALL_ENTRIES.find((x) => x.id === view);

@@ -25,9 +25,51 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_skills).post(create_skill))
         .route("/proposals", get(list_skill_proposals).post(propose_skill))
+        .route("/evals", get(list_evals))
         .route("/{id}", get(get_skill).put(update_skill))
         .route("/{id}/outcomes", post(record_outcome))
         .route("/{id}/dry-run", post(dry_run_skill))
+}
+
+/// `GET /v1/skills/evals` — 历史沙箱回归评测（read_only）：eval_runs 台账
+/// （联结技能名；只读连接，不打写者线程）。
+async fn list_evals(State(state): State<AppState>, Query(q): Query<WsQuery>) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.eval_kind, COALESCE(s.name, e.target_id), e.passed, e.score,
+                    e.metrics_json, e.created_at
+               FROM eval_runs e
+               LEFT JOIN procedural_skills s
+                 ON s.id = e.target_id AND s.workspace_id = e.workspace_id
+              WHERE e.workspace_id = ?1
+              ORDER BY e.created_at DESC LIMIT 50",
+        )?;
+        let items = stmt
+            .query_map(rusqlite::params![ws], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "eval_kind": r.get::<_, String>(1)?,
+                    "skill_name": r.get::<_, String>(2)?,
+                    "passed": r.get::<_, bool>(3)?,
+                    "score": r.get::<_, f64>(4)?,
+                    "metrics": serde_json::from_str::<Value>(
+                        &r.get::<_, String>(5)?,
+                    ).unwrap_or(json!({})),
+                    "created_at": r.get::<_, String>(6)?,
+                }))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        Ok(json!({ "items": items }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => task_err(join),
+    }
 }
 
 fn err(e: CogMemError) -> Response {

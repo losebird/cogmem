@@ -11,6 +11,7 @@ import {
   TabRow,
 } from "../shell/ui";
 import { viewCache } from "../viewCache";
+import { unitTypeLabel } from "../i18n/tokens";
 
 /**
  * 模块 6 `SkillAndWorldPanel & CognitiveSettings`（SPEC §5.1）+ P8 技能 UX：
@@ -196,6 +197,20 @@ export default function SkillWorldPanel({
   const [health, setHealth] = useState<any>(null);
   const [projection, setProjection] = useState<any>(null);
   const [bridges, setBridges] = useState<any[] | null>(null);
+  // 评测历史 + 因果血缘切片（波六）：eval_runs 台账只读 + causal-trace 切片
+  const [evals, setEvals] = useState<any[] | null>(null);
+  const [causalId, setCausalId] = useState("");
+  const [causal, setCausal] = useState<any>(null);
+  const [causalErr, setCausalErr] = useState("");
+
+  useEffect(() => {
+    if (tab !== "eval" || evals !== null) return;
+    api
+      .get(`/v1/skills/evals?workspace_id=${encodeURIComponent(getWs())}`)
+      .then((v: any) => setEvals(Array.isArray(v?.items) ? v.items : []))
+      .catch(() => setEvals([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
   const [proposals, setProposals] = useState<SkillProposal[] | null>(
     proposalsCached?.data ?? null,
   );
@@ -869,6 +884,119 @@ export default function SkillWorldPanel({
   );
 
   // ── 运维 tab：降级状态/指标 + 运维（原有内容） ───────────────────────
+  const evalTab = (
+    <div className="flex flex-col gap-4">
+      <Card>
+        <SectionHeader title={t("skills.eval.title")} />
+        {evals === null ? (
+          <p className="text-xs text-[var(--muted)]">…</p>
+        ) : evals.length === 0 ? (
+          <p className="text-xs text-[var(--muted)]">{t("skills.eval.none")}</p>
+        ) : (
+          <table className="w-full text-left text-xs">
+            <thead className="text-[var(--muted)]">
+              <tr>
+                <th className="py-1 font-medium">{t("skills.eval.col.target")}</th>
+                <th className="py-1 font-medium">{t("skills.eval.col.kind")}</th>
+                <th className="py-1 font-medium">{t("skills.eval.col.result")}</th>
+                <th className="py-1 font-medium">{t("skills.eval.col.score")}</th>
+                <th className="py-1 font-medium">{t("skills.eval.col.time")}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)]">
+              {evals.map((e: any) => (
+                <tr key={e.id}>
+                  <td className="py-1.5 [overflow-wrap:anywhere]">{e.skill_name}</td>
+                  <td className="py-1.5">{e.eval_kind}</td>
+                  <td
+                    className={
+                      "py-1.5 " +
+                      (e.passed
+                        ? "text-[var(--success-fg)]"
+                        : "text-[var(--danger-fg)]")
+                    }
+                  >
+                    {e.passed ? t("skills.eval.passed") : t("skills.eval.failed")}
+                  </td>
+                  <td className="py-1.5 font-mono">{Number(e.score ?? 0).toFixed(2)}</td>
+                  <td className="py-1.5 font-mono text-[var(--muted)]">
+                    {(e.created_at ?? "").slice(0, 19).replace("T", " ")}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+      <Card className="flex flex-col gap-2">
+        <SectionHeader title={t("skills.causal.title")} />
+        <p className="text-xs text-[var(--muted)]">{t("skills.causal.hint")}</p>
+        <div className="flex gap-2">
+          <input
+            value={causalId}
+            onChange={(e) => setCausalId(e.target.value)}
+            placeholder="evt_…"
+            className="flex-1 rounded-md border border-[var(--border)] bg-transparent px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+          />
+          <Btn
+            disabled={causalId.trim().length === 0}
+            onClick={() => {
+              setCausalErr("");
+              setCausal(null);
+              api
+                .get(
+                  `/v1/cognition/causal-trace?workspace_id=${encodeURIComponent(getWs())}&event_id=${encodeURIComponent(causalId.trim())}`,
+                )
+                .then(setCausal)
+                .catch((e: any) => setCausalErr(String(e.message ?? e)));
+            }}
+          >
+            {t("skills.causal.go")}
+          </Btn>
+        </div>
+        {causalErr && <p className="text-xs text-[var(--danger-fg)]">{causalErr}</p>}
+        {causal && Array.isArray(causal.events) && (
+          <div className="flex flex-col gap-1">
+            {causal.events.map((ev: any) => (
+              <div key={ev.id} className="flex items-center gap-2 text-xs">
+                <span className="font-mono text-[var(--muted)]">#{ev.seq}</span>
+                <span
+                  className={
+                    ev.event_type === "impasse" || ev.event_type === "breakdown"
+                      ? "text-[var(--warn-fg)]"
+                      : ev.event_type === "human_edit"
+                        ? "text-[var(--success-fg)]"
+                        : "text-[var(--fg)]/85"
+                  }
+                >
+                  {ev.event_type}
+                </span>
+                <span className="text-[var(--muted)]">
+                  {(ev.stream_id ?? "").slice(0, 12)}
+                </span>
+                <span className="ml-auto font-mono text-[var(--muted)]">
+                  {(ev.created_at ?? "").slice(0, 19)}
+                </span>
+              </div>
+            ))}
+            {Array.isArray(causal.derived) && causal.derived.length > 0 && (
+              <div className="mt-1 flex flex-col gap-1">
+                <div className="text-xs font-medium text-[var(--muted)]">
+                  {t("skills.causal.derived")}
+                </div>
+                {causal.derived.map((d: any) => (
+                  <div key={d.id} className="text-xs [overflow-wrap:anywhere]">
+                    {unitTypeLabel(t, d.unit_type)} · {d.gist}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+
   const opsTab = (
     <div className="space-y-4">
       <Card>
@@ -1018,6 +1146,7 @@ export default function SkillWorldPanel({
           { id: "proposals", label: t("skills.tab.proposals") },
           { id: "world", label: t("skills.tab.world") },
           { id: "ops", label: t("skills.tab.ops") },
+          { id: "eval", label: t("skills.tab.eval") },
         ]}
       />
 
@@ -1025,6 +1154,7 @@ export default function SkillWorldPanel({
       {tab === "proposals" && proposalsTab}
       {tab === "world" && worldTab}
       {tab === "ops" && opsTab}
+      {tab === "eval" && evalTab}
 
       {error && <div className="text-xs text-[var(--danger-fg)]">{error}</div>}
 

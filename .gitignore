@@ -8,3 +8,19 @@
 .verify-evidence/
 # P10 打包暂存的侧车二进制（stage-sidecar.sh 产物，不入库）
 /apps/desktop/binaries/
+# 飞书/企业凭据（安全通道：本地 0600 文件，永不入库、永不回显）
+.feishu-cred
+.feishu-cred.json
+*feishu*secret*
+*lark*secret*
+
+# 飞书 OAuth 设备流临时态（device_code / user_access_token，短时效，永不入库）
+.feishu-device*
+.feishu-uat*
+.feishu-token*
+
+# 隔离副本活体测试（敏感：真实 home 的 OKF 导出包 + 隔离 home，永不入库）
+.iso-home/
+*okf*.bin
+# Bitable 结构缓存（业务表/字段元数据，运行时产物）
+.tmp-bitable-schema.json

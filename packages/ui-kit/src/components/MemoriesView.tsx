@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
 import { useI18n, type MsgKey } from "../i18n";
-import { unitTypeLabel } from "../i18n/tokens";
+import { scopeLabel, unitTypeLabel } from "../i18n/tokens";
 import { Icon } from "../shell/icons";
 import { Btn, Card, PageHeader, TabRow } from "../shell/ui";
 import VfsPanel from "./VfsPanel";
@@ -297,7 +297,7 @@ export default function MemoriesView({
           >
             <option value="">{t("memories.filter.type")}: {t("memories.opt.all")}</option>
             {TYPES.map((x) => (
-              <option key={x} value={x}>{x}</option>
+              <option key={x} value={x}>{unitTypeLabel(t, x)}</option>
             ))}
           </select>
           <select
@@ -311,7 +311,7 @@ export default function MemoriesView({
           >
             <option value="">{t("memories.filter.scope")}: {t("memories.opt.all")}</option>
             {SCOPES.map((x) => (
-              <option key={x} value={x}>{x}</option>
+              <option key={x} value={x}>{scopeLabel(t, x)}</option>
             ))}
           </select>
           <select
@@ -393,7 +393,7 @@ export default function MemoriesView({
                   title={row.scope_tier === "company" ? t("chips.locked.title") : undefined}
                 >
                   {row.scope_tier === "company" && <Icon name="lock" size={10} />}
-                  {row.scope_tier}
+                  {scopeLabel(t, row.scope_tier)}
                 </span>
                 {row.lifecycle_state !== "active" && (
                   <span className="shrink-0 rounded bg-[var(--warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--warn-fg)]">

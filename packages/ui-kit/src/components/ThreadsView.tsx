@@ -123,6 +123,7 @@ export default function ThreadsView(): ReactElement {
   } | null>(null);
   const [watcher, setWatcher] = useState<WatcherStatus | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [sel, setSel] = useState<Set<string>>(new Set());
   const [openRow, setOpenRow] = useState<ThreadRow | null>(null);
   const [transcript, setTranscript] = useState<ThreadMessage[] | null>(null);
 
@@ -302,7 +303,19 @@ export default function ThreadsView(): ReactElement {
               })}`
             : ""}
         </span>
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
+          {sel.size > 0 && (
+            <Btn
+              variant="secondary"
+              onClick={() => {
+                const ids = [...sel];
+                setSel(new Set());
+                for (const id of ids) enqueue(id);
+              }}
+            >
+              {t("threads.bulk", { n: sel.size })}
+            </Btn>
+          )}
           <Btn variant="primary" onClick={scan} disabled={scanning}>
             {t("threads.scan")}
           </Btn>
@@ -342,6 +355,21 @@ export default function ThreadsView(): ReactElement {
                     <OutcomeChips o={r.outcomes} />
                   </div>
                 </div>
+                <input
+                  type="checkbox"
+                  aria-label={t("threads.select")}
+                  checked={sel.has(r.id)}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={(e) => {
+                    setSel((prev) => {
+                      const n = new Set(prev);
+                      if (e.target.checked) n.add(r.id);
+                      else n.delete(r.id);
+                      return n;
+                    });
+                  }}
+                  className="shrink-0"
+                />
                 <button
                   onClick={(e) => {
                     e.stopPropagation();

@@ -6,7 +6,7 @@ export interface PaletteItem {
   id: string;
   label: string;
   icon: IconName;
-  group: "pages" | "actions" | "memories";
+  group: "pages" | "actions" | "memories" | "entities";
   run: () => void;
 }
 
@@ -90,7 +90,9 @@ export function CommandPalette({
     return { pages, actions };
   }, [items, query]);
 
-  const flat = [...matched.pages, ...remoteItems, ...matched.actions];
+  const entities = remoteItems.filter((x) => x.group === "entities");
+  const memories = remoteItems.filter((x) => x.group === "memories");
+  const flat = [...matched.pages, ...memories, ...entities, ...matched.actions];
 
   useEffect(() => {
     listRef.current
@@ -141,6 +143,8 @@ export function CommandPalette({
             setSel(0);
           }}
           onKeyDown={(e) => {
+            // IME 合成态：Enter/方向键归输入法（确认候选/选字），面板不响应
+            if (e.nativeEvent.isComposing && e.key !== "Escape") return;
             if (e.key === "Escape") onClose();
             else if (e.key === "ArrowDown") {
               e.preventDefault();
@@ -167,12 +171,18 @@ export function CommandPalette({
             </div>
           )}
           {matched.pages.map((it) => row(it, ++idx))}
-          {remoteItems.length > 0 && (
+          {memories.length > 0 && (
             <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
               {t("palette.memories")}
             </div>
           )}
-          {remoteItems.map((it) => row(it, ++idx))}
+          {memories.map((it) => row(it, ++idx))}
+          {entities.length > 0 && (
+            <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
+              {t("palette.entities")}
+            </div>
+          )}
+          {entities.map((it) => row(it, ++idx))}
           {matched.actions.length > 0 && (
             <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
               {t("palette.actions")}

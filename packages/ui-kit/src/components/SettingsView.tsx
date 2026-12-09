@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
-import { api, downloadExport, getBase, getToken } from "../api";
+import { api, downloadExport, getBase, getToken, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { Btn, Card, NotificationStrip, PageHeader, SectionHeader, TabRow } from "../shell/ui";
 import { ProviderPanel } from "./ProviderPanel";
@@ -92,6 +92,10 @@ function DiagnosticsPanel(): ReactElement {
   const [diag, setDiag] = useState<any>(null);
   const [note, setNote] = useState("");
   const [restoreFile, setRestoreFile] = useState<string>("");
+  // 隐私级联擦除（波七）：preview → 影响计数 → commit 两步防误触
+  const [redactStream, setRedactStream] = useState("");
+  const [redactPrev, setRedactPrev] = useState<any>(null);
+  const [redactBusy, setRedactBusy] = useState(false);
   const [passphrase, setPassphrase] = useState("");
   const restoreInputRef = useRef<HTMLInputElement>(null);
 
@@ -182,6 +186,65 @@ function DiagnosticsPanel(): ReactElement {
           )}
         </Card>
       )}
+      <Card className="flex flex-col gap-2">
+        <SectionHeader title={t("settings.redact.title")} />
+        <p className="text-xs text-[var(--muted)]">{t("settings.redact.hint")}</p>
+        <div className="flex gap-2">
+          <input
+            value={redactStream}
+            onChange={(e) => setRedactStream(e.target.value)}
+            placeholder="stream_id…"
+            className="flex-1 rounded-md border border-[var(--border)] bg-transparent px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+          />
+          <Btn
+            disabled={redactStream.trim().length === 0 || redactBusy}
+            onClick={() => {
+              setRedactBusy(true);
+              api
+                .post("/v1/redact/preview", {
+                  workspace_id: getWs(),
+                  stream_id: redactStream.trim(),
+                })
+                .then((pv: any) => setRedactPrev(pv))
+                .catch((e: any) => setNote(String(e.message ?? e)))
+                .finally(() => setRedactBusy(false));
+            }}
+          >
+            {t("settings.redact.preview")}
+          </Btn>
+        </div>
+        {redactPrev && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-[var(--muted)]">
+              {t("settings.redact.impact", {
+                e: redactPrev.events ?? 0,
+                d: redactPrev.derived_semantic_units ?? 0,
+                c: redactPrev.derived_crystals ?? 0,
+              })}
+            </span>
+            <Btn
+              variant="danger"
+              disabled={redactBusy}
+              onClick={() => {
+                setRedactBusy(true);
+                api
+                  .post("/v1/redact/commit", {
+                    workspace_id: getWs(),
+                    stream_id: redactStream.trim(),
+                  })
+                  .then(() => {
+                    setNote(t("settings.redact.done"));
+                    setRedactPrev(null);
+                  })
+                  .catch((e: any) => setNote(String(e.message ?? e)))
+                  .finally(() => setRedactBusy(false));
+              }}
+            >
+              {t("settings.redact.commit")}
+            </Btn>
+          </div>
+        )}
+      </Card>
       <div className="flex flex-wrap items-center gap-2">
         <Btn onClick={rebuild}>{t("diagnostics.rebuild")}</Btn>
         <Btn onClick={() => downloadExport(true, "").catch((e) => setNote(String(e.message ?? e)))}>

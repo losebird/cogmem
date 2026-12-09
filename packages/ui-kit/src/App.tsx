@@ -137,20 +137,46 @@ function Shell({
   // Ctrl+K 远端记忆检索：命中片段直接跳记忆页（三轮真机反馈：
   // 原先 palette 只匹配页面/命令，搜记忆内容永远搜不到）
   const searchMemories = async (q: string): Promise<PaletteItem[]> => {
+    const out: PaletteItem[] = [];
     try {
       const d = await api.get(`/v1/search?q=${encodeURIComponent(q)}`);
-      return (d?.hits ?? [])
-        .slice(0, 8)
-        .map((h: { ref_id: string; snippet: string }) => ({
-          id: `mem:${h.ref_id}`,
-          label: h.snippet.replace(/\s*\[".*\]$/, "").slice(0, 90),
-          icon: "memory" as const,
-          group: "memories" as const,
-          run: () => go("memories"),
-        }));
+      out.push(
+        ...(d?.hits ?? [])
+          .slice(0, 8)
+          .map((h: { ref_id: string; snippet: string }) => ({
+            id: `mem:${h.ref_id}`,
+            label: h.snippet.replace(/\s*\[".*\]$/, "").slice(0, 90),
+            icon: "memory" as const,
+            group: "memories" as const,
+            run: () => go("memories"),
+          })),
+      );
     } catch {
-      return [];
+      /* 记忆搜索失败不阻塞实体组 */
     }
+    try {
+      const o = await api.get(
+        `/v1/ontology/inspect?workspace_id=${encodeURIComponent(getWs())}`,
+      );
+      const needle = q.toLowerCase();
+      out.push(
+        ...(o?.canonical_entities ?? [])
+          .filter((e: any) =>
+            JSON.stringify(e).toLowerCase().includes(needle),
+          )
+          .slice(0, 5)
+          .map((e: any) => ({
+            id: `ent:${e.id}`,
+            label: `${e.canonical_name ?? e.id} · ${t("palette.entities")}`,
+            icon: "graph" as const,
+            group: "entities" as const,
+            run: () => go("graph"),
+          })),
+      );
+    } catch {
+      /* 本体不可达时仅记忆组 */
+    }
+    return out;
   };
 
   const items: PaletteItem[] = [

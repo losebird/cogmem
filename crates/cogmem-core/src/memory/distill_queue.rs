@@ -758,6 +758,11 @@ pub fn decide(
                 merged.push(old_id);
             }
         }
+        if is_new {
+            // 关联边：同会话 / gist 相似的存活记忆建 unit↔unit 联结
+            //（merge 之后：被取代单位已退出存活集，不会留悬边）。
+            crate::store::graph::link_unit(conn, ws, &memory_id, &now)?;
+        }
         let state = if merged.is_empty() {
             "accepted"
         } else {
@@ -1132,6 +1137,33 @@ mod tests {
             .unwrap();
         assert_eq!(st, "superseded");
         assert!(outbox.iter().any(|e| matches!(e, ProjectionEvent::SemanticRemove { .. })));
+    }
+
+    /// 同会话裁决入库的两条记忆自动建 associate 边（图视图 unit↔unit 口径）。
+    #[test]
+    fn accepted_units_from_same_thread_get_associate_edge() {
+        let mut c = conn();
+        let tid = import_thread(&mut c, "assoc", FIXTURE);
+        enqueue(&c, "ws", &tid, 0).unwrap();
+        process_queued(&mut c, "ws", &gate(), BATCH_LIMIT).unwrap();
+        let mut outbox = Vec::new();
+        for key in ["as1", "as2"] {
+            let cand = list_candidates(&c, "ws", Some("pending"))
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            decide(&c, "ws", &cand.id, "accept", key, cand.revision, &mut outbox).unwrap();
+        }
+        let edges: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges
+                  WHERE workspace_id = 'ws' AND edge_family = 'associate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edges, 1, "同会话两条记忆应链接一条 associate 边");
     }
 
     #[test]

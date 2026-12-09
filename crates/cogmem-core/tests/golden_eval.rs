@@ -189,6 +189,20 @@ fn golden_cascade_tombstone_redact() {
             [&obs.id],
         )
         .unwrap();
+        // 存活 peer 记忆 + 指向衍生单位的 associate 边（隐私优先：须级联移除）
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri, created_at, updated_at, last_accessed_at)
+             VALUES ('su-peer', 'ws-golden', 'learning', '与衍生单位相关的对侧记忆', 'x', 'eval://golden', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+             VALUES ('ce_2', 'ws-golden', 'su-peer', 'su-derived', 'associate', 'related', 't')",
+            [],
+        )
+        .unwrap();
     }
 
     // 预览：应报告 1 事件 + 1 衍生记忆
@@ -233,6 +247,25 @@ fn golden_cascade_tombstone_redact() {
         )
         .unwrap();
     assert_eq!(edge_count, 0);
+
+    // associate 边级联：指向被擦除衍生单位的关联边一并移除（不留悬边），
+    // 存活 peer 记忆本身不受影响
+    let assoc_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cognitive_edges WHERE id = 'ce_2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(assoc_count, 0);
+    let peer_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM semantic_units WHERE id = 'su-peer'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(peer_count, 1);
 
     // 擦除后重建索引不崩溃且计数一致
     let rep = writer.rebuild().unwrap();

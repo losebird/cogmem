@@ -242,6 +242,10 @@ pub fn apply_gate(
         superseded_ids.push(old_id.clone());
     }
 
+    // 关联边：与存活的相关记忆（同会话 / gist 相似）建 unit↔unit 联结，
+    // 点亮图视图（在 supersede 之后：被取代单位已退出存活集，不会留悬边）
+    crate::store::graph::link_unit(conn, input.workspace_id, &unit_id, input.now)?;
+
     Ok(GateOutcome {
         decision: "learn_semantic",
         reason: format!("Surprise {surprise:.2} ≥ {SURPRISE_LEARN_THRESHOLD}：蒸馏为语义记忆"),
@@ -514,6 +518,34 @@ mod tests {
         assert_eq!(out.decision, "skip_known");
         assert_eq!(semantic_count(&c), 0, "机器形态内容零新增");
         assert!(outbox.is_empty(), "零新增则无投影事件");
+    }
+
+    /// 新记忆落档即与相关旧记忆建 associate 边（图视图 unit↔unit 口径）。
+    #[test]
+    fn learn_semantic_links_associate_edge_to_similar_unit() {
+        let mut c = conn();
+        let mut outbox = Vec::new();
+        let mut f = GateInputFields::new("evt_as1");
+        f.caller_surprise = 0.9;
+        f.actual_stored = "采购付款红线：金额超5万必须特批".into();
+        let first = apply_gate(&c, &gate_input(&f), &mut outbox).unwrap();
+        assert_eq!(first.decision, "learn_semantic");
+
+        let mut f2 = GateInputFields::new("evt_as2");
+        f2.caller_surprise = 0.9;
+        f2.actual_stored = "采购付款红线补充：特批单号缺失时禁止过审".into();
+        let second = apply_gate(&c, &gate_input(&f2), &mut outbox).unwrap();
+        assert_eq!(second.decision, "learn_semantic");
+        assert!(second.superseded_ids.is_empty(), "相似度未达取代线，不 supersede");
+
+        let edges: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges WHERE edge_family = 'associate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edges, 1, "相似 gist 应链接一条 associate 边");
     }
 
     #[test]

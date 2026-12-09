@@ -2,11 +2,12 @@
 //! 业务对象词表与跨系统实体消歧读取，以及两个动作触发器
 //! （重算社区聚类 / 同步连接器结构）。
 //!
-//! 图视图口径 = HawDB 投影的 Phase-1 lineage/evolves + crystal，唯一定义在
-//! [`cogmem_core::store::graph::GRAPH_EDGE_FAMILIES`]（总览/重算/节点详情
-//! 共用，防止漂移）：active/draft 非静音节点 + 两端点都在节点集内的边。
-//! crystal 是追加项：生产中它是唯一两端点都存活的边家族（源单位 → 结晶
-//! 单位），投影本身保持 Phase-1 口径不变。
+//! 图视图口径 = HawDB 投影的 Phase-1 lineage/evolves + crystal + associate，
+//! 唯一定义在 [`cogmem_core::store::graph::GRAPH_EDGE_FAMILIES`]（总览/重算/
+//! 节点详情共用，防止漂移）：active/draft 非静音节点 + 两端点都在节点集内
+//! 的边。crystal（源单位 → 结晶单位）与 associate（unit↔unit 语义关联，
+//! 写入时链接 + 重算回填）两端点始终存活，是点亮图视图的两个家族；
+//! 投影本身保持 Phase-1 口径不变。
 //! 社区与重要度读 `graph_node_stats` 派生表（由 [`cogmem_core::store::graph::recompute`]
 //! 作业经写者 Actor 写入）。未重算时 community = -1，视图如实显示未聚类。
 
@@ -314,7 +315,9 @@ async fn entities(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
 
 // ── 动作触发器 ────────────────────────────────────────────────────────
 
-/// `POST /v1/graph/communities/recompute` — 重算社区聚类 + 重要度（admin）。
+/// `POST /v1/graph/communities/recompute` — 先回填关联边再重算社区聚类 +
+/// 重要度（admin）。回填幂等：历史单位与新单位共用同一关联口径，
+/// 一键即可点亮图视图（报告 `linked` = 本次新链接边数）。
 async fn recompute_communities(
     State(state): State<AppState>,
     Json(body): Json<Option<OverviewQuery>>,

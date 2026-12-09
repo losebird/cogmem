@@ -50,15 +50,25 @@ fn post_json(uri: &str, token: Option<&str>) -> Request<Body> {
 }
 
 /// 直接 SQL 播种 fixture（测试夹具，非用户路径；用户路径由 recompute 触发器证明）。
+/// gist 互不相关（Dice < 关联阈值）：recompute 的关联边回填不产生计划外边。
 fn seed(env: &TestEnv) {
     let conn = env.state.engine.read_conn().unwrap();
-    for id in ["n0", "n1", "n2", "n3", "n4", "n5", "n9"] {
+    let gists = [
+        ("n0", "采购付款红线制度"),
+        ("n1", "物流跟踪节点说明"),
+        ("n2", "发票税率计算规则"),
+        ("n3", "仓库盘点作业指导"),
+        ("n4", "供应商资质审查"),
+        ("n5", "设备维护计划"),
+        ("n9", "毫不相关话题"),
+    ];
+    for (id, gist) in gists {
         conn.execute(
             "INSERT INTO semantic_units
              (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
               lifecycle_state, created_at, updated_at, last_accessed_at)
-             VALUES (?1, 'default', 'fact', ?1, 'x', 't', 'active', 't', 't', 't')",
-            rusqlite::params![id],
+             VALUES (?1, 'default', 'fact', ?2, 'x', 't', 'active', 't', 't', 't')",
+            rusqlite::params![id, gist],
         )
         .unwrap();
     }
@@ -201,21 +211,23 @@ async fn graph_recompute_overview_and_detail() {
 async fn graph_caliber_unified_across_overview_and_detail() {
     let env = test_env();
     let conn = env.state.engine.read_conn().unwrap();
-    let unit = |id: &str, state: &str| {
+    // gist 互不相关（Dice < 阈值）：recompute 的关联边回填不会给本测试
+    // 添加计划外边，口径断言只针对手工播种的边
+    let unit = |id: &str, state: &str, gist: &str| {
         conn.execute(
             "INSERT INTO semantic_units
              (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
               lifecycle_state, created_at, updated_at, last_accessed_at)
-             VALUES (?1, 'default', 'fact', ?1, 'x', 't', ?2, 't', 't', 't')",
-            rusqlite::params![id, state],
+             VALUES (?1, 'default', 'fact', ?2, 'x', 't', ?3, 't', 't', 't')",
+            rusqlite::params![id, gist, state],
         )
         .unwrap();
     };
-    unit("u_src", "active");
-    unit("u_crys", "active");
-    unit("u_l1", "active");
-    unit("u_l2", "active");
-    unit("u_old", "removed");
+    unit("u_src", "active", "供应商资质审查流程");
+    unit("u_crys", "active", "物流跟踪节点说明");
+    unit("u_l1", "active", "发票税率计算规则");
+    unit("u_l2", "active", "仓库盘点作业指导");
+    unit("u_old", "removed", "设备维护计划");
     let edge = |eid: &str, f: &str, t: &str, family: &str| {
         conn.execute(
             "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
@@ -324,6 +336,65 @@ async fn graph_caliber_unified_across_overview_and_detail() {
     assert_eq!(v["outgoing"].as_array().unwrap().len(), 0);
     assert_eq!(v["incoming"].as_array().unwrap().len(), 1);
     assert_eq!(v["incoming"][0]["family"], "crystal");
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// 重算回填 associate 边：同会话相关单位点亮总览（family=associate，
+/// 节点详情同口径），孤立单位不连。
+#[tokio::test]
+async fn graph_recompute_backfills_associate_edges() {
+    let env = test_env();
+    {
+        let conn = env.state.engine.read_conn().unwrap();
+        for (id, gist, origin) in [
+            ("as_a", "采购付款红线制度", "thread://thr-x"),
+            ("as_b", "特批过审补充条款", "thread://thr-x"),
+            ("as_c", "毫不相关的物流话题", "doc://y"),
+        ] {
+            conn.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+                  lifecycle_state, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'default', 'learning', ?2, 'x', ?3, 'active', 't', 't', 't')",
+                rusqlite::params![id, gist, origin],
+            )
+            .unwrap();
+        }
+    }
+
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token();
+
+    // 重算：回填 1 条同会话关联边并聚成 1 个社区
+    let r = app
+        .clone()
+        .oneshot(post_json("/v1/graph/communities/recompute", Some(admin)))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["linked"], 1);
+    assert_eq!(v["edges"], 1);
+    assert_eq!(v["communities"], 1);
+
+    // 总览：associate 边可见（family/kind 如实）
+    let r = app.clone().oneshot(req("GET", "/v1/graph/overview", Some(admin))).await.unwrap();
+    let v = body_json(r).await;
+    let edges = v["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["family"], "associate");
+    assert_eq!(edges[0]["kind"], "related");
+
+    // 节点详情同口径：as_a 一条出边
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/node/as_a", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["outgoing"].as_array().unwrap().len(), 1);
+    assert_eq!(v["outgoing"][0]["family"], "associate");
 
     std::fs::remove_dir_all(&env.dir).ok();
 }

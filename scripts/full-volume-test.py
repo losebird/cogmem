@@ -46,11 +46,13 @@ def p1_mem():
     rec("P1","记忆/结晶/wiki 计数","PASS" if st==200 else "FAIL", f"memories={s.get('memories')} crystals={s.get('crystals')} wiki={s.get('wiki_topics')}")
 p1_mem()
 def p1_distill():
+    # 积压口径 = state='queued'（用 counts 权威计数）。教训（2026-12-10 误报）：
+    # items 列表只是最近 200 项且含全部状态，把 done 计成"积压 50"是测量伪影。
     st, d = req("GET", "/v1/distill/queue", ADMIN)
-    n = len(d.get("items") or d.get("queue") or []) if isinstance(d,dict) else (len(d) if isinstance(d,list) else "?")
-    st2, c = req("GET", "/v1/distill/candidates", ADMIN)
-    nc = len(c.get("items") or c.get("candidates") or []) if isinstance(c,dict) else (len(c) if isinstance(c,list) else "?")
-    rec("P1","蒸馏队列/候选（积压）","PASS" if st==200 else "FAIL", f"queue={n} candidates={nc}（未消费=可跑 sleep 看增量）")
+    counts = (d.get("counts") or {}) if isinstance(d, dict) else {}
+    pend = d.get("candidates_pending", "?") if isinstance(d, dict) else "?"
+    rec("P1","蒸馏积压/待分诊","PASS" if st==200 else "FAIL",
+        f"queued={counts.get('queued','?')} done={counts.get('done','?')} failed={counts.get('failed','?')} candidates_pending={pend}")
 p1_distill()
 
 # ══ P2 资料（文档摄取）══

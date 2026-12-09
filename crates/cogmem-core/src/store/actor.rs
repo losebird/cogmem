@@ -976,6 +976,32 @@ fn handle_redact_commit(
         params![workspace_id, stream_id],
     )?;
 
+    // 关联边级联（隐私优先）：被擦除衍生单位参与的 associate 边一并移除，
+    // 不留指向已擦除记忆的悬边（结晶边已按 crystal 逐个删除）。
+    // 必须在血缘边删除之前：子查询依赖 lineage 边定位衍生单位。
+    tx.execute(
+        "DELETE FROM cognitive_edges
+         WHERE workspace_id = ?1 AND edge_family = 'associate' AND (
+           from_id IN (
+             SELECT e.to_id FROM cognitive_edges e
+             WHERE e.workspace_id = ?1 AND e.edge_family = 'lineage'
+               AND e.from_id IN (
+                 SELECT id FROM event_traces
+                 WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type = 'tombstone'
+               )
+           )
+           OR to_id IN (
+             SELECT e.to_id FROM cognitive_edges e
+             WHERE e.workspace_id = ?1 AND e.edge_family = 'lineage'
+               AND e.from_id IN (
+                 SELECT id FROM event_traces
+                 WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type = 'tombstone'
+               )
+           )
+         )",
+        params![workspace_id, stream_id],
+    )?;
+
     tx.execute(
         "DELETE FROM cognitive_edges
          WHERE workspace_id = ?1 AND from_id IN (

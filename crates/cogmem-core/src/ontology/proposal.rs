@@ -537,10 +537,13 @@ pub fn batch_review(
 /// 审阅摘要（SPEC §4.2 `GET /v1/digest`）：待审提案 + 待处理中断 + 存量概览。
 pub fn digest(conn: &Connection, workspace_id: &str) -> Result<serde_json::Value> {
     let proposals = list_proposals(conn, workspace_id)?;
+    // 与 arbiter::list_pending_all 同口径：惰性过期（expires_at 过期的不再计入），
+    // 否则徽章会把已过期但 status 仍为 'pending' 的僵局算进去 → 批量审阅显示幽灵数字。
     let interventions: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM pending_interventions WHERE workspace_id = ?1 AND status = 'pending'",
-            params![workspace_id],
+            "SELECT COUNT(*) FROM pending_interventions
+             WHERE workspace_id = ?1 AND status = 'pending' AND expires_at > ?2",
+            params![workspace_id, now()],
             |r| r.get(0),
         )
         .unwrap_or(0);
@@ -915,5 +918,33 @@ mod tests {
             approve_proposal(&mut c, "ws", &pid),
             Err(CogMemError::Forbidden(_))
         ));
+    }
+
+    /// 批量审阅徽章与权威待审列表同口径：惰性过期的僵局（status 仍 'pending'
+    /// 但 expires_at 已过）不得计入 digest 计数，否则侧栏徽章显示幽灵数字、
+    /// 点进去却空无一物（用户真机反馈）。
+    #[test]
+    fn digest_excludes_expired_interventions() {
+        let c = conn();
+        let now = now();
+        for (id, expires) in [
+            ("iv-expired", "2020-01-01T00:00:00.000Z"),
+            ("iv-live", "2099-01-01T00:00:00.000Z"),
+        ] {
+            c.execute(
+                "INSERT INTO pending_interventions
+                   (id, workspace_id, caller_id, session_id, kind, mode, payload_json,
+                    status, expires_at, created_at, updated_at)
+                 VALUES (?1, 'ws', '', '', 'impasse', 'breakdown', '{}', 'pending', ?2, ?3, ?3)",
+                params![id, expires, now],
+            )
+            .unwrap();
+        }
+        let d = digest(&c, "ws").unwrap();
+        assert_eq!(
+            d["pending_interventions"].as_i64(),
+            Some(1),
+            "只有未过期的僵局应计入徽章（过期项被惰性排除）"
+        );
     }
 }

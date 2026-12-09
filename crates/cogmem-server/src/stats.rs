@@ -5,6 +5,7 @@
 
 use chrono::{Duration, Utc};
 use cogmem_core::error::Result;
+use cogmem_core::textshape::is_machine_shaped;
 use rusqlite::{Connection, params};
 use serde_json::{json, Value};
 
@@ -128,7 +129,18 @@ pub fn home_extras(conn: &Connection, ws: &str, labs: &LabsConfig) -> Result<Val
                 }))
             })?
             .collect();
-        Some(items?)
+        // 首页阅读列不展示机器形态事件转储（工具 stdout / JSON）：与记忆净化
+        // 同口径（textshape 单一真相）；记忆条目不受影响。
+        let items: Vec<Value> = items?
+            .into_iter()
+            .filter(|v| {
+                v.get("kind").and_then(Value::as_str) != Some("event")
+                    || !is_machine_shaped(
+                        v.get("title").and_then(Value::as_str).unwrap_or(""),
+                    )
+            })
+            .collect();
+        Some(items)
     } else {
         None
     };

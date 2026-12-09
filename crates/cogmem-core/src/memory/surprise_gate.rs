@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::store::projection::ProjectionEvent;
 use crate::store::redact::sha256_hex;
+use crate::textshape::is_machine_shaped;
 
 use super::evolves;
 
@@ -134,6 +135,19 @@ pub fn apply_gate(
 
     // ── 高 Surprise：蒸馏语义记忆 ──
     let gist = derive_gist(input);
+    // 机器形态事件内容（工具 stdout / JSON 转储 / 会话标记）不是记忆素材：
+    // 报错门常被人话里不存在的词误触（如测试输出里的 "0 failed"），与蒸馏闸门、
+    // wiki 净化同口径（textshape 单一真相）拦截，零新增。
+    if is_machine_shaped(&gist) {
+        return Ok(GateOutcome {
+            decision: "skip_known",
+            reason: "机器形态事件内容（工具 stdout / JSON 转储）：不构成记忆素材，零新增".to_string(),
+            surprise,
+            semantic_unit_id: None,
+            superseded_ids: vec![],
+            chain_success_count,
+        });
+    }
     let sha = sha256_hex(gist.as_bytes());
     let labels = serde_json::json!(["auto:learn", input.event_type]).to_string();
 
@@ -484,6 +498,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(runs, 3, "3 次成功达到晋升门槛");
+    }
+
+    #[test]
+    fn machine_shaped_stdout_with_error_words_not_learned() {
+        let mut c = conn();
+        let mut outbox = Vec::new();
+        let mut f = GateInputFields::new("evt_m1");
+        // 机器形态 stdout 含报错词（测试输出里的 "0 failed" 会误触报错门）：
+        // 不得入库（二轮真机测试：auto:learn 路径曾把工具转储学成记忆）
+        f.actual_stored =
+            r#"{"stdout": "test result: ok. 1 passed; 0 failed; 0 ignored", "stderr": ""}"#
+                .into();
+        let out = apply_gate(&c, &gate_input(&f), &mut outbox).unwrap();
+        assert_eq!(out.decision, "skip_known");
+        assert_eq!(semantic_count(&c), 0, "机器形态内容零新增");
+        assert!(outbox.is_empty(), "零新增则无投影事件");
     }
 
     #[test]

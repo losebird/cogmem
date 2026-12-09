@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -113,6 +113,11 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             require_auth,
         ))
+        // 请求体上限：axum 默认 2MB 会把真实规模（数千消息、MB 级）的导出恢复包
+        // 顶回 413 Payload Too Large，令 PRD-P0-03「换电脑一键恢复」在真实数据下
+        // 静默失效（小夹具测试永不触发）。守护进程仅绑回环且 restore 为 admin 鉴权，
+        // 放宽到 512MB 仅作失控兜底，非业务约束。
+        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .with_state(state)
 }
 

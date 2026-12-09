@@ -224,6 +224,14 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 合并修复记录（cdaeb57）：两代理独立创建的 digest.rs 手工整合为单 router（machine-scan/cleanup + drafts/decide）；actor.rs DigestCleanup 变体/方法/match 臂尾补齐；auth.rs 测试闭括号；lib.rs 重复 mod、routes.rs 重复 merge 去重；dict.ts 孤儿 impasse.guide.body 补键并删旧定义
 - 波二遗留：存量污染行靠 cleanup 面板人工选 id 清理（不做自动迁移）；P2 memories/bulk/commit 不发投影事件（既存，cleanup 未复制该缺口）；批量审阅"一键批准全部低风险"与混合列表 pills 未做（队列异源，TabRow 为诚实形态）；技能因果血缘切片/历史沙箱回归表未做（需 event_id 与评测列表端点）；验证基线：cargo test 12 套件绿、tsc 干净、i18n 574 键、资产重建 1a05d2c（376kB/gzip 108kB）
 
+## parity 后修复波三（2026-12-09 操作者三轮：机器形态内容复发）
+
+现象：首页 feed 与 wiki Raw sources 再现工具 stdout 转储（操作者截图）。根因：波二闸门只封了蒸馏咽喉点 `extract()`，漏了第二条入库入口——`surprise_gate` auto:learn 从工具事件蒸馏记忆不过机器形态闸，stdout 里的报错词（测试输出的「0 failed」）误触报错门 0.7，把转储学成 active 记忆（labels auto:learn/tool_result）；泄漏持续发生（scan 13 → 19 条增量均为清理后新学）。feed 直显 event_traces 原文放大了观感。
+
+- 修复（2f63def）：`surprise_gate` gist 机器形态 → skip_known 零新增（与蒸馏闸门/wiki 净化同 textshape 口径）；`home-extras` feed 阅读列过滤机器形态事件转储；单测 `machine_shaped_stdout_with_error_words_not_learned`
+- 数据治理：19 条机器形态 active 记忆经 /v1/digest/cleanup/apply delete（幂等键 purge-machine-20261209a）；/v1/wiki/generate 重建至 0 主题；活体验证 observe 机器形态+报错词 → skip_known、active=0、machine-scan=0
+- 波三遗留：10 条人形态蒸馏候选仍待操作者裁决（蒸馏队列）；首页 feed 暂空（人形态记忆积累后自然恢复）；1 条 superseded 机器形态残行隐藏库内（不在任何阅读面）；线程标题仍可能含会话系统标记（导入侧，未动）
+
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 
 - P2：悬停浮现行操作；导航 digest 徽标；低风险批量批准 + 类型过滤 pills；右侧常驻检查器 vs 详情抽屉二选一；ContextChips 公司级锁图标 + 逐 chip 跳过/静音（红线试跑器与替代链移至 P9）

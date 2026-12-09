@@ -248,6 +248,7 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 波五（完成 2026-12-09）：资料/身份死占位→真实视图（5a：MaterialsView+IdentityView+GET /v1/ingest/documents）；待审中心一键批准全部低风险（置信度 ≥0.85 走 /v1/digest/batch）+tab 队列计数（5b）；会话档案接入端过滤/扫描增量/结果 chips/行内提炼经代码核对已在位（免做）；
 - 波六（完成 2026-12-09）：首页 omni 捕获条三模式（记一笔 POST /v1/memories/propose 落 draft 进批审/问知识库跳助手/导入文档 base64 摄取）+试一问 chip+简报可行动按钮+feed 点击跳转（6a）；技能「评测与血缘」tab：eval_runs 历史表+causal-trace 切片卡+GET /v1/skills/evals（6b）；图三子 tab/社区凸包/着色/悬停/重算/同步经代码核对已在位（P5）免做；
 - 波七（完成 2026-12-09，范围以代码核对收窄）：级联擦除卡（preview→commit 两步）+palette 主实体组+Enter/方向键 IME 守卫；核对免做：导入恢复/索引重建/跨区桥接（设置诊断与技能运维 tab 已在位）、工作区切换（TopBar 字段）、记忆级别/归档/静音按钮（MemoriesView 已在位）；核对不做（无后端路由，不做假 UI）：令牌颁发/吊销（tokens.json 守护本地单令牌）、快搜/深度模式切换（/v1/search 无模式参数）、记忆页 VFS 子 tab（VFS 浏览已在 workspace 面，不重复造）；palette 红线组同因无列表路由不做。
+- 波八（完成 2026-12-09，遗留项第一批）：导入标题净化（双适配器跳过机器形态首条用户消息+summary 同口径+单测 title_skips_machine_shaped_first_user）；palette 制度红线组（inspect active_policies 过滤跳红线试跑）；palette 记忆命中精确定位（setMemInspector 跳记忆页开检查器）；仍遗留：令牌颁发/吊销（多令牌生命周期独立工程）、快搜/深度模式（/v1/search 无模式参数）、记忆页 VFS 子 tab（workspace 面已有）、存量线程标题重导（新导入已净化）、mac/linux 打包 CI-only、3D 图谱 P5b。
 - 验证基线（5a）：cargo server 全绿、tsc 干净、i18n 609 键、活体 health/ui 200、GET /v1/ingest/documents 空态诚实。
 
 

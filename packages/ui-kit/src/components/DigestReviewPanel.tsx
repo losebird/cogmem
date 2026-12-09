@@ -76,9 +76,9 @@ export default function DigestReviewPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const batch = async (action: "approve" | "reject") => {
+  const batch = async (action: "approve" | "reject", only?: Set<string>) => {
     setError("");
-    const ids = [...selected];
+    const ids = [...(only ?? selected)];
     if (ids.length === 0) {
       setError(t("digest.select.first"));
       return;
@@ -206,10 +206,10 @@ export default function DigestReviewPanel() {
       <TabRow
         label={t("nav.digest")}
         items={[
-          { id: "proposals", label: t("digest.tab.proposals") },
-          { id: "drafts", label: t("digest.tab.drafts") },
-          { id: "conflicts", label: t("digest.tab.conflicts") },
-          { id: "cleanup", label: t("digest.tab.cleanup") },
+          { id: "proposals", label: `${t("digest.tab.proposals")} (${proposals.length})` },
+          { id: "drafts", label: `${t("digest.tab.drafts")} (${drafts?.length ?? 0})` },
+          { id: "conflicts", label: `${t("digest.tab.conflicts")} (${conflictDrafts.length})` },
+          { id: "cleanup", label: `${t("digest.tab.cleanup")} (${scanItems?.length ?? 0})` },
         ]}
         active={tab}
         onChange={(id) => setTab(id as Tab)}
@@ -242,6 +242,21 @@ export default function DigestReviewPanel() {
             </Btn>
             <Btn variant="danger" onClick={() => batch("reject")}>
               {t("digest.batch.reject")}
+            </Btn>
+            <Btn
+              variant="success"
+              onClick={() => {
+                const low = proposals
+                  .filter((p) => Number(p.confidence) >= 0.85)
+                  .map((p) => p.id);
+                if (low.length === 0) {
+                  setNotice(t("digest.batch.lowrisk.empty"));
+                  return;
+                }
+                batch("approve", new Set(low));
+              }}
+            >
+              {t("digest.batch.lowrisk")}
             </Btn>
             {error && (
               <span className="text-sm text-[var(--danger-fg)]">{error}</span>

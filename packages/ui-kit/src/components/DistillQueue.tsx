@@ -138,6 +138,12 @@ export default function DistillQueue(): ReactElement {
                 ? t("distill.process.yielded.foreground")
                 : t("distill.process.yielded.quiet"),
           });
+        } else if ((v?.processed ?? 0) === 0) {
+          // 队列空也要给诚实反馈（三轮真机反馈：点了像没反应）
+          setNotice({
+            tone: "neutral",
+            text: t("distill.process.empty"),
+          });
         } else {
           setNotice({
             tone: "neutral",

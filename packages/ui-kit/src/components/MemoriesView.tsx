@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
 import { useI18n, type MsgKey } from "../i18n";
+import { unitTypeLabel } from "../i18n/tokens";
 import { Icon } from "../shell/icons";
 import { Btn, Card, PageHeader, TabRow } from "../shell/ui";
 
@@ -351,7 +352,7 @@ export default function MemoriesView({
                 />
                 <span className="min-w-0 flex-1 truncate">{row.gist}</span>
                 <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-fg)]">
-                  {row.unit_type}
+                  {unitTypeLabel(t, row.unit_type)}
                 </span>
                 <span
                   className={
@@ -397,7 +398,7 @@ export default function MemoriesView({
               <p className="text-[var(--fg)]">{inspectorRow.gist}</p>
               <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
                 <dt className="text-[var(--muted)]">{t("memories.f.type")}</dt>
-                <dd>{inspectorRow.unit_type}</dd>
+                <dd>{unitTypeLabel(t, inspectorRow.unit_type)}</dd>
                 <dt className="text-[var(--muted)]">{t("memories.f.scope")}</dt>
                 <dd>{inspectorRow.scope_tier}</dd>
                 <dt className="text-[var(--muted)]">{t("memories.f.state")}</dt>
@@ -495,7 +496,7 @@ export default function MemoriesView({
                     >
                       <span className="min-w-0 flex-1 truncate">{i.gist ?? i.id}</span>
                       {i.unit_type && (
-                        <span className="rounded bg-[var(--hover)] px-1.5 py-0.5">{i.unit_type}</span>
+                        <span className="rounded bg-[var(--hover)] px-1.5 py-0.5">{unitTypeLabel(t, i.unit_type)}</span>
                       )}
                       {!i.eligible && (
                         <span className="rounded bg-[var(--warn-bg)] px-1.5 py-0.5 text-[var(--warn-fg)]">

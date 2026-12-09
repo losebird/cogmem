@@ -312,15 +312,17 @@ export default function ExtendedMindWorkspace() {
               {(traces ?? []).map((s: any) => (
                 <button
                   key={s.name}
+                  title={s.name}
                   className={
-                    "rounded-md border px-2 py-0.5 font-mono text-[11px] " +
+                    "rounded-md border px-2 py-0.5 text-[11px] " +
                     (openTrace?.stream === s.name
                       ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-fg)]"
                       : "border-[var(--border)] text-[var(--fg)]/85 hover:border-[var(--accent)]")
                   }
                   onClick={() => openTraceStream(s.name)}
                 >
-                  {s.name}
+                  {/* 人读预览（计数·最近日期）：会话 id 对人无意义 */}
+                  {s.preview ?? s.name}
                 </button>
               ))}
             </div>
@@ -343,15 +345,17 @@ export default function ExtendedMindWorkspace() {
               {(beliefs ?? []).map((b: any) => (
                 <button
                   key={b.name}
+                  title={b.name.replace(/\.md$/, "")}
                   className={
-                    "rounded-md border px-2 py-0.5 font-mono text-[11px] " +
+                    "rounded-md border px-2 py-0.5 text-[11px] " +
                     (openBelief?.id === b.name.replace(/\.md$/, "")
                       ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-fg)]"
                       : "border-[var(--border)] text-[var(--fg)]/85 hover:border-[var(--accent)]")
                   }
                   onClick={() => openBeliefFile(b.name)}
                 >
-                  {b.name.replace(/\.md$/, "")}
+                  {/* 人读预览（记忆 gist 摘录）：su_ id 对人无意义 */}
+                  {b.preview ?? b.name.replace(/\.md$/, "")}
                 </button>
               ))}
             </div>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
 import { useI18n } from "../i18n";
+import { unitTypeLabel } from "../i18n/tokens";
 import { Btn, Card, PageHeader, SectionHeader, TabRow } from "../shell/ui";
 
 /**
@@ -330,7 +331,7 @@ export default function DigestReviewPanel() {
               <div className="min-w-0 flex-1">
                 <p className="text-sm">{d.gist}</p>
                 <p className="text-[11px] text-[var(--muted)]">
-                  {d.unit_type} · {d.created_at?.slice(0, 19)}
+                  {unitTypeLabel(t, d.unit_type)} · {d.created_at?.slice(0, 19)}
                   {(d.conflicts_with ?? []).length > 0 &&
                     ` · ${t("digest.tab.conflicts")} ×${d.conflicts_with.length}`}
                 </p>
@@ -476,7 +477,7 @@ export default function DigestReviewPanel() {
                     </td>
                     <td className="px-2 py-1 text-xs">
                       <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[var(--accent-fg)]">
-                        {item.unit_type}
+                        {unitTypeLabel(t, item.unit_type)}
                       </span>
                     </td>
                     <td className="px-2 py-1 text-xs text-[var(--muted)]">

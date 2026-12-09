@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
 import { api, getBase, getToken, getWs } from "../api";
+import { unitTypeLabel } from "../i18n/tokens";
 import { useI18n, type MsgKey } from "../i18n";
 import { EmptyState } from "../shell/EmptyState";
 import { Btn, Card, PageHeader, TabRow } from "../shell/ui";
@@ -89,11 +90,22 @@ function Md({ text }: { text: string }): ReactElement {
           {ln.slice(2)}
         </h3>,
       );
+    } else if (ln.startsWith("  - ") || ln.startsWith("\t- ")) {
+      // 生成器元信息行（日期 · 类型）：缩进弱化为次要行
+      out.push(
+        <div key={k++} className="pl-6 text-xs text-[var(--muted)]">
+          {ln.trimStart().slice(2)}
+        </div>,
+      );
     } else if (ln.startsWith("- ")) {
       out.push(
         <div key={k++} className="flex gap-2 pl-1 text-[var(--fg)]/90">
           <span className="text-[var(--muted)]">•</span>
-          <span className="min-w-0 [overflow-wrap:anywhere]">{ln.slice(2)}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {ln.slice(2).split("**").map((part, pi) =>
+              pi % 2 === 1 ? <strong key={pi}>{part}</strong> : part,
+            )}
+          </span>
         </div>,
       );
     } else if (ln.trim() === "") {
@@ -108,6 +120,52 @@ function Md({ text }: { text: string }): ReactElement {
     i += 1;
   }
   return <div className="space-y-0.5 text-sm leading-6">{out}</div>;
+}
+
+type T = (key: MsgKey, vars?: Record<string, string | number>) => string;
+
+/** 主题标题展示名：生成器产出的 auto:/Community 英文 slug 按 locale 映射。 */
+function wikiTitle(lab: string, t: T): string {
+  if (lab === "auto:distill") return t("wiki.title.auto_distill");
+  if (lab === "auto:learn") return t("wiki.title.auto_learn");
+  const cm = /^Community (\d+)$/.exec(lab);
+  if (cm) return t("wiki.title.community", { n: cm[1] });
+  return lab;
+}
+
+/** 正文展示层本地化：生成器英文 token（闭合集合）渲染时映射，不改存储数据。 */
+function localizeWikiBody(text: string, t: T): string {
+  let s = text;
+  s = s.replaceAll("## Source memories", t("wiki.sec.source"));
+  s = s.replaceAll("## Memories", t("wiki.sec.memories"));
+  s = s.replaceAll("## Crystals", t("wiki.sec.crystals"));
+  s = s.replaceAll("## Members", t("wiki.sec.members"));
+  s = s.replace(/^(\d+) memories · (\d+) crystals\.$/gm, (_, m, c) =>
+    t("wiki.intro.label", { m, c }),
+  );
+  s = s.replace(/^Crystallized from (\d+) memories\.$/gm, (_, n) =>
+    t("wiki.intro.crystal", { n }),
+  );
+  s = s.replace(/^(\d+) members\.$/gm, (_, n) => t("wiki.intro.community", { n }));
+  s = s.replace(/^_showing first (\d+) of (\d+)_$/gm, (_, a, b) =>
+    t("wiki.showing", { a, b }),
+  );
+  s = s.replaceAll("type:learning", t("type.learning"));
+  s = s.replaceAll("type:crystal", t("type.crystal"));
+  s = s.replace(/^# (.+)$/gm, (_, lab: string) => `# ${wikiTitle(lab.trim(), t)}`);
+  return s;
+}
+
+
+/** 主题摘要展示名（生成器英文计数行按 locale 映射）。 */
+function wikiSummary(s: string, t: T): string {
+  const m = /^(\d+) memories$/.exec(s);
+  if (m) return t("wiki.summary.memories", { n: m[1] });
+  const src = /^(\d+) source memories$/.exec(s);
+  if (src) return t("wiki.summary.source", { n: src[1] });
+  const mem = /^(\d+) members$/.exec(s);
+  if (mem) return t("wiki.summary.members", { n: mem[1] });
+  return s;
 }
 
 export default function WikiView(): ReactElement {
@@ -163,9 +221,10 @@ export default function WikiView(): ReactElement {
     return topics.filter(
       (x) =>
         x.title.toLowerCase().includes(needle) ||
+        wikiTitle(x.title, t).toLowerCase().includes(needle) ||
         x.summary.toLowerCase().includes(needle),
     );
-  }, [topics, q]);
+  }, [topics, q, t]);
 
   const generate = () => {
     setGenerating(true);
@@ -347,10 +406,12 @@ export default function WikiView(): ReactElement {
                     <span className="rounded border border-[var(--border)] bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
                       {t(KIND_KEY[x.kind] ?? "wiki.kind.label")}
                     </span>
-                    <span className="min-w-0 truncate text-sm font-medium">{x.title}</span>
+                    <span className="min-w-0 truncate text-sm font-medium">
+                      {wikiTitle(x.title, t)}
+                    </span>
                   </span>
                   <span className="text-xs text-[var(--muted)]">
-                    {x.summary} · {t("wiki.topic.sources", { n: x.source_count })}
+                    {wikiSummary(x.summary, t)} · {t("wiki.topic.sources", { n: x.source_count })}
                   </span>
                 </button>
               ))}
@@ -366,7 +427,7 @@ export default function WikiView(): ReactElement {
                       {t("wiki.topic.generated", { time: detail.generated_at })}
                     </span>
                   </div>
-                  <Md text={detail.body_md} />
+                  <Md text={localizeWikiBody(detail.body_md, t)} />
                 </>
               ) : (
                 <span className="text-sm text-[var(--muted)]">…</span>
@@ -406,7 +467,7 @@ export default function WikiView(): ReactElement {
                         <Card key={m.id} className="py-2">
                           <div className="flex items-center gap-2">
                             <span className="rounded border border-[var(--border)] bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-                              {m.unit_type}
+                              {unitTypeLabel(t, m.unit_type)}
                             </span>
                             <span className="text-xs text-[var(--muted)]">
                               {m.created_at.slice(0, 10)}

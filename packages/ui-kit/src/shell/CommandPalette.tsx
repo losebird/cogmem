@@ -6,7 +6,7 @@ export interface PaletteItem {
   id: string;
   label: string;
   icon: IconName;
-  group: "pages" | "actions";
+  group: "pages" | "actions" | "memories";
   run: () => void;
 }
 
@@ -32,22 +32,53 @@ export function CommandPalette({
   open,
   items,
   onClose,
+  remote,
 }: {
   open: boolean;
   items: PaletteItem[];
   onClose: () => void;
+  /** 远端内容检索（记忆搜索）：输入 ≥2 字符防抖调用，返回跳转项。 */
+  remote?: (q: string) => Promise<PaletteItem[]>;
 }): ReactElement | null {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [sel, setSel] = useState(0);
+  const [remoteItems, setRemoteItems] = useState<PaletteItem[]>([]);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (open) {
       setQuery("");
       setSel(0);
+      setRemoteItems([]);
     }
   }, [open]);
+
+  // remote 由父组件每渲染重建：进 ref 避免 effect 身份抖动重置防抖
+  const remoteRef = useRef(remote);
+  remoteRef.current = remote;
+
+  useEffect(() => {
+    const fn = remoteRef.current;
+    if (!open || !fn || query.trim().length < 2) {
+      setRemoteItems([]);
+      return;
+    }
+    let live = true;
+    const id = window.setTimeout(() => {
+      fn(query.trim())
+        .then((r) => {
+          if (live) setRemoteItems(r);
+        })
+        .catch(() => {
+          if (live) setRemoteItems([]);
+        });
+    }, 250);
+    return () => {
+      live = false;
+      window.clearTimeout(id);
+    };
+  }, [open, query]);
 
   const matched = useMemo(() => {
     const scored = items
@@ -59,7 +90,7 @@ export function CommandPalette({
     return { pages, actions };
   }, [items, query]);
 
-  const flat = [...matched.pages, ...matched.actions];
+  const flat = [...matched.pages, ...remoteItems, ...matched.actions];
 
   useEffect(() => {
     listRef.current
@@ -136,6 +167,12 @@ export function CommandPalette({
             </div>
           )}
           {matched.pages.map((it) => row(it, ++idx))}
+          {remoteItems.length > 0 && (
+            <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
+              {t("palette.memories")}
+            </div>
+          )}
+          {remoteItems.map((it) => row(it, ++idx))}
           {matched.actions.length > 0 && (
             <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
               {t("palette.actions")}

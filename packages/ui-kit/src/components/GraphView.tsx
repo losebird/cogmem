@@ -8,6 +8,7 @@ import {
 } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
+import { unitTypeLabel } from "../i18n/tokens";
 import { Btn, Card, NotificationStrip, PageHeader, TabRow } from "../shell/ui";
 import { bounds, convexHull, createForceSim, type ForceNode, type ForceSim } from "./graphForce";
 
@@ -953,7 +954,7 @@ export default function GraphView(): ReactElement {
                     <p className="break-all font-medium text-[var(--fg)]">{detail.node.gist}</p>
                     <dl className="grid grid-cols-2 gap-x-2 gap-y-1 text-[var(--muted)]">
                       <dt>{t("graph.field.type")}</dt>
-                      <dd className="text-[var(--fg)]">{detail.node.unit_type}</dd>
+                      <dd className="text-[var(--fg)]">{unitTypeLabel(t, detail.node.unit_type)}</dd>
                       <dt>{t("graph.field.community")}</dt>
                       <dd className="text-[var(--fg)]">
                         {detail.node.community >= 0

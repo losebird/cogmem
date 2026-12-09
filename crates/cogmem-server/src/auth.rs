@@ -147,6 +147,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         ("POST", "/v1/ingest/document") => Some(Scope::Admin),
         ("GET", "/v1/ingest/documents") => Some(Scope::ReadOnly),
         ("POST", "/v1/memories/propose") => Some(Scope::Admin),
+        ("POST", "/v1/threads/retitles") => Some(Scope::Admin),
         ("GET", "/v1/export") | ("POST", "/v1/restore") => Some(Scope::Admin),
         // 本体写路径（连接器/宿主管理员）
         ("POST", "/v1/ontology/sync") | ("POST", "/v1/ontology/instances") => Some(Scope::Admin),

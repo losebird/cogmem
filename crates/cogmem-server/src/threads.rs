@@ -27,11 +27,74 @@ use serde_json::{json, Value};
 use crate::state::AppState;
 
 /// 嵌套路由（routes.rs 一行 nest 挂载到 /v1/threads）。
+#[derive(Deserialize)]
+struct RetitleQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// POST /v1/threads/retitles — 存量标题治理（admin）：标题机器形态的线程，
+/// 从 thread_messages 首条非机器形态 user 消息重选标题（截 80 字）；
+/// 无合格候选则保留原标题（诚实跳过）。
+async fn retitles_threads(State(state): State<AppState>, Query(q): Query<RetitleQuery>) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| -> Result<serde_json::Value, CogMemError> {
+            let mut stmt =
+                conn.prepare("SELECT id, title FROM threads WHERE workspace_id = ?1")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map(rusqlite::params![ws], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            let mut updated = 0usize;
+            let mut skipped = 0usize;
+            for (id, title) in rows {
+                if !cogmem_core::textshape::is_machine_shaped(&title) {
+                    skipped += 1;
+                    continue;
+                }
+                let mut msg = conn.prepare(
+                    "SELECT content FROM thread_messages
+                      WHERE workspace_id = ?1 AND thread_id = ?2 AND role = 'user'
+                      ORDER BY seq LIMIT 40",
+                )?;
+                let cand = msg
+                    .query_map(rusqlite::params![ws, id], |r| r.get::<_, String>(0))?
+                    .filter_map(|r| r.ok())
+                    .find(|c| {
+                        !c.trim().is_empty()
+                            && !cogmem_core::textshape::is_machine_shaped(c)
+                    });
+                match cand {
+                    Some(c) => {
+                        conn.execute(
+                            "UPDATE threads SET title = ?2 WHERE id = ?1",
+                            rusqlite::params![id, c.chars().take(80).collect::<String>()],
+                        )?;
+                        updated += 1;
+                    }
+                    None => skipped += 1,
+                }
+            }
+            Ok(serde_json::json!({ "updated": updated, "skipped": skipped }))
+        })
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/", get(list_threads))
         .route("/import", post(import_threads))
         .route("/bulk", post(bulk_threads))
+        .route("/retitles", post(retitles_threads))
         .route("/watcher/status", get(watcher_status))
         .route("/watcher/start", post(watcher_start))
         .route("/watcher/stop", post(watcher_stop))

@@ -42,33 +42,55 @@ async fn retitles_threads(State(state): State<AppState>, Query(q): Query<Retitle
     let fut = tokio::task::spawn_blocking(move || {
         engine.writer().write_json(move |conn| -> Result<serde_json::Value, CogMemError> {
             let mut stmt =
-                conn.prepare("SELECT id, title FROM threads WHERE workspace_id = ?1")?;
-            let rows: Vec<(String, String)> = stmt
+                conn.prepare("SELECT id, title, project FROM threads WHERE workspace_id = ?1")?;
+            let rows: Vec<(String, String, String)> = stmt
                 .query_map(rusqlite::params![ws], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
                 })?
                 .filter_map(|r| r.ok())
                 .collect();
             let mut updated = 0usize;
             let mut skipped = 0usize;
-            for (id, title) in rows {
+            for (id, title, project) in rows {
                 if !cogmem_core::textshape::is_machine_shaped(&title) {
                     skipped += 1;
                     continue;
                 }
-                let mut msg = conn.prepare(
-                    "SELECT content FROM thread_messages
-                      WHERE workspace_id = ?1 AND thread_id = ?2 AND role = 'user'
-                      ORDER BY seq LIMIT 40",
-                )?;
-                let cand = msg
-                    .query_map(rusqlite::params![ws, id], |r| r.get::<_, String>(0))?
-                    .filter_map(|r| r.ok())
-                    .find(|c| {
-                        !c.trim().is_empty()
-                            && !cogmem_core::textshape::is_machine_shaped(c)
-                    });
-                match cand {
+                // 回退链：user 消息 → 任意角色 → project 名；全无则保留原标题
+                let mut cand: Option<String> = None;
+                for role_filter in ["user", ""] {
+                    let mut msg = conn.prepare(
+                        "SELECT content FROM thread_messages
+                          WHERE workspace_id = ?1 AND thread_id = ?2
+                            AND (?3 = '' OR role = ?3)
+                          ORDER BY seq LIMIT 500",
+                    )?;
+                    cand = msg
+                        .query_map(rusqlite::params![ws, id, role_filter], |r| {
+                            r.get::<_, String>(0)
+                        })?
+                        .filter_map(|r| r.ok())
+                        .find(|c| {
+                            !c.trim().is_empty()
+                                && !cogmem_core::textshape::is_machine_shaped(c)
+                        });
+                    if cand.is_some() {
+                        break;
+                    }
+                }
+                let final_title = cand.or_else(|| {
+                    let p = project.trim();
+                    if p.is_empty() {
+                        None
+                    } else {
+                        Some(p.chars().take(80).collect())
+                    }
+                });
+                match final_title {
                     Some(c) => {
                         conn.execute(
                             "UPDATE threads SET title = ?2 WHERE id = ?1",

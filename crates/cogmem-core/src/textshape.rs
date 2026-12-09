@@ -35,6 +35,9 @@ pub fn is_machine_shaped(s: &str) -> bool {
         "<environment_context",
         "<system-",
         "<context-",
+        "<recommended_plugins",
+        "<system-reminder",
+        "<user-prompt",
     ];
     if MARKUP_PREFIXES.iter().any(|p| t.starts_with(p)) {
         return true;
@@ -88,6 +91,11 @@ mod tests {
         assert!(is_machine_shaped(
             "<environment_context>\n  <cwd>E:\\proj</cwd>"
         ));
+        assert!(is_machine_shaped(
+            "<recommended_plugins>
+Here is a list of plugins"
+        ));
+        assert!(is_machine_shaped("<system-reminder>hook fired"));
         assert!(is_machine_shaped(
             "Base directory for this skill: C:\\Users\\op\\.claude\\skills\\x"
         ));

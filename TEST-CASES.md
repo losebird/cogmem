@@ -511,3 +511,41 @@ NOTE 一项：`search mode=bogus` → 200（宽容回退到 fast，记录为实�
 | KPI-02 万条规模压测 | 真实 home 仅 10 条记忆，10k 夹具未造 | 当前规模 P95=17.5ms 已远低于 100ms 线 |
 | 真实 home 变更类（retitle/digest-batch/mute/redact-commit/sleep-run） | 避免变更用户数据 | golden 单测 + 隔离 home 电池 + 此前活体验证 |
 | 向量检索、mac/linux 打包 | 已知诚实遗留（§0.4） | — |
+
+---
+
+# 附录 E · 实体测试执行记录（真实数据，2026-12-09）
+
+> 应用户要求做的「实体测试验证」：不是截图、不是小夹具，而是逐个打真实接口、带实质断言（验证数据真的对，不只 200）。**真实 home 全程只读零改动**；写入/破坏性测试都在「真实数据导出→隔离副本恢复」上跑，副本测后即删。这也顺带在真实规模（4005 消息）上活体验证了附录 D 之后的导出完整性修复。
+
+## E.1 三轮结果
+
+| 轮次 | 范围 | 结果 |
+| :--- | :--- | :--- |
+| **Phase 1** | 真实 home 全只读功能（检索/记忆/VFS/会话/蒸馏状态/图谱/wiki/context-pack/skill-match/建议/stats/本体/技能/metrics/令牌/today.md/助手历史/红线/导出） | **46/46**（首轮 3 个 FAIL 全为脚本漏传 `workspace_id`/URL 未编码，修正后全过） |
+| **Phase 2** | 真实 home 加密导出 → 隔离 daemon 恢复 → 17 表保真 | 首轮 **2/9**（暴露真 bug）；修复后 **9/9** |
+| **Phase 3** | 写入/破坏性功能（observe/propose/working-memory/令牌/chat/会话导入/wiki 生成/rebuild/redact 级联/删线程/digest/sleep）在真实数据副本上 | **12/14**（2 个 FAIL 为脚本形态写错：digest batch 缺 `decisions` 数组、sleep 把 list 当 dict 解析；重验均 200 正常） |
+
+## E.2 重大发现：恢复 413（真 bug，已修）
+
+- **现象**：真实 home 导出包 **3.9MB**，`POST /v1/restore` 返回 **413 Payload Too Large**，隔离副本恢复后 0 行。
+- **根因**：axum 默认 `DefaultBodyLimit` = 2MB，全局未覆盖；真实规模导出包被顶回 413。**PRD-P0-03「换电脑一键恢复」在真实数据下静默失效**——KB 级小夹具永不触发，只有用户真实 home（63 会话 / 4005 消息 / 3.9MB）才暴露。
+- **修复**：`routes.rs` 全局 `.layer(DefaultBodyLimit::max(512MB))`（守护进程仅绑回环、restore 为 admin 鉴权，512MB 仅作失控兜底）。提交 `974572f`。
+- **修后验证**：导出→恢复 **17 表行数逐一一致**（threads 63 / thread_messages 4005 / semantic_units 31 / distill_queue 50 / distill_candidates 10 / chat_sessions 1），真实内容『报销』可检索，9/10 抽样线程转录非空（余 1 为真实空线程）。
+- **教训**：这正是「真人/真实数据测试」的价值——截图与小夹具抓不到规模相关的 P0 bug。
+
+## E.3 写入功能逐项（真实数据副本，Phase 3）
+
+observe（seq 原子单调 1/2/3）✓ · propose（记忆 10→11）✓ · working-memory（PUT 200 + 陈旧 revision **409** + 读回逐字）✓ · 令牌（颁发→可用→吊销→**401**）✓ · chat（会话持久化 1→2，零 LLM 降级如实）✓ · 会话导入 ✓ · wiki 生成（0→1 主题）✓ · rebuild（记忆无损 11→11）✓ · redact preview→commit（**级联 tombstone 3 事件**）✓ · 删线程（转录随之 404）✓ · digest batch（`decisions:[]` → 200）✓ · sleep run（list 响应 200）✓ · distill enqueue→process（200，processed=0 因列出线程均已蒸馏）。
+
+## E.4 诚实缺口（数据现实，非产品 bug）
+
+| 缺口 | 真相 | 既有覆盖 |
+| :--- | :--- | :--- |
+| **业务本体全空** | 真实 home **0 对象 / 0 实体 / 0 策略 / 0 动作 / 0 结晶**——未配业务连接器。实体消歧、affordances、precheck-against-action、僵局卡、业务对象词表**无真实数据可驱动** | 此前种子数据 + golden_eval 验证（GATE-P2、entity_xref 多跳、causal-trace 等 24 项绿） |
+| **distill 裁决 / 僵局 resolve 下游** | 列出的 50 线程全部已蒸馏，造不出新待裁决候选；无业务动作触发僵局 | decide 由**用户本人裁决 10 条候选**实证；契约（幂等键 / 409）此前波次活体验证 |
+| **Zero-LLM 降级** | 隔离副本无凭据，chat/wiki/distill 走诚实降级路径 | 降级行为本身被验证（degraded 如实、不报错风暴） |
+
+## E.5 交付状态
+
+两个修复（导出完整性 `19459b7` + 恢复 413 `974572f`）均已提交，并已重打包送进已安装客户端：安装二进制 sha256 `bf517be2…`（50,235,392 B），health 200，导出 17 表含全部五张新表（真实数据 threads=63 / thread_messages=4005）。真实 home 数据全程零改动。

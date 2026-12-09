@@ -294,7 +294,7 @@ async fn enqueue_process_decide_e2e_zero_llm() {
 }
 
 #[tokio::test]
-async fn process_yields_to_foreground_and_queue_stays_queued() {
+async fn process_manual_bypasses_foreground_yield() {
     let mut env = test_env();
     // 零静默期门：set_foreground(false) 后立即解除让路（默认 30s 静默期
     // 会被 set_foreground(true) 的心跳触发，测试不等待）
@@ -317,7 +317,9 @@ async fn process_yields_to_foreground_and_queue_stays_queued() {
         .await
         .unwrap();
 
-    // 前台会话活跃 → 让路：processed=0 + yielded 原因；队列保持 queued（不是失败）
+    // 前台会话活跃 → 手动触发不让路（显式意图优先；让路只约束后台 worker）：
+    // processed=1、yielded=null、队列直接 done（三轮真机反馈：手动还让路
+    // 在体验上等于「点了没反应」）
     env.state.sleep_gate.set_foreground(true);
     let resp = router(env.state.clone())
         .oneshot(req(
@@ -330,20 +332,20 @@ async fn process_yields_to_foreground_and_queue_stays_queued() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let sum = body_json(resp).await;
-    assert_eq!(sum["processed"], json!(0));
-    assert_eq!(sum["yielded"], json!("foreground_active"));
+    assert_eq!(sum["processed"], json!(1));
+    assert!(sum["yielded"].is_null());
+    assert_eq!(sum["reports"][0]["state"], json!("done"));
 
     let resp = router(env.state.clone())
         .oneshot(req("GET", "/v1/distill/queue", Some(&admin), None))
         .await
         .unwrap();
     let q = body_json(resp).await;
-    assert_eq!(q["items"][0]["state"], json!("queued"));
-    assert_eq!(q["counts"]["queued"], json!(1));
+    assert_eq!(q["items"][0]["state"], json!("done"));
+    assert_eq!(q["counts"]["queued"], json!(0));
     assert_eq!(q["counts"]["failed"], json!(0));
 
-    // 让路解除 → 正常消费
-    env.state.sleep_gate.set_foreground(false);
+    // 队列已空 → 再点一次 processed=0（UI 据此给「队列空」诚实反馈）
     let resp = router(env.state.clone())
         .oneshot(req(
             "POST",
@@ -354,8 +356,8 @@ async fn process_yields_to_foreground_and_queue_stays_queued() {
         .await
         .unwrap();
     let sum = body_json(resp).await;
-    assert_eq!(sum["processed"], json!(1));
-    assert_eq!(sum["reports"][0]["state"], json!("done"));
+    assert_eq!(sum["processed"], json!(0));
+    assert!(sum["yielded"].is_null());
 
     std::fs::remove_dir_all(&env.dir).ok();
 }

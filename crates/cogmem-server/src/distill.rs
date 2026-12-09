@@ -104,11 +104,11 @@ async fn process(State(state): State<AppState>, Json(body): Json<Option<ProcessB
     let body = body.unwrap_or_default();
     let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
     let engine = state.engine.clone();
-    let gate = state.sleep_gate.clone();
     let fut = tokio::task::spawn_blocking(move || {
         engine.writer().write_json(move |conn| {
-            let summary =
-                distill_queue::process_queued(conn, &ws, &gate, PROCESS_BATCH)?;
+            // 手动触发不过让路门（process_queued_manual）：用户显式点击
+            // 还返回 yielded 在体验上等于「点了没反应」（三轮真机测试反馈）。
+            let summary = distill_queue::process_queued_manual(conn, &ws, PROCESS_BATCH)?;
             serde_json::to_value(summary).map_err(Into::into)
         })
     });

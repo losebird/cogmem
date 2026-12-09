@@ -17,11 +17,25 @@ pub const MAX_CAT_LINES: usize = 200;
 /// 防止大 Blob/长文件拖垮前台上下文拼装。
 pub const READ_BUDGET_BYTES: usize = 24 * 1024;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct VfsEntry {
     pub name: String,
     pub kind: &'static str, // "dir" | "file"
     pub size: u64,
+    /// 人读预览（beliefs 取 gist、traces 取统计摘要）；目录/无预览为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// 单行人读预览：折叠空白、截断加省略号（chip 展示用，无语言标记）。
+fn preview_line(s: &str, max_chars: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let mut t: String = flat.chars().take(max_chars).collect();
+    t.push('…');
+    t
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,47 +55,62 @@ pub fn ls(conn: &Connection, workspace_id: &str, path: &str) -> Result<Vec<VfsEn
     let path = path.trim();
     match path {
         "" | "/" => Ok(vec![
-            VfsEntry { name: "working".into(), kind: "dir", size: 0 },
-            VfsEntry { name: "traces".into(), kind: "dir", size: 0 },
-            VfsEntry { name: "beliefs".into(), kind: "dir", size: 0 },
-            VfsEntry { name: "world".into(), kind: "dir", size: 0 },
-            VfsEntry { name: "skills".into(), kind: "dir", size: 0 },
+            VfsEntry { name: "working".into(), kind: "dir", size: 0, ..Default::default() },
+            VfsEntry { name: "traces".into(), kind: "dir", size: 0, ..Default::default() },
+            VfsEntry { name: "beliefs".into(), kind: "dir", size: 0, ..Default::default() },
+            VfsEntry { name: "world".into(), kind: "dir", size: 0, ..Default::default() },
+            VfsEntry { name: "skills".into(), kind: "dir", size: 0, ..Default::default() },
         ]),
         "/working" | "/working/" => Ok(vec![VfsEntry {
             name: "today.md".into(),
             kind: "file",
             size: render_today(conn, workspace_id, "default")?.len() as u64,
+            ..Default::default()
         }]),
         "/traces" | "/traces/" => {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT stream_id FROM event_traces
+                "SELECT stream_id, COUNT(*), MAX(created_at) FROM event_traces
                  WHERE workspace_id = ?1 AND event_type != 'tombstone'
-                 ORDER BY stream_id",
+                 GROUP BY stream_id ORDER BY stream_id",
             )?;
             let rows = stmt
-                .query_map(params![workspace_id], |r| r.get::<_, String>(0))?
+                .query_map(params![workspace_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
                 .filter_map(|r| r.ok())
-                .map(|s| VfsEntry {
+                .map(|(s, n, latest)| VfsEntry {
                     name: s,
                     kind: "dir",
                     size: 0,
+                    // 中性预览（计数 · 最近日期）：会话 id 对人无意义
+                    preview: Some(format!(
+                        "{n} · {}",
+                        latest.chars().take(10).collect::<String>()
+                    )),
                 })
                 .collect();
             Ok(rows)
         }
         "/beliefs" | "/beliefs/" => {
             let mut stmt = conn.prepare(
-                "SELECT id FROM semantic_units
+                "SELECT id, gist FROM semantic_units
                  WHERE workspace_id = ?1 AND lifecycle_state IN ('active','draft') AND muted = 0
                  ORDER BY updated_at DESC",
             )?;
             let rows = stmt
-                .query_map(params![workspace_id], |r| r.get::<_, String>(0))?
+                .query_map(params![workspace_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
                 .filter_map(|r| r.ok())
-                .map(|id| VfsEntry {
+                .map(|(id, gist)| VfsEntry {
                     name: format!("{id}.md"),
                     kind: "file",
                     size: 0,
+                    preview: Some(preview_line(&gist, 90)),
                 })
                 .collect();
             Ok(rows)
@@ -97,14 +126,15 @@ pub fn ls(conn: &Connection, workspace_id: &str, path: &str) -> Result<Vec<VfsEn
                     name: format!("{id}.md"),
                     kind: "file",
                     size: 0,
+                    ..Default::default()
                 })
                 .collect();
             Ok(rows)
         }
         "/world" | "/world/" => Ok(vec![
-            VfsEntry { name: "objects.md".into(), kind: "file", size: 0 },
-            VfsEntry { name: "policies.md".into(), kind: "file", size: 0 },
-            VfsEntry { name: "actions.md".into(), kind: "file", size: 0 },
+            VfsEntry { name: "objects.md".into(), kind: "file", size: 0, ..Default::default() },
+            VfsEntry { name: "policies.md".into(), kind: "file", size: 0, ..Default::default() },
+            VfsEntry { name: "actions.md".into(), kind: "file", size: 0, ..Default::default() },
         ]),
         _ => {
             // /traces/<stream_id>：列出该流的 seq 文件
@@ -123,6 +153,7 @@ pub fn ls(conn: &Connection, workspace_id: &str, path: &str) -> Result<Vec<VfsEn
                             name: format!("{seq:06}.txt"),
                             kind: "file",
                             size: 0,
+                            ..Default::default()
                         })
                         .collect();
                     return Ok(rows);

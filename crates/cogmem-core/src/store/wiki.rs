@@ -143,10 +143,9 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
             for m in sources.iter().take(MAX_MEMBERS) {
                 match mem_form(m) {
                     MemForm::Prose(b) => body.push_str(&format!(
-                        "- ({}) [{}] {}\n",
+                        "- **{b}**\n  - {} · type:{}\n",
                         day(&m.created_at),
-                        m.unit_type,
-                        b
+                        m.unit_type
                     )),
                     MemForm::Raw(r) => raws.push(r),
                 }
@@ -181,10 +180,9 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
         for m in members.iter().take(MAX_MEMBERS) {
             match mem_form(m) {
                 MemForm::Prose(b) => body.push_str(&format!(
-                    "- ({}) [{}] {}\n",
+                    "- **{b}**\n  - {} · type:{}\n",
                     day(&m.created_at),
-                    m.unit_type,
-                    b
+                    m.unit_type
                 )),
                 MemForm::Raw(r) => raws.push(r),
             }
@@ -224,8 +222,8 @@ fn collect(conn: &Connection, workspace_id: &str) -> Result<Vec<Topic>> {
         for (imp, m) in members.iter().take(MAX_MEMBERS) {
             match mem_form(m) {
                 MemForm::Prose(b) => body.push_str(&format!(
-                    "- (importance {imp:.2}) [{}] {}\n",
-                    m.unit_type, b
+                    "- **{b}**\n  - importance {imp:.2} · type:{}\n",
+                    m.unit_type
                 )),
                 MemForm::Raw(r) => raws.push(r),
             }

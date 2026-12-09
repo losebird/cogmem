@@ -249,22 +249,43 @@ pub fn process_queued(
     gate: &SleepGate,
     limit: usize,
 ) -> Result<ProcessSummary> {
+    process_queued_inner(conn, ws, Some(gate), limit)
+}
+
+/// 手动触发路径（用户点「立即处理」）：显式意图优先于让路门——
+/// 让路门只约束后台 worker；手动调用还让路在体验上等于「点了没反应」。
+pub fn process_queued_manual(
+    conn: &mut Connection,
+    ws: &str,
+    limit: usize,
+) -> Result<ProcessSummary> {
+    process_queued_inner(conn, ws, None, limit)
+}
+
+fn process_queued_inner(
+    conn: &mut Connection,
+    ws: &str,
+    gate: Option<&SleepGate>,
+    limit: usize,
+) -> Result<ProcessSummary> {
     let mut summary = ProcessSummary {
         processed: 0,
         yielded: None,
         reports: Vec::new(),
     };
     for _ in 0..limit {
-        match gate.check() {
-            GateCheck::ForegroundActive => {
-                summary.yielded = Some("foreground_active".into());
-                break;
+        if let Some(gate) = gate {
+            match gate.check() {
+                GateCheck::ForegroundActive => {
+                    summary.yielded = Some("foreground_active".into());
+                    break;
+                }
+                GateCheck::TooRecentActivity => {
+                    summary.yielded = Some("recent_activity".into());
+                    break;
+                }
+                GateCheck::Allowed | GateCheck::DailyBudgetExhausted => {}
             }
-            GateCheck::TooRecentActivity => {
-                summary.yielded = Some("recent_activity".into());
-                break;
-            }
-            GateCheck::Allowed | GateCheck::DailyBudgetExhausted => {}
         }
         match process_next(conn, ws)? {
             Some(rep) => {

@@ -229,6 +229,12 @@ use rusqlite::types::Value as OwnedSqlValue;
 
 /// 导出的表清单（顺序固定，便于 manifest 比对）。event_traces 仅在
 /// include_traces 时导出。tokens/credentials 结构上不在 SQLite 内，天然剥离。
+///
+/// 会话档案（threads/thread_messages）、蒸馏状态（distill_queue/
+/// distill_candidates）与助手历史（chat_sessions）同为按 workspace 的
+/// 用户数据，纳入导出以保证「换电脑一键恢复」完整（PRD-P0-03）。这些表
+/// 均带 workspace_id 列、无 FK/触发器、无 BLOB 列，故走通用导出/恢复路径
+/// 即可安全 roundtrip（restore 先按 workspace_id 删后插，顺序无关）。
 const EXPORT_TABLES: &[&str] = &[
     "semantic_units",
     "cognitive_edges",
@@ -242,6 +248,11 @@ const EXPORT_TABLES: &[&str] = &[
     "world_policies",
     "world_proposals",
     "pending_interventions",
+    "threads",
+    "thread_messages",
+    "distill_queue",
+    "distill_candidates",
+    "chat_sessions",
 ];
 
 pub fn export_table_names(include_traces: bool) -> Vec<String> {
@@ -517,5 +528,132 @@ mod tests {
         let mut tampered = pkg.clone();
         tampered[MAGIC_ENCRYPTED.len()] ^= 0xff;
         assert!(decrypt_package(&tampered, "correct horse battery staple").is_err());
+    }
+
+    /// 导出完整性（PRD-P0-03「换电脑一键恢复」）：会话档案（threads/
+    /// thread_messages）、蒸馏状态（distill_queue/distill_candidates）与
+    /// 助手历史（chat_sessions）纳入 OKF 包并逐字 roundtrip。这些表同带
+    /// workspace_id 列、无 FK/触发器、无 BLOB，走通用导出/恢复路径。
+    #[test]
+    fn export_restore_roundtrip_includes_threads_distill_chat() {
+        use crate::store::db::{
+            MIGRATIONS, MIGRATIONS_CHAT, MIGRATIONS_DISTILL, MIGRATIONS_THREADS,
+        };
+
+        fn migrated() -> Connection {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(MIGRATIONS).unwrap();
+            c.execute_batch(MIGRATIONS_THREADS).unwrap();
+            c.execute_batch(MIGRATIONS_DISTILL).unwrap();
+            c.execute_batch(MIGRATIONS_CHAT).unwrap();
+            c
+        }
+
+        let ws = "ws-roundtrip";
+        let mut src = migrated();
+        src.execute(
+            "INSERT INTO threads (id, workspace_id, source_host, title, imported_at)
+             VALUES ('thr_1', ?1, 'claude-code', '报销制度讨论', '2026-12-09T00:00:00Z')",
+            rusqlite::params![ws],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO thread_messages (id, thread_id, workspace_id, seq, role, content)
+             VALUES ('tmsg_1', 'thr_1', ?1, 1, 'user', '报销单超过 5000 元需要总监审批')",
+            rusqlite::params![ws],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO thread_messages (id, thread_id, workspace_id, seq, role, content)
+             VALUES ('tmsg_2', 'thr_1', ?1, 2, 'assistant', '已记录该红线')",
+            rusqlite::params![ws],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO distill_queue (id, workspace_id, thread_id, state, created_at, updated_at)
+             VALUES ('dq_1', ?1, 'thr_1', 'done', '2026-12-09T00:00:00Z', '2026-12-09T00:00:01Z')",
+            rusqlite::params![ws],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO distill_candidates (id, workspace_id, queue_id, thread_id, msg_seq,
+                content_sha256, gist, unit_type, state, created_at, updated_at)
+             VALUES ('dc_1', ?1, 'dq_1', 'thr_1', 1, 'sha-dc-1', '报销单超过 5000 元需总监审批',
+                'preference', 'accepted', '2026-12-09T00:00:00Z', '2026-12-09T00:00:01Z')",
+            rusqlite::params![ws],
+        )
+        .unwrap();
+        src.execute(
+            "INSERT INTO chat_sessions (id, workspace_id, title, messages_json, created_at, updated_at)
+             VALUES ('chat_1', ?1, '助手会话', '[]', '2026-12-09T00:00:00Z', '2026-12-09T00:00:01Z')",
+            rusqlite::params![ws],
+        )
+        .unwrap();
+
+        let artifacts = std::env::temp_dir();
+        let opts = ExportOptions {
+            include_traces: false,
+            plain: true,
+        };
+        let manifest = export_package(&src, ws, artifacts.as_path(), &opts).unwrap();
+
+        // 五张新表全部入包
+        let names: Vec<&str> = manifest.tables.iter().map(|t| t.table.as_str()).collect();
+        for t in [
+            "threads",
+            "thread_messages",
+            "distill_queue",
+            "distill_candidates",
+            "chat_sessions",
+        ] {
+            assert!(names.contains(&t), "export missing table {t}");
+        }
+
+        // 恢复到全新库
+        let mut dst = migrated();
+        let report = import_manifest(&mut dst, &manifest, artifacts.as_path()).unwrap();
+        for (t, n) in [
+            ("threads", 1i64),
+            ("thread_messages", 2),
+            ("distill_queue", 1),
+            ("distill_candidates", 1),
+            ("chat_sessions", 1),
+        ] {
+            assert_eq!(
+                report.rows_inserted.get(t),
+                Some(&n),
+                "row count mismatch for {t}"
+            );
+        }
+
+        // 读回逐字校验
+        let title: String = dst
+            .query_row("SELECT title FROM threads WHERE id='thr_1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "报销制度讨论");
+        let nmsg: i64 = dst
+            .query_row(
+                "SELECT COUNT(*) FROM thread_messages WHERE thread_id='thr_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nmsg, 2);
+        let gist: String = dst
+            .query_row(
+                "SELECT gist FROM distill_candidates WHERE id='dc_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gist, "报销单超过 5000 元需总监审批");
+        let ctitle: String = dst
+            .query_row(
+                "SELECT title FROM chat_sessions WHERE id='chat_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ctitle, "助手会话");
     }
 }

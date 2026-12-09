@@ -252,6 +252,13 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 波八第二批（2026-12-09）：POST /v1/threads/retitles（admin）存量标题治理——机器形态标题从 thread_messages 首条非机器形态 user 消息重选；活体 50 线程 updated 14 / skipped 49。收口（2026-12-09 第三批）：MARKUP_PREFIXES 补 <recommended_plugins>/<system-reminder>/<user-prompt；retitles 回退链 user→任意角色（LIMIT 500）→project 名→保留原标题；活体二轮 updated 41 / skipped 22，角括号标题 21→3（余 3 条全消息无人话且 project 空，诚实跳过）。
 - 验证基线（5a）：cargo server 全绿、tsc 干净、i18n 609 键、活体 health/ui 200、GET /v1/ingest/documents 空态诚实。
 
+## 遗留收口波九（2026-12-09，导出完整性）
+
+- 现象与根因：OKF 导出/恢复漏掉按 workspace 的用户数据表——会话档案（threads/thread_messages）、蒸馏状态（distill_queue/distill_candidates）、助手历史（chat_sessions）不在 EXPORT_TABLES，「换电脑一键恢复」（PRD-P0-03）不完整。
+- 修复：五表纳入 EXPORT_TABLES。均带 workspace_id 列、无 FK/触发器、无 BLOB 列，故走通用导出/恢复路径即安全 roundtrip（restore 先按 workspace_id 删后插，顺序无关）。新增单测 `export_restore_roundtrip_includes_threads_distill_chat`（合成五表行→export→import 到新库→逐字读回校验）。
+- 验证：cargo test core 147 绿（+1 新测）、golden_eval 24 绿、server 全绿；活体（新二进制隔离 daemon，不动真实客户端）：导入线程→POST /v1/export?plain=1→manifest 含五表且 threads=1/thread_messages=2/chat_sessions=1 行、distill 两表在位（0 行，导入不自动蒸馏）。
+- 诚实遗留（未动，附判断）：①删线程不级联 distill_queue/candidates 孤儿行——是否级联属产品判断（候选快照了 source_text 仍可裁决；衍生记忆是 RYOW 独立知识不应随源线程删），未擅自实现；②向量检索未接线（fastembed/ort 无 x86_64-pc-windows-gnu 预编译产物，本机无法启用 local-embed feature）；③二进制 50,228,224 B = 47.9 MiB / 50.23 MB 十进制，PRD「<50MB」口径临界（profile 已 strip+lto=fat+codegen-units=1，无低风险瘦身空间）；④mac/linux 打包仅 CI 可证。
+
 
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 

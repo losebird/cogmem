@@ -443,6 +443,29 @@ fn commit(conn: &mut Connection, ws: &str, body: &BulkCommitBody) -> Result<Valu
     Ok(report)
 }
 
+#[derive(Deserialize)]
+struct ProposeBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    gist: String,
+}
+
+/// `POST /v1/memories/propose` — 快记捕获（omni 捕获条「记一笔」）：落 draft
+/// 进批审队列（提议语义：写返回即检索可见带 draft 标记，批准经批审；RYOW）。
+async fn propose_note(State(state): State<AppState>, Json(body): Json<ProposeBody>) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let gist = body.gist;
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().propose_memory(&ws, &gist, "note://desktop")
+    });
+    match fut.await {
+        Ok(Ok(id)) => (StatusCode::OK, Json(json!({ "unit_id": id, "state": "draft" }))).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
 fn err(e: CogMemError) -> Response {
     let code =
         StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -454,6 +477,7 @@ fn err(e: CogMemError) -> Response {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/memories", get(list_memories))
+        .route("/v1/memories/propose", post(propose_note))
         .route("/v1/memories/bulk/preview", post(bulk_preview))
         .route("/v1/memories/bulk/commit", post(bulk_commit))
 }

@@ -57,6 +57,51 @@ export function Home({
   const [tab, setTab] = useState("all");
   // P9 追加：首页追加（labs 隔离；后端开关未开时 feed/briefing 为 null）
   const [extras, setExtras] = useState<any>(null);
+  // omni 捕获条（原型时间轴超级输入区）：记一笔/问知识库/导入文档三模式
+  const [omniMode, setOmniMode] = useState<"note" | "ask" | "ingest">("note");
+  const [noteText, setNoteText] = useState("");
+  const [strip, setStrip] = useState<{ tone: "neutral" | "danger"; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submitNote = () => {
+    setBusy(true);
+    api
+      .post("/v1/memories/propose", { workspace_id: getWs(), gist: noteText.trim() })
+      .then(() => {
+        setStrip({ tone: "neutral", text: t("home.omni.note.ok") });
+        setNoteText("");
+      })
+      .catch((e: any) =>
+        setStrip({ tone: "danger", text: `${t("home.omni.fail")}: ${String(e.message ?? e)}` }),
+      )
+      .finally(() => setBusy(false));
+  };
+
+  const submitIngest = (f: File) => {
+    setBusy(true);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? "");
+      const b64 = dataUrl.includes(",") ? dataUrl.slice(dataUrl.indexOf(",") + 1) : dataUrl;
+      api
+        .post("/v1/ingest/document", {
+          workspace_id: getWs(),
+          filename: f.name,
+          content_base64: b64,
+        })
+        .then((v: any) =>
+          setStrip({
+            tone: "neutral",
+            text: t("home.omni.ingest.ok", { inserted: v.inserted ?? 0, skipped: v.skipped ?? 0 }),
+          }),
+        )
+        .catch((e: any) =>
+          setStrip({ tone: "danger", text: `${t("home.omni.fail")}: ${String(e.message ?? e)}` }),
+        )
+        .finally(() => setBusy(false));
+    };
+    reader.readAsDataURL(f);
+  };
 
   useEffect(() => {
     let live = true;
@@ -116,6 +161,93 @@ export function Home({
         <p className="mt-2 text-sm text-[var(--muted)]">{t("home.desc")}</p>
       </div>
 
+      {/* omni 捕获条：三模式 + 试一问 chip；反馈走 NotificationStrip */}
+      <Card className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-1">
+          {(
+            [
+              ["note", t("home.omni.note")],
+              ["ask", t("home.omni.ask")],
+              ["ingest", t("home.omni.ingest")],
+            ] as const
+          ).map(([m, label]) => (
+            <button
+              key={m}
+              onClick={() => setOmniMode(m)}
+              className={
+                "px-2.5 py-1 text-sm " +
+                (omniMode === m
+                  ? "border-b-2 border-[var(--accent)] font-semibold text-[var(--fg)]"
+                  : "text-[var(--muted)] hover:text-[var(--fg)]")
+              }
+            >
+              {label}
+            </button>
+          ))}
+          <span className="ml-auto">
+            <Btn
+              onClick={() => {
+                setOmniMode("ask");
+                setAsk(t("home.omni.sample.text"));
+              }}
+            >
+              {t("home.omni.sample")}
+            </Btn>
+          </span>
+        </div>
+        {omniMode === "note" && (
+          <div className="flex flex-col gap-2">
+            <textarea
+              rows={2}
+              value={noteText}
+              onChange={(e) => setNoteText(e.target.value)}
+              placeholder={t("home.omni.note.ph")}
+              className="w-full resize-y rounded-md border border-[var(--border)] bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--accent)]"
+            />
+            <div>
+              <Btn variant="primary" disabled={busy || noteText.trim().length === 0} onClick={submitNote}>
+                {t("home.omni.submit")}
+              </Btn>
+            </div>
+          </div>
+        )}
+        {omniMode === "ask" && (
+          <div className="flex flex-col gap-2">
+            <input
+              value={ask}
+              onChange={(e) => setAsk(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && ask.trim())
+                  onAsk(ask.trim());
+              }}
+              placeholder={t("home.omni.ask.ph")}
+              className="w-full rounded-md border border-[var(--border)] bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--accent)]"
+            />
+            <div>
+              <Btn variant="primary" disabled={ask.trim().length === 0} onClick={() => onAsk(ask.trim())}>
+                {t("home.omni.submit")}
+              </Btn>
+            </div>
+          </div>
+        )}
+        {omniMode === "ingest" && (
+          <label className="flex cursor-pointer items-center gap-2 rounded-md border border-dashed border-[var(--border)] px-3 py-2 text-sm hover:border-[var(--accent)]">
+            <input
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (f) submitIngest(f);
+              }}
+            />
+            <span className="font-medium">{t("home.omni.ingest")}</span>
+            <span className="text-xs text-[var(--muted)]">{t("materials.ingest.hint")}</span>
+          </label>
+        )}
+        {strip && <NotificationStrip tone={strip.tone}>{strip.text}</NotificationStrip>}
+      </Card>
+
       <Card className="flex flex-col gap-6 lg:flex-row lg:items-center">
         <div className="grid flex-1 grid-cols-2 gap-6 sm:grid-cols-4">
           <StatTile value={stats?.memories ?? 0} label={t("home.stat.memories")} />
@@ -171,6 +303,12 @@ export function Home({
         <Card className="flex flex-col gap-2">
           <div className="text-sm font-semibold">{t("home.briefing.title")}</div>
           <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">{extras.briefing}</p>
+          <div className="flex gap-2">
+            <Btn onClick={() => onNavigate("digest")}>
+              {t("home.briefing.go.digest", { n: (digest?.pending_proposals ?? []).length })}
+            </Btn>
+            <Btn onClick={() => onNavigate("materials")}>{t("nav.materials")}</Btn>
+          </div>
         </Card>
       ) : extras?.briefing === "" ? (
         <Card>
@@ -194,7 +332,8 @@ export function Home({
               return (
                 <div
                   key={`${f.id}-${idx}`}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
+                  onClick={() => onNavigate(f.kind === "memory" ? "memories" : "threads")}
+                  className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
                 >
                   <div className="flex items-center gap-2">
                     <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs text-[var(--accent-fg)]">

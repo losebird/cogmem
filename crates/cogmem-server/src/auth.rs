@@ -8,6 +8,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::state::{AppState, Scope};
+use cogmem_core::error::CogMemError;
+use axum::{Json, Router};
+use axum::extract::{Path, Query};
+use axum::routing::{delete, get, post};
+use serde::Deserialize;
 
 /// 路由 → 最低能力档位；`None` = 公开。
 pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
@@ -43,6 +48,9 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         return Some(Scope::Admin);
     }
     // 技能目录（P8）：读只读档；创建/更新/提案/outcome/Dry-run 均 admin 档
+    if path == "/v1/auth/tokens" || path.starts_with("/v1/auth/tokens/") {
+        return Some(Scope::Admin);
+    }
     if path == "/v1/skills" || path.starts_with("/v1/skills/") {
         return match m {
             "GET" => Some(Scope::ReadOnly),
@@ -242,7 +250,11 @@ pub async fn require_auth(
     let token = extract_bearer(&headers);
     let scope = match token.and_then(|t| state.tokens.scope_for(t)) {
         Some(s) => s,
-        None => return unauthorized(&Some(state.metrics.clone())),
+        // DB 颁发令牌（多令牌生命周期）：sha256 查验 + 吊销过滤
+        None => match token.and_then(|t| db_scope_for(&state, t)) {
+            Some(s) => s,
+            None => return unauthorized(&Some(state.metrics.clone())),
+        },
     };
     if !scope.at_least(min) {
         return forbidden(
@@ -420,4 +432,101 @@ mod tests {
         assert!(!origin_allowed("http://evil.example.com"));
         assert!(!origin_allowed("null"));
     }
+}
+/// DB 颁发令牌查验：sha256 lookup + 吊销过滤 → Scope。
+fn db_scope_for(state: &AppState, token: &str) -> Option<Scope> {
+    let conn = state.engine.read_conn().ok()?;
+    let (scope, _id) = cogmem_core::store::access_tokens::lookup(&conn, token)?;
+    match scope.as_str() {
+        "admin" => Some(Scope::Admin),
+        "agent_standard" => Some(Scope::AgentStandard),
+        "read_only" => Some(Scope::ReadOnly),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct TokensQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IssueBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    scope: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/v1/auth/tokens", get(list_tokens).post(issue_token))
+        .route("/v1/auth/tokens/{id}", delete(revoke_token))
+}
+
+/// GET /v1/auth/tokens — 令牌台账（admin；不含明文）。
+async fn list_tokens(State(state): State<AppState>, Query(q): Query<TokensQuery>) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let rows = cogmem_core::store::access_tokens::list(&conn, &ws)?;
+        Ok(serde_json::json!({ "items": rows }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err_resp(e),
+        Err(join) => err_resp(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// POST /v1/auth/tokens — 颁发（admin）：明文仅本次返回，库内只存 sha256。
+async fn issue_token(State(state): State<AppState>, Json(body): Json<IssueBody>) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let scope = body.scope;
+    let label = body.label.unwrap_or_default();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| -> Result<serde_json::Value, CogMemError> {
+            let now = chrono::Utc::now().to_rfc3339();
+            let (id, plaintext) =
+                cogmem_core::store::access_tokens::issue(conn, &ws, &scope, &label, &now)?;
+            Ok(serde_json::json!({ "id": id, "token": plaintext }))
+        })
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err_resp(e),
+        Err(join) => err_resp(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// DELETE /v1/auth/tokens/{id} — 吊销（admin；幂等）。
+async fn revoke_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<TokensQuery>,
+) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| -> Result<serde_json::Value, CogMemError> {
+            let now = chrono::Utc::now().to_rfc3339();
+            let revoked = cogmem_core::store::access_tokens::revoke(conn, &ws, &id, &now)?;
+            Ok(serde_json::json!({ "revoked": revoked }))
+        })
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err_resp(e),
+        Err(join) => err_resp(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+fn err_resp(e: CogMemError) -> Response {
+    let code =
+        StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (code, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
 }

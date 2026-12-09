@@ -20,11 +20,13 @@ export default function SettingsView(): ReactElement {
           { id: "provider", label: t("settings.tab.provider") },
           { id: "labs", label: t("settings.tab.labs") },
           { id: "diagnostics", label: t("settings.tab.diagnostics") },
+          { id: "security", label: t("settings.tab.security") },
         ]}
       />
       {tab === "provider" && <Card><ProviderPanel /></Card>}
       {tab === "labs" && <LabsPanel />}
       {tab === "diagnostics" && <DiagnosticsPanel />}
+      {tab === "security" && <SecurityPanel />}
     </section>
   );
 }
@@ -291,4 +293,129 @@ function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / 1024 / 1024).toFixed(1)} MiB`;
+}
+const SCOPE_KEYS: Record<string, "settings.scope.read_only" | "settings.scope.agent_standard" | "settings.scope.admin"> = {
+  read_only: "settings.scope.read_only",
+  agent_standard: "settings.scope.agent_standard",
+  admin: "settings.scope.admin",
+};
+
+/** 安全 tab：多接入令牌台账（颁发/列表/吊销）；明文仅颁发时一次性展示。 */
+function SecurityPanel(): ReactElement {
+  const { t } = useI18n();
+  const [rows, setRows] = useState<any[] | null>(null);
+  const [label, setLabel] = useState("");
+  const [scope, setScope] = useState("read_only");
+  const [once, setOnce] = useState("");
+  const [note, setNote] = useState("");
+
+  const load = useCallback(() => {
+    api
+      .get(`/v1/auth/tokens?workspace_id=${encodeURIComponent(getWs())}`)
+      .then((v: any) => setRows(Array.isArray(v?.items) ? v.items : []))
+      .catch((e: any) => {
+        setRows([]);
+        setNote(String(e.message ?? e));
+      });
+  }, []);
+  useEffect(load, [load]);
+
+  const issue = () => {
+    api
+      .post("/v1/auth/tokens", {
+        workspace_id: getWs(),
+        scope,
+        label: label.trim(),
+      })
+      .then((v: any) => {
+        setOnce(String(v.token ?? ""));
+        setLabel("");
+        load();
+      })
+      .catch((e: any) => setNote(String(e.message ?? e)));
+  };
+
+  const revoke = (id: string) => {
+    api
+      .del(`/v1/auth/tokens/${encodeURIComponent(id)}?workspace_id=${encodeURIComponent(getWs())}`)
+      .then(load)
+      .catch((e: any) => setNote(String(e.message ?? e)));
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <Card className="flex flex-col gap-2">
+        <SectionHeader title={t("settings.security.title")} />
+        <p className="text-xs text-[var(--muted)]">{t("settings.security.hint")}</p>
+        {once && (
+          <div className="rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs">
+            {t("settings.security.once")}
+            <code className="mt-1 block break-all font-mono">{once}</code>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder={t("settings.security.label.ph")}
+            className="flex-1 rounded-md border border-[var(--border)] bg-transparent px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+          />
+          <select
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
+            className="rounded-md border border-[var(--border)] bg-transparent px-2 py-1.5 text-xs"
+          >
+            {(["read_only", "agent_standard", "admin"] as const).map((sc) => (
+              <option key={sc} value={sc}>
+                {t(SCOPE_KEYS[sc])}
+              </option>
+            ))}
+          </select>
+          <Btn variant="primary" onClick={issue}>
+            {t("settings.security.issue")}
+          </Btn>
+        </div>
+        {note && <p className="text-xs text-[var(--danger-fg)]">{note}</p>}
+      </Card>
+      <Card>
+        <SectionHeader title={t("settings.security.list")} />
+        {rows === null ? (
+          <p className="text-xs text-[var(--muted)]">…</p>
+        ) : rows.length === 0 ? (
+          <p className="text-xs text-[var(--muted)]">{t("settings.security.none")}</p>
+        ) : (
+          <table className="w-full text-left text-xs">
+            <thead className="text-[var(--muted)]">
+              <tr>
+                <th className="py-1 font-medium">{t("settings.security.col.label")}</th>
+                <th className="py-1 font-medium">{t("settings.security.col.scope")}</th>
+                <th className="py-1 font-medium">{t("settings.security.col.created")}</th>
+                <th className="py-1 font-medium">{t("settings.security.col.state")}</th>
+                <th className="py-1"></th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)]">
+              {rows.map((r: any) => (
+                <tr key={r.id}>
+                  <td className="py-1.5 [overflow-wrap:anywhere]">{r.label || r.id}</td>
+                  <td className="py-1.5">{t(SCOPE_KEYS[r.scope] ?? "settings.scope.read_only")}</td>
+                  <td className="py-1.5 font-mono text-[var(--muted)]">
+                    {(r.created_at ?? "").slice(0, 19).replace("T", " ")}
+                  </td>
+                  <td className="py-1.5">
+                    {r.revoked_at ? t("settings.security.revoked") : t("settings.security.active")}
+                  </td>
+                  <td className="py-1.5 text-right">
+                    {!r.revoked_at && (
+                      <Btn onClick={() => revoke(r.id)}>{t("settings.security.revoke")}</Btn>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </div>
+  );
 }

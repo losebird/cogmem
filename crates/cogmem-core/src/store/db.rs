@@ -27,6 +27,9 @@ pub const MIGRATIONS_GRAPH: &str =
 pub const MIGRATIONS_WIKI: &str =
     include_str!("../../../../migrations/005_wiki_topics.sql");
 /// FX2 增量迁移：对话助手会话历史（幂等 DDL；编号 006）。
+pub const MIGRATIONS_ACCESS: &str =
+    include_str!("../../../../migrations/007_access_tokens.sql");
+
 pub const MIGRATIONS_CHAT: &str =
     include_str!("../../../../migrations/006_chat_sessions.sql");
 
@@ -57,6 +60,7 @@ impl Engine {
             conn.execute_batch(MIGRATIONS_DISTILL)?;
             conn.execute_batch(MIGRATIONS_GRAPH)?;
             conn.execute_batch(MIGRATIONS_WIKI)?;
+            conn.execute_batch(MIGRATIONS_ACCESS)?;
             conn.execute_batch(MIGRATIONS_CHAT)?;
             super::backup::ensure_search_table(&conn)?;
         }

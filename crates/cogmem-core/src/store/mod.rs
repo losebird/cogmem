@@ -2,6 +2,7 @@
 //! 写前脱敏与 Blob 卸载、分节工作记忆、Cognitive VFS、索引重建、
 //! 投影引擎（RYOW Outbox）与 OKF 灾备包。
 
+pub mod access_tokens;
 pub mod actor;
 pub mod backup;
 pub mod bridges;

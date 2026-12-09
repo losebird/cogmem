@@ -4,6 +4,7 @@ import { useI18n, type MsgKey } from "../i18n";
 import { unitTypeLabel } from "../i18n/tokens";
 import { Icon } from "../shell/icons";
 import { Btn, Card, PageHeader, TabRow } from "../shell/ui";
+import VfsPanel from "./VfsPanel";
 
 /** P2 记忆视图（借鉴清单）：tab + 搜索 + 类型/范围 pills + 排序 + 悬停行操作 +
    批量 preview→commit + 右侧 360px 检查器（非模态）。 */
@@ -73,6 +74,7 @@ export default function MemoriesView({
 } = {}): ReactElement {
   const { t } = useI18n();
   const [tab, setTab] = useState<Tab>("all");
+  const [view, setView] = useState<"cards" | "vfs">("cards");
   const [q, setQ] = useState("");
   const [qDebounced, setQDebounced] = useState("");
   const [typeF, setTypeF] = useState("");
@@ -229,12 +231,39 @@ export default function MemoriesView({
     </span>
   );
 
+  if (view === "vfs") {
+    return (
+      <div className="flex h-full min-h-0 flex-col gap-4 p-6">
+        <PageHeader title={t("memories.title")} subtitle={t("memories.subtitle")} />
+        <TabRow
+          label={t("memories.view.label")}
+          active={view}
+          onChange={(id) => setView(id as "cards" | "vfs")}
+          items={[
+            { id: "cards", label: t("memories.view.cards") },
+            { id: "vfs", label: t("memories.view.vfs") },
+          ]}
+        />
+        <VfsPanel />
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0">
       <div className="flex min-w-0 flex-1 flex-col gap-4 p-6">
         <PageHeader title={t("memories.title")} subtitle={t("memories.subtitle")} />
 
         <div className="flex flex-wrap items-center gap-3">
+        <TabRow
+          label={t("memories.view.label")}
+          active={view}
+          onChange={(id) => setView(id as "cards" | "vfs")}
+          items={[
+            { id: "cards", label: t("memories.view.cards") },
+            { id: "vfs", label: t("memories.view.vfs") },
+          ]}
+        />
           <TabRow
             label="memory tabs"
             active={tab}

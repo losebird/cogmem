@@ -11,6 +11,7 @@ import { useI18n } from "../i18n";
 import { unitTypeLabel } from "../i18n/tokens";
 import { Btn, Card, NotificationStrip, PageHeader, TabRow } from "../shell/ui";
 import { bounds, convexHull, createForceSim, type ForceNode, type ForceSim } from "./graphForce";
+import Graph3D from "./graph3d";
 
 /**
  * 知识图谱视图（P5 重设计）：确定性力导向布局（graphForce.ts，分帧收敛不阻塞），
@@ -799,8 +800,17 @@ export default function GraphView(): ReactElement {
             { id: "community", label: t("graph.tab.community") },
             { id: "objects", label: t("graph.tab.objects") },
             { id: "entities", label: t("graph.tab.entities") },
+            { id: "3d", label: t("graph.tab.three_d") },
           ]}
         />
+        {ov && tab === "3d" && (
+          <div className="flex flex-col gap-2">
+            <Graph3D nodes={ov.nodes} edges={ov.edges} />
+            <p className="text-xs text-[var(--muted)]">
+              {t("graph.tab.three_d.hint")}
+            </p>
+          </div>
+        )}
         {ov && tab === "community" && (
           <span className="text-xs text-[var(--muted)]">
             {t("graph.stats", {

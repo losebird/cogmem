@@ -148,7 +148,11 @@ function Shell({
             label: h.snippet.replace(/\s*\[".*\]$/, "").slice(0, 90),
             icon: "memory" as const,
             group: "memories" as const,
-            run: () => go("memories"),
+            // 精确定位：跳记忆页并直接打开该条检查器
+            run: () => {
+              setMemInspector(h.ref_id);
+              go("memories");
+            },
           })),
       );
     } catch {
@@ -171,6 +175,19 @@ function Shell({
             icon: "graph" as const,
             group: "entities" as const,
             run: () => go("graph"),
+          })),
+      );
+      const needle2 = q.toLowerCase();
+      out.push(
+        ...(o?.active_policies ?? [])
+          .filter((e: any) => JSON.stringify(e).toLowerCase().includes(needle2))
+          .slice(0, 5)
+          .map((e: any) => ({
+            id: `pol:${e.id ?? JSON.stringify(e).slice(0, 24)}`,
+            label: `${e.name ?? e.title ?? e.id ?? "policy"} · ${t("palette.policies")}`,
+            icon: "shield" as const,
+            group: "policies" as const,
+            run: () => go("redline"),
           })),
       );
     } catch {

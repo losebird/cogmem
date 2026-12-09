@@ -17,6 +17,7 @@ use crate::error::Result;
 use crate::store::db::Engine;
 use crate::store::redact::sha256_hex;
 use crate::store::threads::{self, ImportInput, ParsedMessage, ParsedSession};
+use crate::textshape::is_machine_shaped;
 
 /// 一条宿主适配器（函数指针无捕获；新增宿主追加注册项）。
 pub struct HostAdapter {
@@ -255,9 +256,9 @@ pub fn parse_claude_code(path: &Path, content: &str) -> Result<ParsedSession> {
         let ts = v.get("timestamp").and_then(|t| t.as_str()).unwrap_or("");
         match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
             "summary" => {
-                if summary_title.is_none() {
-                    summary_title =
-                        v.get("summary").and_then(|s| s.as_str()).map(String::from);
+                let sum = v.get("summary").and_then(|s| s.as_str()).unwrap_or("");
+                if summary_title.is_none() && !is_machine_shaped(sum) {
+                    summary_title = Some(sum.to_string());
                 }
             }
             "user" | "assistant" => {
@@ -271,7 +272,8 @@ pub fn parse_claude_code(path: &Path, content: &str) -> Result<ParsedSession> {
                 if text.trim().is_empty() {
                     continue;
                 }
-                if role == "user" && first_user.is_none() {
+                // 机器形态首条（environment_context/续会话样板等）不作标题候选
+                if role == "user" && first_user.is_none() && !is_machine_shaped(&text) {
                     first_user = Some(text.clone());
                 }
                 if first_at.is_empty() {
@@ -366,7 +368,8 @@ pub fn parse_codex(path: &Path, content: &str) -> Result<ParsedSession> {
                 if text.trim().is_empty() {
                     continue;
                 }
-                if role == "user" && first_user.is_none() {
+                // 机器形态首条（environment_context/续会话样板等）不作标题候选
+                if role == "user" && first_user.is_none() && !is_machine_shaped(&text) {
                     first_user = Some(text.clone());
                 }
                 if first_at.is_empty() {
@@ -406,6 +409,21 @@ pub fn parse_codex(path: &Path, content: &str) -> Result<ParsedSession> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn title_skips_machine_shaped_first_user() {
+        let path = std::path::Path::new("/x/.claude/projects/demo/sess1.jsonl");
+        let content = concat!(
+            r#"{"sessionId":"s1","type":"user","timestamp":"t1","message":{"role":"user","content":"<environment_context>
+  <cwd>E:\proj</cwd>
+</environment_context>"}}"#,
+            "
+",
+            r#"{"sessionId":"s1","type":"user","timestamp":"t2","message":{"role":"user","content":"帮我看看这个项目"}}"#,
+        );
+        let parsed = parse_claude_code(path, content).unwrap();
+        assert_eq!(parsed.title, "帮我看看这个项目");
+    }
+
     use super::*;
 
     fn claude_fixture(lines: usize, tag: &str) -> String {

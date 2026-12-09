@@ -6,7 +6,7 @@ export interface PaletteItem {
   id: string;
   label: string;
   icon: IconName;
-  group: "pages" | "actions" | "memories" | "entities";
+  group: "pages" | "actions" | "memories" | "entities" | "policies";
   run: () => void;
 }
 
@@ -91,8 +91,9 @@ export function CommandPalette({
   }, [items, query]);
 
   const entities = remoteItems.filter((x) => x.group === "entities");
+  const policies = remoteItems.filter((x) => x.group === "policies");
   const memories = remoteItems.filter((x) => x.group === "memories");
-  const flat = [...matched.pages, ...memories, ...entities, ...matched.actions];
+  const flat = [...matched.pages, ...memories, ...entities, ...policies, ...matched.actions];
 
   useEffect(() => {
     listRef.current
@@ -183,6 +184,12 @@ export function CommandPalette({
             </div>
           )}
           {entities.map((it) => row(it, ++idx))}
+          {policies.length > 0 && (
+            <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
+              {t("palette.policies")}
+            </div>
+          )}
+          {policies.map((it) => row(it, ++idx))}
           {matched.actions.length > 0 && (
             <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
               {t("palette.actions")}

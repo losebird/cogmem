@@ -245,7 +245,7 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 
 对账结论：FX/FX2 七处重做之外仍有约十块屏级元素未补（皮肤按"只借交互不借皮肤"决议不在表内）。缺口表与分批：
 
-- 波五（进行中）：资料/身份死占位→真实视图（5a 已完成：MaterialsView+IdentityView+GET /v1/ingest/documents）；会话档案接入端过滤+扫描增量+行内提炼+结果 chips；待审中心一键批准全部低风险+类别 pills 计数；
+- 波五（完成 2026-12-09）：资料/身份死占位→真实视图（5a：MaterialsView+IdentityView+GET /v1/ingest/documents）；待审中心一键批准全部低风险（置信度 ≥0.85 走 /v1/digest/batch）+tab 队列计数（5b）；会话档案接入端过滤/扫描增量/结果 chips/行内提炼经代码核对已在位（免做）；
 - 波六：知识网络三子 tab（对象词表/实体消歧，后端 world_objects/canonical_entities 已有）+社区椭圆/节点着色/悬停 dim；技能因果血缘切片+历史沙箱回归表+重跑按钮（eval_runs/causal_trace 已有）；首页 omni 捕获条（记一笔/问知识库/导入文档+试一问 chip）+晨间简报内联链接+feed 类型点与点击详情；
 - 波七：设置五块（令牌颁发/吊销、跨区桥接（路由已有）、级联擦除、导入恢复、索引重建、额度滑块）；记忆金库 VFS 子 tab+快搜/深度模式+恢复召回按钮；全局 Enter IME 守卫 hook；palette 补实体/红线组；工作区切换下拉。
 - 验证基线（5a）：cargo server 全绿、tsc 干净、i18n 609 键、活体 health/ui 200、GET /v1/ingest/documents 空态诚实。

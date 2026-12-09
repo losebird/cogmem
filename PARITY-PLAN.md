@@ -232,6 +232,15 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 数据治理：19 条机器形态 active 记忆经 /v1/digest/cleanup/apply delete（幂等键 purge-machine-20261209a）；/v1/wiki/generate 重建至 0 主题；活体验证 observe 机器形态+报错词 → skip_known、active=0、machine-scan=0
 - 波三遗留：10 条人形态蒸馏候选仍待操作者裁决（蒸馏队列）；首页 feed 暂空（人形态记忆积累后自然恢复）；1 条 superseded 机器形态残行隐藏库内（不在任何阅读面）；线程标题仍可能含会话系统标记（导入侧，未动）
 
+## parity 后修复波四（2026-12-09 操作者三轮测试，四条）
+
+现象与根因：①蒸馏队列「立即处理」点了像没反应——手动触发也过让路门（recent_activity 让路），且队列空时无诚实反馈；②Ctrl+K 只匹配页面/命令，从不查记忆内容；③wiki 条目单行挤排版 + 标题/章节/类型标签英文（中文环境）；④工作区 traces/beliefs chip 展示会话 uuid 与 su_ id，用户看不出内容。
+
+- 后端：vfs::ls 加 preview（beliefs 取 gist 摘录、traces 取「计数·最近日期」）；`process_queued_manual` 手动不过让路门（让路只约束后台 worker，distill_api 测试改写新契约）；wiki 生成器条目改粗体 gist + 缩进元信息两行
+- UI：palette 远端记忆检索组（/v1/search 防抖）；wiki 展示层本地化（slug/章节/计数/type token 闭合集合映射，存储层不动）+ Md 渲染器粗体/缩进；unit_type 全系统映射（tokens.ts）；工作区 chip 人读预览（悬停原 id）；蒸馏空队列诚实反馈；i18n 592 键
+- 验证：cargo 全绿（含改写测试）、tsc 干净、i18n 592 键、资产重建 index-CAXOWkrS.js；NSIS 重打包静装活体：beliefs/traces preview 有人读文本、手动 process yielded=null、wiki 重生成新两行形态
+- 波四遗留：wiki 存储层仍英文 token（展示层映射，切 locale 不需重生成）；palette 记忆命中跳记忆页而非精确定位单条；mac/linux 打包仍仅 CI
+
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 
 - P2：悬停浮现行操作；导航 digest 徽标；低风险批量批准 + 类型过滤 pills；右侧常驻检查器 vs 详情抽屉二选一；ContextChips 公司级锁图标 + 逐 chip 跳过/静音（红线试跑器与替代链移至 P9）

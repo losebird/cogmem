@@ -51,7 +51,8 @@ pub struct SleepGate {
     cycles_today: AtomicUsize,
     day: Mutex<String>,
     quiet_period: Duration,
-    max_cycles_per_day: usize,
+    max_cycles_per_day: AtomicUsize,
+    yield_foreground: AtomicBool,
 }
 
 impl Default for SleepGate {
@@ -73,8 +74,27 @@ impl SleepGate {
             cycles_today: AtomicUsize::new(0),
             day: Mutex::new(utc_day()),
             quiet_period,
-            max_cycles_per_day,
+            max_cycles_per_day: AtomicUsize::new(max_cycles_per_day),
+            yield_foreground: AtomicBool::new(true),
         }
+    }
+
+    /// 运行期策略：日巩固预算（设置页滑块写入）。
+    pub fn set_max_cycles_per_day(&self, n: usize) {
+        self.max_cycles_per_day.store(n, Ordering::Relaxed);
+    }
+
+    pub fn max_cycles_per_day(&self) -> usize {
+        self.max_cycles_per_day.load(Ordering::Relaxed)
+    }
+
+    /// 运行期策略：是否向前台会话让路（设置页开关写入）。
+    pub fn set_yield_foreground(&self, on: bool) {
+        self.yield_foreground.store(on, Ordering::Relaxed);
+    }
+
+    pub fn yields_foreground(&self) -> bool {
+        self.yield_foreground.load(Ordering::Relaxed)
     }
 
     /// observe 心跳：前台会话活跃。
@@ -92,7 +112,9 @@ impl SleepGate {
 
     /// 当前是否允许巩固（worker 每 tick 调用）。
     pub fn check(&self) -> GateCheck {
-        if self.foreground.load(Ordering::Relaxed) {
+        if self.yield_foreground.load(Ordering::Relaxed)
+            && self.foreground.load(Ordering::Relaxed)
+        {
             return GateCheck::ForegroundActive;
         }
         let last = self.last_activity_ms.load(Ordering::Relaxed);
@@ -106,7 +128,9 @@ impl SleepGate {
             self.cycles_today.store(0, Ordering::Relaxed);
         }
         drop(day);
-        if self.cycles_today.load(Ordering::Relaxed) >= self.max_cycles_per_day {
+        if self.cycles_today.load(Ordering::Relaxed)
+            >= self.max_cycles_per_day.load(Ordering::Relaxed)
+        {
             return GateCheck::DailyBudgetExhausted;
         }
         GateCheck::Allowed

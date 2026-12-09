@@ -227,15 +227,23 @@ impl AppState {
             })
             .map(Arc::new);
         let threads_watcher = Arc::new(crate::threads::WatcherCtl::new(engine.clone()));
+        let policy_home = engine.home().to_path_buf();
         Self {
             engine,
             tokens,
             metrics: Arc::new(Metrics::default()),
             started_at: Instant::now(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            sleep_gate: Arc::new(
-                cogmem_core::memory::sleep_worker::SleepGate::new(),
-            ),
+            sleep_gate: {
+                let g = Arc::new(cogmem_core::memory::sleep_worker::SleepGate::new());
+                if let Some((cycles, yield_fg)) =
+                    crate::settings::load_policy(&policy_home)
+                {
+                    g.set_max_cycles_per_day(cycles);
+                    g.set_yield_foreground(yield_fg);
+                }
+                g
+            },
             events: Arc::new(crate::events::EventBus::default()),
             llm,
             threads_watcher,

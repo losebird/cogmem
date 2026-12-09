@@ -21,10 +21,78 @@ use cogmem_core::config::credentials::{
 };
 use cogmem_core::config::labs::{KNOWN_LABS, LabsConfig};
 use cogmem_core::error::{CogMemError, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
+
+
+/// 运行期策略持久化文件（<home>/runtime_policy.json）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RuntimePolicy {
+    pub distill_cycles_per_day: usize,
+    pub yield_foreground: bool,
+}
+
+pub fn load_policy(home: &std::path::Path) -> Option<(usize, bool)> {
+    let raw = std::fs::read_to_string(home.join("runtime_policy.json")).ok()?;
+    let p: RuntimePolicy = serde_json::from_str(&raw).ok()?;
+    Some((p.distill_cycles_per_day, p.yield_foreground))
+}
+
+pub fn save_policy(home: &std::path::Path, p: &RuntimePolicy) -> std::io::Result<()> {
+    std::fs::write(
+        home.join("runtime_policy.json"),
+        serde_json::to_string_pretty(p)?,
+    )
+}
+
+#[derive(Deserialize)]
+struct PolicyBody {
+    #[serde(default)]
+    distill_cycles_per_day: Option<usize>,
+    #[serde(default)]
+    yield_foreground: Option<bool>,
+}
+
+/// GET /v1/settings/policy — 运行期策略当前值（read_only）。
+async fn get_policy(State(state): State<AppState>) -> Response {
+    let gate = &state.sleep_gate;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "distill_cycles_per_day": gate.max_cycles_per_day(),
+            "yield_foreground": gate.yields_foreground(),
+        })),
+    )
+        .into_response()
+}
+
+/// PUT /v1/settings/policy — 写入并即时生效（admin）：滑块与让路开关。
+async fn put_policy(
+    State(state): State<AppState>,
+    Json(body): Json<PolicyBody>,
+) -> Response {
+    let cycles = body
+        .distill_cycles_per_day
+        .unwrap_or_else(|| state.sleep_gate.max_cycles_per_day())
+        .clamp(1, 2000);
+    let yield_fg = body.yield_foreground.unwrap_or_else(|| state.sleep_gate.yields_foreground());
+    state.sleep_gate.set_max_cycles_per_day(cycles);
+    state.sleep_gate.set_yield_foreground(yield_fg);
+    let p = RuntimePolicy {
+        distill_cycles_per_day: cycles,
+        yield_foreground: yield_fg,
+    };
+    match save_policy(state.engine.home(), &p) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -35,6 +103,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/settings/llm/validate", post(validate_llm))
         .route("/v1/settings/llm/models", post(list_models))
         .route("/v1/labs", get(get_labs).put(put_labs))
+        .route("/v1/settings/policy", get(get_policy).put(put_policy))
         .route("/v1/onboarding/status", get(onboarding_status))
         .route("/v1/onboarding/complete", post(onboarding_complete))
         .route("/v1/diagnostics", get(diagnostics))

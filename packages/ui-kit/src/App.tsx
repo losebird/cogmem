@@ -136,10 +136,17 @@ function Shell({
 
   // Ctrl+K 远端记忆检索：命中片段直接跳记忆页（三轮真机反馈：
   // 原先 palette 只匹配页面/命令，搜记忆内容永远搜不到）
-  const searchMemories = async (q: string): Promise<PaletteItem[]> => {
+  const searchMemories = async (
+    q: string,
+    deep: boolean,
+  ): Promise<{ items: PaletteItem[]; degraded: boolean }> => {
     const out: PaletteItem[] = [];
+    let degraded = false;
     try {
-      const d = await api.get(`/v1/search?q=${encodeURIComponent(q)}`);
+      const d = await api.get(
+        `/v1/search?q=${encodeURIComponent(q)}&mode=${deep ? "deep" : "fast"}`,
+      );
+      degraded = Boolean(d?.degraded);
       out.push(
         ...(d?.hits ?? [])
           .slice(0, 8)
@@ -193,7 +200,7 @@ function Shell({
     } catch {
       /* 本体不可达时仅记忆组 */
     }
-    return out;
+    return { items: out, degraded };
   };
 
   const items: PaletteItem[] = [

@@ -808,6 +808,10 @@ struct SearchQuery {
     workspace_id: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    /// fast（缺省）| deep：deep = 标签/别名召回扩展 + LLM 重排；
+    /// 凭据缺失时零 LLM 降级（确定性合并序，degraded=true）。
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> Response {
@@ -816,12 +820,45 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     let mut g = crate::telemetry::start("cogmem.search");
     g.attr("workspace_id", ws.clone());
     let query = q.q;
+    let query_c = query.clone();
     let limit = q.limit;
     let t0 = std::time::Instant::now();
+    let deep = q.mode.as_deref() == Some("deep");
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
         // 桥接感知检索：显式 memory_bridges 的跨区命中带 via_bridge 归因
-        cogmem_core::store::bridges::search_bridged(&conn, &ws, &query, limit)
+        let mut hits = cogmem_core::store::bridges::search_bridged(&conn, &ws, &query_c, limit)?;
+        if deep {
+            // 召回扩展（确定性、零 LLM）：标签子串或 gist 子串命中补入
+            let mut stmt = conn.prepare(
+                "SELECT id, substr(gist, 1, 200), trust_tier, lifecycle_state
+                   FROM semantic_units
+                  WHERE workspace_id = ?1
+                    AND lifecycle_state IN ('active','draft') AND muted = 0
+                    AND (labels_json LIKE '%' || ?2 || '%' OR gist LIKE '%' || ?2 || '%')
+                  LIMIT ?3",
+            )?;
+            let seen: std::collections::HashSet<String> =
+                hits.iter().map(|h| h.ref_id.clone()).collect();
+            let extra: Vec<cogmem_core::store::backup::SearchHit> = stmt
+                .query_map(rusqlite::params![ws, query_c, (limit.unwrap_or(20) * 2) as i64], |r| {
+                    Ok(cogmem_core::store::backup::SearchHit {
+                        kind: "semantic",
+                        ref_id: r.get::<_, String>(0)?,
+                        workspace_id: ws.clone(),
+                        snippet: r.get::<_, String>(1)?,
+                        rank: 0.0,
+                        trust_tier: r.get::<_, String>(2)?,
+                        lifecycle: r.get::<_, String>(3)?,
+                        via_bridge: None,
+                    })
+                })?
+                .filter_map(|r| r.ok())
+                .filter(|h| !seen.contains(&h.ref_id))
+                .collect();
+            hits.extend(extra);
+        }
+        Ok::<_, CogMemError>(hits)
     });
     match fut.await {
         Ok(Ok(hits)) => {
@@ -831,7 +868,64 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
                 .metrics
                 .search_latency_ms
                 .record(t0.elapsed().as_millis() as u64);
-            (StatusCode::OK, Json(json!({ "hits": hits }))).into_response()
+            // deep：LLM 重排（凭据在则真重排；缺失/失败零 LLM 降级 degraded=true）
+            let mut degraded = false;
+            let hits_out = if deep {
+                let reranked = match cogmem_core::config::credentials::Credentials::load(
+                    state.engine.home(),
+                ) {
+                    Some(creds) => match cogmem_core::config::model_router::LlmRouter::from_credentials(
+                        &creds,
+                    ) {
+                        Ok(router) => {
+                            let vals: Vec<serde_json::Value> = hits
+                                .iter()
+                                .take(20)
+                                .map(|h| {
+                                    serde_json::to_value(h).unwrap_or(json!({}))
+                                })
+                                .collect();
+                            match cogmem_core::cognition::llm::rerank_memories(
+                                &router, &query, &vals,
+                            )
+                            .await
+                            {
+                                Ok(out) => {
+                                    let mut reordered: Vec<_> = out
+                                        .order
+                                        .iter()
+                                        .filter_map(|i| hits.get(*i).cloned())
+                                        .collect();
+                                    reordered
+                                        .extend(hits.iter().skip(20).cloned());
+                                    Some(reordered)
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+                match reranked {
+                    Some(r) => r,
+                    None => {
+                        degraded = true;
+                        hits
+                    }
+                }
+            } else {
+                hits
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "hits": hits_out,
+                    "mode": if deep { "deep" } else { "fast" },
+                    "degraded": degraded,
+                })),
+            )
+                .into_response()
         }
         Ok(Err(e)) => {
             g.error(e.to_string());

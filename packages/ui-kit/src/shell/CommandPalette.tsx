@@ -37,13 +37,18 @@ export function CommandPalette({
   open: boolean;
   items: PaletteItem[];
   onClose: () => void;
-  /** 远端内容检索（记忆搜索）：输入 ≥2 字符防抖调用，返回跳转项。 */
-  remote?: (q: string) => Promise<PaletteItem[]>;
+  /** 远端内容检索（记忆搜索）：输入 ≥2 字符防抖调用，返回跳转项+降级标记。 */
+  remote?: (
+    q: string,
+    deep: boolean,
+  ) => Promise<{ items: PaletteItem[]; degraded: boolean }>;
 }): ReactElement | null {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [sel, setSel] = useState(0);
   const [remoteItems, setRemoteItems] = useState<PaletteItem[]>([]);
+  const [deep, setDeep] = useState(false);
+  const [degraded, setDegraded] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -66,19 +71,25 @@ export function CommandPalette({
     }
     let live = true;
     const id = window.setTimeout(() => {
-      fn(query.trim())
+      fn(query.trim(), deep)
         .then((r) => {
-          if (live) setRemoteItems(r);
+          if (live) {
+            setRemoteItems(r.items);
+            setDegraded(r.degraded);
+          }
         })
         .catch(() => {
-          if (live) setRemoteItems([]);
+          if (live) {
+            setRemoteItems([]);
+            setDegraded(false);
+          }
         });
     }, 250);
     return () => {
       live = false;
       window.clearTimeout(id);
     };
-  }, [open, query]);
+  }, [open, query, deep]);
 
   const matched = useMemo(() => {
     const scored = items
@@ -160,6 +171,32 @@ export function CommandPalette({
           placeholder={t("palette.placeholder")}
           className="border-b border-[var(--border)] bg-transparent px-4 py-3 text-sm text-[var(--fg)] outline-none placeholder:text-[var(--muted)]"
         />
+        <div className="flex items-center gap-1 border-b border-[var(--border)] px-3 py-1">
+          {(
+            [
+              [false, t("palette.mode.fast")],
+              [true, t("palette.mode.deep")],
+            ] as const
+          ).map(([m, label]) => (
+            <button
+              key={String(m)}
+              onClick={() => setDeep(m)}
+              className={
+                "px-2 py-0.5 text-[11px] " +
+                (deep === m
+                  ? "border-b border-[var(--accent)] font-semibold text-[var(--fg)]"
+                  : "text-[var(--muted)] hover:text-[var(--fg)]")
+              }
+            >
+              {label}
+            </button>
+          ))}
+          {degraded && deep && (
+            <span className="ml-auto text-[11px] text-[var(--warn-fg)]">
+              {t("palette.deep.degraded")}
+            </span>
+          )}
+        </div>
         <div ref={listRef} className="flex-1 overflow-auto p-2">
           {flat.length === 0 && (
             <div className="px-3 py-6 text-center text-sm text-[var(--muted)]">

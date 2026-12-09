@@ -24,3 +24,5 @@
 *okf*.bin
 # Bitable 结构缓存（业务表/字段元数据，运行时产物）
 .tmp-bitable-schema.json
+# playwright-cli 工具 scratch（快照/控制台日志/截图；关键截图已拷贝到 .verify-evidence/）
+.playwright-cli/

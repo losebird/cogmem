@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { Card, PageHeader, SectionHeader } from "../shell/ui";
@@ -36,6 +36,13 @@ export default function ActionAdvicesBanner({
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState("");
   const [composing, setComposing] = useState(false);
+  const [live, setLive] = useState<any[] | null>(null);
+  useEffect(() => {
+    api
+      .get(`/v1/cognition/pending-all?workspace_id=${encodeURIComponent(getWs())}`)
+      .then((v: any) => setLive(Array.isArray(v?.pending) ? v.pending : []))
+      .catch(() => setLive([]));
+  }, []);
 
   const runPrecheck = async (ov?: {
     objectId?: string;
@@ -96,6 +103,48 @@ export default function ActionAdvicesBanner({
   return (
     <section className="space-y-4">
       <PageHeader title={t("nav.advice")} subtitle={t("advice.subtitle")} />
+
+      {/* 活体待裁决（波六 12）：arbiter 真实 pending 中断，非样例 */}
+      <div className="flex flex-col gap-1">
+        <div className="text-xs font-semibold text-[var(--muted)]">
+          {t("advice.live.title")}
+        </div>
+        {live === null ? (
+          <p className="text-xs text-[var(--muted)]">…</p>
+        ) : live.length === 0 ? (
+          <p className="text-xs text-[var(--muted)]">{t("advice.live.none")}</p>
+        ) : (
+          live.map((it: any) => {
+            const reason =
+              it?.payload?.reason ??
+              it?.payload?.question ??
+              it?.payload?.summary ??
+              JSON.stringify(it?.payload ?? {}).slice(0, 80);
+            return (
+              <div
+                key={it.id}
+                className="flex items-center gap-2 rounded border border-[var(--border)] px-2 py-1 text-xs"
+              >
+                <span className="shrink-0 rounded bg-[var(--warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--warn-fg)]">
+                  {it.kind}
+                </span>
+                <span className="min-w-0 flex-1 truncate [overflow-wrap:anywhere]">
+                  {reason}
+                </span>
+                <span className="shrink-0 text-[var(--muted)]">
+                  {(it.created_at ?? "").slice(0, 16)}
+                </span>
+                <button
+                  className="shrink-0 text-[var(--accent)] hover:underline"
+                  onClick={() => onOpenImpasse?.()}
+                >
+                  {t("advice.live.go")}
+                </button>
+              </div>
+            );
+          })
+        )}
+      </div>
 
       {/* FX2 样例追加块：一键预填并运行（不知道填什么时的起点） */}
       <div className="flex flex-wrap items-center gap-2">

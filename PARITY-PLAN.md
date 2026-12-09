@@ -241,6 +241,16 @@ P0、P1 为脚手架与壳，先落。P2/P3/P5/P8 互不依赖，可并行。P4 
 - 验证：cargo 全绿（含改写测试）、tsc 干净、i18n 592 键、资产重建 index-CAXOWkrS.js；NSIS 重打包静装活体：beliefs/traces preview 有人读文本、手动 process yielded=null、wiki 重生成新两行形态
 - 波四遗留：wiki 存储层仍英文 token（展示层映射，切 locale 不需重生成）；palette 记忆命中跳记忆页而非精确定位单条；mac/linux 打包仍仅 CI
 
+## parity 后修复波五（2026-12-09 原型逐屏对账，代理审计 ai_studio_code.html 全清单交叉）
+
+对账结论：FX/FX2 七处重做之外仍有约十块屏级元素未补（皮肤按"只借交互不借皮肤"决议不在表内）。缺口表与分批：
+
+- 波五（进行中）：资料/身份死占位→真实视图（5a 已完成：MaterialsView+IdentityView+GET /v1/ingest/documents）；会话档案接入端过滤+扫描增量+行内提炼+结果 chips；待审中心一键批准全部低风险+类别 pills 计数；
+- 波六：知识网络三子 tab（对象词表/实体消歧，后端 world_objects/canonical_entities 已有）+社区椭圆/节点着色/悬停 dim；技能因果血缘切片+历史沙箱回归表+重跑按钮（eval_runs/causal_trace 已有）；首页 omni 捕获条（记一笔/问知识库/导入文档+试一问 chip）+晨间简报内联链接+feed 类型点与点击详情；
+- 波七：设置五块（令牌颁发/吊销、跨区桥接（路由已有）、级联擦除、导入恢复、索引重建、额度滑块）；记忆金库 VFS 子 tab+快搜/深度模式+恢复召回按钮；全局 Enter IME 守卫 hook；palette 补实体/红线组；工作区切换下拉。
+- 验证基线（5a）：cargo server 全绿、tsc 干净、i18n 609 键、活体 health/ui 200、GET /v1/ingest/documents 空态诚实。
+
+
 ## 借鉴清单（来源：微信文件 ai_studio_code.html「智忆底座」原型，只借交互不借皮肤）
 
 - P2：悬停浮现行操作；导航 digest 徽标；低风险批量批准 + 类型过滤 pills；右侧常驻检查器 vs 详情抽屉二选一；ContextChips 公司级锁图标 + 逐 chip 跳过/静音（红线试跑器与替代链移至 P9）

@@ -40,8 +40,9 @@
 | 向量（embedding）检索未接入搜索链路 | 深度模式 = FTS 召回扩展 + LLM 重排；`mode=vector` 不存在 | SEC-08、KPI-02 |
 | mac/linux 打包 | release.yml 矩阵存在，本机无 runner，GitHub 保持本地 | KPI-01（仅 Windows 腿） |
 | 3D 图谱 | 软件投影（canvas），非 WebGL | UI-08 |
-| 10 条人形态蒸馏候选 | 待操作者裁决（蒸馏队列页），属操作动作非功能缺陷 | REG-301、DIST 流程 |
 | 3 条线程标题 | 全消息无人话且 project 空，retitles 诚实跳过 | REG-404 附注 |
+
+> 原「10 条人形态蒸馏候选待裁决」缺口已于 2026-12-09 闭环（全部 accepted，详见附录 D.3）。
 
 ---
 
@@ -435,7 +436,7 @@ curl -s -H "$H" "http://127.0.0.1:$PORT/v1/auth/tokens"                         
 curl -s      "http://127.0.0.1:$PORT/v1/memories" -o /dev/null -w "%{http_code}\n"  # 期望 401
 ```
 
-# 附录 B · 回归基线（最近一次全绿记录）
+# 附录 B · 回归基线（历史全绿记录；最新全量回归见附录 D）
 
 - `cargo test`：server/core 全绿（含 golden_eval、textshape、surprise_gate、access_tokens、retitles 相关单测）。
 - `tsc --noEmit`（ui-kit）干净；i18n 704 键 zh/en。
@@ -457,3 +458,56 @@ curl -s      "http://127.0.0.1:$PORT/v1/memories" -o /dev/null -w "%{http_code}\
 | SPEC 铁律/门禁 | 8+4 | Part C |
 | KPI | 9 | Part D |
 | UI/UX 与本地化 | 10 | Part E |
+
+---
+
+# 附录 D · 全量回归执行记录（2026-12-09）
+
+> 执行范围：能自动化的全部自动化（工程基线 / 打包 / 真实 home 活体只读+自清理 / 隔离 home 破坏性电池 / CLI / KPI 实测）。UI 人工案例未做 GUI 自动化，如实列入 D.5。
+
+## D.1 结果总览
+
+| 层 | 结果 |
+| :--- | :--- |
+| `cargo test --workspace` | **177/177 绿**（4 个测试二进制：4+146+24+3；含 golden_eval 24 项全绿） |
+| `tsc --noEmit` + check-i18n | 干净；**704 键 zh/en 完整** |
+| 活体电池（74 案例） | **73 PASS / 0 FAIL / 1 NOTE** |
+| 打包 | 二进制/target 暂存件/安装目录三处 sha256 一致（`2f40f6d2…`）；NSIS 16,917,068 B = 16.13 MiB ✓ |
+
+NOTE 一项：`search mode=bogus` → 200（宽容回退到 fast，记录为实际行为，非断言）。
+
+## D.2 关键测量（KPI 腿）
+
+| 指标 | 实测 | 判定 |
+| :--- | :--- | :--- |
+| KPI-01 体积 | 二进制 50,228,736 B = 47.90 MiB / 50.23 MB（十进制）；安装器 16.13 MiB | 安装器 ✓；二进制口径临界，待确认 MB 定义 |
+| KPI-02 快搜 P95 | 17.5ms（median 15.3ms，×20，真实 home 当前规模 10 条记忆） | ✓（非 10k 压测，见 D.5） |
+| KPI-03 冷启动 | **58ms**（隔离空 home，进程启动→health 200） | ✓ <500ms |
+| KPI-08 metrics | `precheck_p95_ms / search_fast_p95_ms / surprise_pass_rate / impasse_rate / daily_token_spent` **5/5 在位** | ✓ |
+
+## D.3 活体覆盖明细
+
+- **鉴权矩阵（SEC-07）**：无令牌 401；非法 Origin 403；health 豁免 200；颁发 read_only → 读 200 / propose 403 / 再颁令牌 403；吊销 `{"revoked":true}` → 再访问 **401** → 重复吊销幂等 `false`；台账不含明文（UI-10 ✓）。
+- **令牌生命周期附带发现**：回归脚本缺陷曾遗留 1 个孤儿活令牌（崩溃轮按 label 误吊销旧令牌所致），已当场吊销；现台账 5/5 全部 REVOKED，真实 home 无残留有效凭据。逐步调试独立证明吊销链路产品行为完全正常（首轮 SEC-07e FAIL 为脚本假阳性，非产品缺陷）。
+- **SEC-01**：50 并发 observe，seq 唯一 50/50；>8KB 载荷 `artifact_sha256`+`offloaded` 落位 ✓。
+- **PRD-P0-06**：wm PUT 200 → 陈旧 revision **409** → 801 字 **400** → 人工置顶逐字读回 ✓。
+- **PRD-P0-03/07**：redact preview→commit 200（preview 含 derived_semantic_units/derived_crystals/artifact_files/events 计数）；rebuild 后 stats 200；**加密导出（passphrase）→ 第二隔离 home restore 200 → 置顶区数据逐字保留**；无 passphrase 加密导出被拒 400。
+- **SEC-04**：skill_match 缺参 → `mode=breakdown`（不 ready_to_hand）✓；precheck+pending 200 ✓。
+- **SEC-08/Zero-LLM（PRD-P0-01b）**：全新 home 无凭据，deep 检索 `degraded=true` ✓；fs/wm/onto/wiki 基础面 4/4 200 ✓；export 明文审计无密钥物料 ✓。
+- **REG-005 多实例**：真实 daemon 在跑时隔离 daemon 并存 ✓；停后端口释放 ✓。
+- **REG-303**：下发 `/ui/assets/index-DgYPyZo9.js` sha256 = 构建产物（`cfd4d327…`）✓。
+- **CLI**：`--help`（子命令 start/status/recall/llm-setup）、`-V`、`status`（rc=0，令牌显示 `[redacted]`）、`recall`（rc=0，today.md 人工置顶区+AI 晨报读出）✓。**诚实差异**：SPEC §1.2 提及 CLI `search` 子命令，实现面以 `recall` 承载召回。
+- **遗留项闭环**：10 条人形态蒸馏候选全部 `accepted`，成为 10 条正式记忆（2026-12-09 14:03 本地时间批量落库，内容对账：报销 5000 总监审批、fde-x-desktop 适配、AGENTS.md、xerrors/Yuxi、llm wiki 项目等）；队列 done=50 / failed=0 / pending=0。§0.4 对应行已更新。
+
+## D.4 环境复原
+
+隔离 home（regress-home/regress-home2）已删除；测试令牌全部吊销；真实客户端 daemon（pid 27812）与 desktop（34128）全程未受影响；临时脚本已清理；工作树除两个来源不明的 `.build-sentinel*` 外干净。
+
+## D.5 本轮未覆盖（如实声明）
+
+| 项 | 原因 | 替代覆盖 |
+| :--- | :--- | :--- |
+| Part E UI 人工案例大部分 | 无 GUI 自动化 | 客户端在跑可抽查；相关 UI 腿此前波次已活体验证 |
+| KPI-02 万条规模压测 | 真实 home 仅 10 条记忆，10k 夹具未造 | 当前规模 P95=17.5ms 已远低于 100ms 线 |
+| 真实 home 变更类（retitle/digest-batch/mute/redact-commit/sleep-run） | 避免变更用户数据 | golden 单测 + 隔离 home 电池 + 此前活体验证 |
+| 向量检索、mac/linux 打包 | 已知诚实遗留（§0.4） | — |

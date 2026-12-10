@@ -223,6 +223,38 @@ async fn export_requires_admin_and_passphrase() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// Markdown 开放可读导出（PRD P0「JSON/Markdown」；admin 档，无需口令）。
+#[tokio::test]
+async fn export_markdown_via_api() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    // 种子：置顶区内容应原样出现在 markdown 分节里
+    app.clone().oneshot(req(
+        "PUT", "/v1/working-memory", Some(admin), None,
+        Some(json!({"human_pinned_md": "markdown 导出冒烟", "expected_revision": 1})),
+    )).await.unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/export?format=markdown")
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    assert!(text.contains("# CogMem 记忆导出"));
+    assert!(text.contains("markdown 导出冒烟"));
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 #[tokio::test]
 async fn restore_roundtrip_via_api() {
     let env = test_env();

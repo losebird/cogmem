@@ -58,7 +58,7 @@
 
 **UI**
 - C17 ActionAdvicesBanner"仅修改 rule_fields_json 类字段才提示记住改法"无 diff 门控，静态注释条呈现、委托宿主触发（ActionAdvicesBanner.tsx:297-300）。
-- C18 实例消歧 UI 只读展示，无合并/裁决动作入口（GraphView.tsx:1462-1533）。
+- C18 ~~实例消歧 UI 只读展示，无合并动作~~ **复判：虚缺（2026-12-10）**——合并动作已存在：批审中心提案队列不按 kind 过滤（proposal.rs `list_proposals`），entity_merge 提案可在此 approve/reject，批准经 `approve_proposal` 分派到 `approve_entity_merge`（proposal.rs:128，测试 :723 xref 重锚定）。GraphView 消歧 tab 只读属视图呈现选择，非功能缺失。
 - C19 降级状态展示只覆盖 LLM，无 Embedding 专属降级指示。
 - C20 fs_cat 浏览器是 200 行窗口而非页码分页（无 offset 翻页）。
 
@@ -94,3 +94,12 @@
 | C13 daily_token_spent | **已实现按日清零**：`Metrics::add_llm_tokens`（packed = epoch_day<<32 \| 当日累计，CAS 无锁，跨 UTC 日历日自动清零）+ `Metrics::daily_tokens`；4 个计量点（critic/rerank/chat/distill）统一走新入口；`/v1/metrics` 输出改读当日值，累计值 `llm_tokens_spent` 保留 | `crates/cogmem-server/src/state.rs` + `routes.rs`/`chat.rs`/`distill.rs` 调用点；`state::tests`（同日累加/跨日清零/fail-open）；活体 `/v1/metrics` daily_token_spent=0（新进程当日无消耗，正确） |
 
 验证：`cargo test -p cogmem-core` 24 golden + 单测全绿；`cargo test -p cogmem-server` 85 项全绿；release 重建后活体 daemon（pid 7164）health=200、真实 home 检索正常（语义命中无衰减、rank 负值口径正确）。
+
+## 修复记录（2026-12-10，中优·不依赖决策项）
+
+| 项 | 处置 | 证据 |
+| :-- | :--- | :--- |
+| A4 Markdown 导出 | **已实现**：`GET /v1/export?format=markdown`（admin 档，无需口令）——`okf::render_markdown` 渲染与加密导出同一份 manifest：working_memory 原文 fenced 分节、semantic_units 列表条目（类型/生命周期/信任档/gist/labels/origin）、其余表通用 Markdown 表格（管道符转义、160 字符截断）。UI「导出（Markdown）」按钮（SkillWorldPanel 运维区） | core `markdown_tests::render_markdown_shapes`；server `export_markdown_via_api`；活体实测 200 / text/markdown / 1.4MB 全 section 在位 |
+| C18 消歧合并动作 | **复判为虚缺，无需代码**（见 C 节修订）：合并裁决入口已在批审中心 | proposal.rs:128/:723、DigestReviewPanel.tsx:287-315 |
+| C17 rule_fields diff 门控 | **缓修（依赖决策）**：diff 数据源在宿主确认抽屉（fde-x-desktop 本体即 A6 阻塞项），组件侧 props 契约未定，现在实现属推测性代码 | ActionAdvicesBanner.tsx:9-10 设计注释 |
+| A5 文档级生效期 / A3 PDF | **缓修（依赖决策）**：A5 需新表/迁移与设置 UI 的数据模型决策；A3 需选 VLM/Docling/正式偏差三条路 | 本报告 E 节 |

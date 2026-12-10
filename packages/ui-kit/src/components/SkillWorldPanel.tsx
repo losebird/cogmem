@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
-import { api, getWs, downloadExport } from "../api";
+import { api, getWs, downloadExport, downloadExportMarkdown } from "../api";
 import { useI18n, type MsgKey } from "../i18n";
 import type { ViewId } from "../shell/nav";
 import {
@@ -1061,6 +1061,14 @@ export default function SkillWorldPanel({
             title="明文导出仅供本机审计"
           >
             导出（明文）
+          </Btn>
+          <Btn
+            onClick={() =>
+              downloadExportMarkdown().catch((e) => setError(String((e as Error).message ?? e)))
+            }
+            title="开放可读 Markdown 导出（PRD P0）"
+          >
+            导出（Markdown）
           </Btn>
           <Btn
             variant="success"

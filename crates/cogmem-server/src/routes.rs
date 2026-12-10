@@ -1034,6 +1034,9 @@ struct ExportQuery {
     /// 明文模式（无需 passphrase，仅供本机审计）。宽容解析：1/0/true/false
     #[serde(default)]
     plain: Option<String>,
+    /// `format=markdown` → 开放可读 Markdown 导出（PRD P0；无需 passphrase）
+    #[serde(default)]
+    format: Option<String>,
 }
 
 fn parse_bool_flag(s: Option<&String>) -> bool {
@@ -1058,7 +1061,8 @@ async fn export(
         .get("x-cogmem-passphrase")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    if !opts.plain && passphrase.is_none() {
+    let markdown = q.format.as_deref() == Some("markdown");
+    if !markdown && !opts.plain && passphrase.is_none() {
         return err(CogMemError::Invalid(
             "encrypted export requires x-cogmem-passphrase header".into(),
         ));
@@ -1067,7 +1071,9 @@ async fn export(
     let ws_for_task = ws.clone();
     let fut = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CogMemError> {
         let manifest = engine.export_package(&ws_for_task, &opts)?;
-        if opts.plain {
+        if markdown {
+            Ok(cogmem_core::store::okf::render_markdown(&manifest).into_bytes())
+        } else if opts.plain {
             Ok(serde_json::to_vec_pretty(&manifest)?)
         } else {
             cogmem_core::store::okf::encrypt_package(&manifest, passphrase.as_deref().unwrap())
@@ -1075,11 +1081,20 @@ async fn export(
     });
     match fut.await {
         Ok(Ok(bytes)) => {
-            let filename = format!("cogmem-{ws}-okf.bin");
+            let filename = if markdown {
+                format!("cogmem-{ws}-memories.md")
+            } else {
+                format!("cogmem-{ws}-okf.bin")
+            };
+            let ctype = if markdown {
+                "text/markdown; charset=utf-8"
+            } else {
+                "application/octet-stream"
+            };
             (
                 StatusCode::OK,
                 [
-                    ("content-type", "application/octet-stream"),
+                    ("content-type", ctype),
                     ("content-disposition", &format!("attachment; filename=\"{filename}\"")),
                 ],
                 bytes,

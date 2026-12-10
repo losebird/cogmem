@@ -99,6 +99,23 @@ export async function downloadExport(
   URL.revokeObjectURL(url);
 }
 
+/** Markdown 开放可读导出下载（PRD P0「JSON/Markdown」；admin，无需口令）。 */
+export async function downloadExportMarkdown(): Promise<void> {
+  const resp = await fetch(getBase() + "/v1/export?format=markdown", {
+    headers: { authorization: `Bearer ${getToken()}` },
+  });
+  if (!resp.ok) {
+    throw new ApiError(resp.status, `Markdown 导出失败 HTTP ${resp.status}`, null);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `cogmem-${getWs()}-memories.md`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export function uuid(): string {
   return crypto.randomUUID
     ? crypto.randomUUID()

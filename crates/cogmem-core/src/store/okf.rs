@@ -344,6 +344,159 @@ pub fn export_package(
     })
 }
 
+/// Markdown 开放可读导出（PRD P0「导出为开放可读格式（JSON/Markdown）」）。
+/// 渲染与加密导出同一份 manifest：working_memory 出原文分节、
+/// semantic_units 出列表条目、其余表用通用 Markdown 表格。
+pub fn render_markdown(manifest: &OkfManifest) -> String {
+    let mut out = String::new();
+    out.push_str("# CogMem 记忆导出\n\n");
+    out.push_str(&format!("- workspace: `{}`\n", manifest.workspace_id));
+    out.push_str(&format!("- 生成时间: {}\n", manifest.created_at));
+    out.push_str(&format!("- cogmem 版本: {}\n", manifest.cogmem_version));
+    out.push_str(&format!(
+        "- 含情景流水账: {}\n\n",
+        if manifest.include_traces { "是" } else { "否" }
+    ));
+    for t in &manifest.tables {
+        match t.table.as_str() {
+            "working_memory" => render_working_memory(&mut out, t),
+            "semantic_units" => render_semantic_units(&mut out, t),
+            other => render_generic_table(&mut out, other, t),
+        }
+    }
+    out
+}
+
+fn col_idx(t: &TableExport, name: &str) -> Option<usize> {
+    t.columns.iter().position(|c| c == name)
+}
+
+fn md_escape(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', " ")
+}
+
+/// 单元格值：NULL → 空串；字符串截断 160 字符；对象/数组紧凑序列化。
+fn md_cell(v: &Option<serde_json::Value>) -> String {
+    let s = match v {
+        None | Some(serde_json::Value::Null) => return String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    let s = md_escape(s.trim());
+    if s.chars().count() > 160 {
+        let cut: String = s.chars().take(160).collect();
+        format!("{cut}…")
+    } else {
+        s
+    }
+}
+
+fn render_working_memory(out: &mut String, t: &TableExport) {
+    out.push_str("## 工作记忆（today.md）\n\n");
+    if t.rows.is_empty() {
+        out.push_str("_(0 行)_\n\n");
+        return;
+    }
+    for (i, row) in t.rows.iter().enumerate() {
+        if t.rows.len() > 1 {
+            out.push_str(&format!("### 空间 #{i}\n\n"));
+        }
+        for (section, title) in [
+            ("human_pinned_md", "人工置顶区（AI 禁改）"),
+            ("ai_brief_md", "AI 简报区"),
+        ] {
+            let content = col_idx(t, section)
+                .and_then(|ix| row.get(ix))
+                .and_then(|v| v.as_ref())
+                .and_then(|v| match v {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    _ => None,
+                });
+            out.push_str(&format!("**{title}**\n\n"));
+            match content {
+                Some(c) => {
+                    out.push_str("```markdown\n");
+                    out.push_str(c.trim_end());
+                    out.push_str("\n```\n\n");
+                }
+                None => out.push_str("_(空)_\n\n"),
+            }
+        }
+    }
+}
+
+fn render_semantic_units(out: &mut String, t: &TableExport) {
+    out.push_str("## 语义记忆（semantic_units）\n\n");
+    if t.rows.is_empty() {
+        out.push_str("_(0 行)_\n\n");
+        return;
+    }
+    let (ix_type, ix_gist, ix_state, ix_trust, ix_labels, ix_origin, ix_created) = (
+        col_idx(t, "unit_type"),
+        col_idx(t, "gist"),
+        col_idx(t, "lifecycle_state"),
+        col_idx(t, "trust_tier"),
+        col_idx(t, "labels_json"),
+        col_idx(t, "origin_uri"),
+        col_idx(t, "created_at"),
+    );
+    let get = |row: &Vec<Option<serde_json::Value>>, ix: Option<usize>| -> String {
+        ix.and_then(|i| row.get(i))
+            .map(md_cell)
+            .unwrap_or_default()
+    };
+    for row in &t.rows {
+        out.push_str(&format!(
+            "- **[{}|{}|{}]** {}\n",
+            get(row, ix_type),
+            get(row, ix_state),
+            get(row, ix_trust),
+            get(row, ix_gist)
+        ));
+        let mut meta = Vec::new();
+        let labels = get(row, ix_labels);
+        if !labels.is_empty() && labels != "[]" {
+            meta.push(format!("labels: {labels}"));
+        }
+        let origin = get(row, ix_origin);
+        if !origin.is_empty() {
+            meta.push(format!("origin: {origin}"));
+        }
+        let created = get(row, ix_created);
+        if !created.is_empty() {
+            meta.push(format!("created: {created}"));
+        }
+        if !meta.is_empty() {
+            out.push_str(&format!("  - {}\n", meta.join(" · ")));
+        }
+    }
+    out.push('\n');
+}
+
+fn render_generic_table(out: &mut String, name: &str, t: &TableExport) {
+    if t.rows.is_empty() {
+        out.push_str(&format!("## {name}\n\n_(0 行)_\n\n"));
+        return;
+    }
+    out.push_str(&format!("## {name}（{} 行）\n\n", t.rows.len()));
+    out.push_str(&format!(
+        "| {} |\n| {} |\n",
+        t.columns
+            .iter()
+            .map(|c| md_escape(c))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        t.columns.iter().map(|_| ":--").collect::<Vec<_>>().join(" | ")
+    ));
+    for row in &t.rows {
+        let cells: Vec<String> = (0..t.columns.len())
+            .map(|i| row.get(i).map(md_cell).unwrap_or_default())
+            .collect();
+        out.push_str(&format!("| {} |\n", cells.join(" | ")));
+    }
+    out.push('\n');
+}
+
 /// 恢复 manifest 到真相源（必须经 Writer Actor 调用，保证单写者）。
 /// 语义：同 workspace_id 先删后插（一键覆盖恢复）。
 pub fn import_manifest(
@@ -655,5 +808,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ctitle, "助手会话");
+    }
+}
+#[cfg(test)]
+mod markdown_tests {
+    use super::*;
+
+    fn tbl(table: &str, columns: &[&str], rows: Vec<Vec<Option<serde_json::Value>>>) -> TableExport {
+        TableExport {
+            table: table.into(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows,
+        }
+    }
+
+    #[test]
+    fn render_markdown_shapes() {
+        let manifest = OkfManifest {
+            format: "cogmem-okf".into(),
+            version: OKF_VERSION,
+            created_at: "2026-12-10T00:00:00Z".into(),
+            cogmem_version: "0.1.0".into(),
+            workspace_id: "ws-md".into(),
+            include_traces: false,
+            tables: vec![
+                tbl(
+                    "working_memory",
+                    &["workspace_id", "human_pinned_md", "ai_brief_md"],
+                    vec![vec![
+                        Some(serde_json::json!("ws-md")),
+                        Some(serde_json::json!("# 目标\n买牛奶")),
+                        Some(serde_json::Value::Null),
+                    ]],
+                ),
+                tbl(
+                    "semantic_units",
+                    &["id", "unit_type", "gist", "lifecycle_state", "trust_tier", "labels_json", "origin_uri", "created_at"],
+                    vec![vec![
+                        Some(serde_json::json!("su_1")),
+                        Some(serde_json::json!("learning")),
+                        Some(serde_json::json!("报销单超过 5000 元需总监审批")),
+                        Some(serde_json::json!("active")),
+                        Some(serde_json::json!("verified_memory")),
+                        Some(serde_json::json!(["ingest"])),
+                        Some(serde_json::json!("ingest://a.md#0")),
+                        Some(serde_json::json!("2026-12-01T00:00:00Z")),
+                    ]],
+                ),
+                tbl(
+                    "world_policies",
+                    &["title", "effect"],
+                    vec![vec![Some(serde_json::json!("红线 a|b")), None]],
+                ),
+            ],
+            artifacts_b64: BTreeMap::new(),
+        };
+        let md = render_markdown(&manifest);
+        assert!(md.contains("# CogMem 记忆导出"));
+        assert!(md.contains("`ws-md`"));
+        // working_memory 原文分节（fenced，NULL → 空标记）
+        assert!(md.contains("## 工作记忆（today.md）"));
+        assert!(md.contains("```markdown\n# 目标\n买牛奶\n```"));
+        assert!(md.contains("_(空)_"));
+        // semantic_units 列表条目
+        assert!(md.contains("## 语义记忆（semantic_units）"));
+        assert!(md.contains("- **[learning|active|verified_memory]** 报销单超过 5000 元需总监审批"));
+        assert!(md.contains("origin: ingest://a.md#0"));
+        // 通用表格：管道符转义、NULL 空 cell
+        assert!(md.contains("## world_policies（1 行）"));
+        assert!(md.contains(r"红线 a\|b"));
     }
 }

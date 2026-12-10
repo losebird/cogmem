@@ -11,6 +11,7 @@ pub mod events;
 pub mod graph;
 pub mod mcp;
 pub mod memories;
+pub mod parser_service;
 pub mod redline;
 pub mod routes;
 pub mod settings;

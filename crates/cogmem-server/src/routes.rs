@@ -1369,19 +1369,75 @@ struct IngestBody {
 }
 
 /// `POST /v1/ingest/document` — 文档摄取（admin；语料强制 untrusted_corpus）。
+/// 配置了解析服务（`parser-service.json` → Docling）时，命中扩展名（默认 pdf）
+/// 由服务端转 Markdown 后回灌标准摄取管道；未配置 → core 清晰拒绝（铁律 8）。
 async fn ingest_document(
     State(state): State<AppState>,
     Json(body): Json<IngestBody>,
 ) -> Response {
-    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let IngestBody {
+        workspace_id,
+        filename,
+        content_base64,
+    } = body;
+    let ws = workspace_id.unwrap_or_else(|| state.default_workspace());
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if let Some(cfg) = crate::parser_service::ParserServiceConfig::load(&state.engine.home()) {
+        if cfg.handles(&ext) {
+            return ingest_via_parser_service(state, cfg, filename, content_base64, ws).await;
+        }
+    }
     let engine = state.engine.clone();
     let fut = tokio::task::spawn_blocking(move || {
         engine
             .writer()
-            .ingest_document(&ws, &body.filename, &body.content_base64)
+            .ingest_document(&ws, &filename, &content_base64)
     });
     match fut.await {
         Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+/// 解析服务路径：bytes → Docling 转换 → Markdown → 标准管道（脱敏/去重/
+/// untrusted_corpus/RYOW 全复用）。服务失败如实报错，不静默降级。
+async fn ingest_via_parser_service(
+    state: AppState,
+    cfg: crate::parser_service::ParserServiceConfig,
+    filename: String,
+    content_base64: String,
+    ws: String,
+) -> Response {
+    let bytes = match cogmem_core::store::okf::base64_decode(&content_base64) {
+        Ok(b) => b,
+        Err(e) => return err(e),
+    };
+    let md = match cfg.convert_to_markdown(&filename, &bytes).await {
+        Ok(m) => m,
+        Err(e) => return err(e),
+    };
+    // 文件名标注解析来源；Markdown 走与本地 .md 完全相同的摄取面
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(s, _)| s.to_string())
+        .unwrap_or(filename.clone());
+    let md_filename = format!("{stem}.parsed.md");
+    let b64 = cogmem_core::store::okf::base64_encode(md.as_bytes());
+    let engine = state.engine.clone();
+    let provider = cfg.provider.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().ingest_document(&ws, &md_filename, &b64)
+    });
+    match fut.await {
+        Ok(Ok(report)) => {
+            let mut v = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            v["parsed_by"] = json!(provider);
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }

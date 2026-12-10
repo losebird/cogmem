@@ -27,7 +27,7 @@ rust-embed = { workspace = true } # Phase 4: /ui 控制台静态资产焊入二�
 rmcp = { workspace = true }       # issue #1: MCP Server（stdio，agent_standard 面）
 rusqlite = { workspace = true }   # mcp memory_propose 直插 draft 语义单元
 futures-core = "0.3"              # issue #2: SSE 流（Body::from_stream 的 Stream trait）
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] } # P9: 服务商模型列表拉取（与 rig-reqwest 同一 rustls 栈）
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "multipart"] } # P9: 服务商模型列表拉取；parser_service: Docling 转换上传
 tokio-stream = { version = "0.1", features = ["sync"] } # issue #2: BroadcastStream 直播适配
 # issue #9: OTel 导出（optional feature `otlp`，默认关；HTTP protobuf，无 tonic）
 opentelemetry = { workspace = true, optional = true }

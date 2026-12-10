@@ -571,7 +571,8 @@ fn json_to_sql(v: &serde_json::Value) -> Result<OwnedSqlValue> {
 
 const B64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_encode(data: &[u8]) -> String {
+/// base64 编码（server 层复用：解析服务产物回灌摄取管道）。
+pub fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
         let b = [
@@ -596,7 +597,7 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>> {
+pub fn base64_decode(s: &str) -> Result<Vec<u8>> {
     let mut acc = 0u32;
     let mut bits = 0;
     let mut out = Vec::with_capacity(s.len() / 4 * 3);

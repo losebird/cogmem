@@ -111,6 +111,61 @@ impl LlmRouter {
             output_tokens: resp.usage.output_tokens.unwrap_or(0),
         })
     }
+
+    /// 图片转录/描述（VLM）：图片字节 → 文本。`media_ext` 为小写扩展名
+    /// （png/jpg/jpeg/webp/gif）。走 reflex 模型（图片通道高频低复杂）。
+    /// provider 不支持图片时 rig 报错，由调用方 fail-soft（铁律 8）。
+    pub async fn transcribe_image(
+        &self,
+        prompt: &str,
+        bytes: &[u8],
+        media_ext: &str,
+    ) -> Result<LlmReply> {
+        use rig_core::completion::message::{
+            DocumentSourceKind, Image, ImageMediaType, Message, UserContent,
+        };
+        let media = match media_ext {
+            "png" => ImageMediaType::PNG,
+            "jpg" | "jpeg" => ImageMediaType::JPEG,
+            "webp" => ImageMediaType::WEBP,
+            "gif" => ImageMediaType::GIF,
+            other => {
+                return Err(CogMemError::Invalid(format!(
+                    "unsupported image type '.{other}' (png/jpg/jpeg/webp/gif)"
+                )))
+            }
+        };
+        let msg = Message::User {
+            content: vec![
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::Raw(bytes.to_vec()),
+                    media_type: Some(media),
+                    detail: None,
+                    native: None,
+                }),
+                UserContent::text(prompt),
+            ],
+        };
+        let model = self.reflex_model.clone();
+        let resp = match &self.backend {
+            Backend::DeepSeek(c) | Backend::Custom(c) => c
+                .chat(model)
+                .call(rig_core::completion::CompletionRequest::new(msg))
+                .await,
+            Backend::Anthropic(c) => {
+                use rig_core::completion::Reasoning;
+                let mut req = rig_core::completion::CompletionRequest::new(msg);
+                req.options.reasoning = Some(Reasoning::Off);
+                c.completion(model).call(req).await
+            }
+        }
+        .map_err(|e| CogMemError::Invalid(format!("llm vision call failed: {e}")))?;
+        Ok(LlmReply {
+            text: resp.text(),
+            input_tokens: resp.usage.input_tokens.unwrap_or(0),
+            output_tokens: resp.usage.output_tokens.unwrap_or(0),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -237,5 +292,94 @@ mod tests {
         assert_eq!(reply.text, "OK");
         assert_eq!(reply.input_tokens, 3);
         server.join().unwrap();
+    }
+
+    /// VLM 线形：图片走 multimodal content part（OpenAI 方言 image_url +
+    /// base64 data URL），提示词随行为同消息发送。
+    #[tokio::test]
+    async fn transcribe_image_sends_image_part() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap() == 0 {
+                    panic!("client closed early");
+                }
+                head.push(byte[0]);
+            }
+            let head_str = String::from_utf8_lossy(&head).to_string();
+            let content_length: usize = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; content_length];
+            stream.read_exact(&mut body).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let content = req["messages"][0]["content"].as_array().expect("multimodal parts");
+            // 图片 part：data URL + base64；文本 part：提示词
+            let img = content
+                .iter()
+                .find(|p| p["type"] == "image_url")
+                .expect("image_url part");
+            let url = img["image_url"]["url"].as_str().expect("data url");
+            assert!(url.starts_with("data:image/png;base64,"), "{url}");
+            assert!(content
+                .iter()
+                .any(|p| p["type"] == "text" && p["text"].as_str().unwrap().contains("转录")));
+            let resp = serde_json::json!({
+                "id": "chatcmpl-vlm", "object": "chat.completion", "created": 0,
+                "model": "m-reflex",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "图中是红色色块。"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            });
+            let resp_bytes = serde_json::to_vec(&resp).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                resp_bytes.len()
+            )
+            .unwrap();
+            stream.write_all(&resp_bytes).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut c = creds("custom");
+        c.base_url = Some(format!("http://{addr}/v1"));
+        let router = LlmRouter::from_credentials(&c).expect("construct");
+        let reply = router
+            .transcribe_image("把图片转录为 Markdown", b"\x89PNG\r\n\x1a\nfake", "png")
+            .await
+            .expect("transcribe");
+        assert_eq!(reply.text, "图中是红色色块。");
+        assert_eq!(reply.input_tokens, 10);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn transcribe_image_rejects_unknown_type() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let router = rt.block_on(async {
+            let mut c = creds("custom");
+            c.base_url = Some("http://127.0.0.1:1/v1".into());
+            LlmRouter::from_credentials(&c).expect("construct")
+        });
+        let e = match rt.block_on(router.transcribe_image("p", b"x", "bmp")) {
+            Ok(_) => panic!("unknown image type must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("unsupported image type"), "{e}");
     }
 }

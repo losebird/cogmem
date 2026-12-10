@@ -102,4 +102,5 @@
 | A4 Markdown 导出 | **已实现**：`GET /v1/export?format=markdown`（admin 档，无需口令）——`okf::render_markdown` 渲染与加密导出同一份 manifest：working_memory 原文 fenced 分节、semantic_units 列表条目（类型/生命周期/信任档/gist/labels/origin）、其余表通用 Markdown 表格（管道符转义、160 字符截断）。UI「导出（Markdown）」按钮（SkillWorldPanel 运维区） | core `markdown_tests::render_markdown_shapes`；server `export_markdown_via_api`；活体实测 200 / text/markdown / 1.4MB 全 section 在位 |
 | C18 消歧合并动作 | **复判为虚缺，无需代码**（见 C 节修订）：合并裁决入口已在批审中心 | proposal.rs:128/:723、DigestReviewPanel.tsx:287-315 |
 | C17 rule_fields diff 门控 | **缓修（依赖决策）**：diff 数据源在宿主确认抽屉（fde-x-desktop 本体即 A6 阻塞项），组件侧 props 契约未定，现在实现属推测性代码 | ActionAdvicesBanner.tsx:9-10 设计注释 |
-| A5 文档级生效期 / A3 PDF | **缓修（依赖决策）**：A5 需新表/迁移与设置 UI 的数据模型决策；A3 需选 VLM/Docling/正式偏差三条路 | 本报告 E 节 |
+| A5 文档级生效期 | **缓修（依赖决策）**：需新表/迁移与设置 UI 的数据模型决策 | 本报告 E 节 |
+| A3 PDF / 多模态导入 | **决策已落（用户批：Docling 先行 + 依赖批），实现完毕**：① 可选外部解析服务适配器 `parser-service.json`（Docling `POST /v1/convert/file` → `document.md_content`，契约对照上游源码核实），pdf 转 Markdown 回灌标准管道，未配置=清晰拒绝、失败=如实报错；② VLM 图片通道：png/jpg/jpeg/webp/gif → `LlmRouter::transcribe_image`（rig-core 多模态）→ 转录 Markdown 落档；③ 配套 Part 1 纯 Rust 增强（GBK 解码/csv/pptx/docx 表格行/全文落库可搜）独立提交 `6d2eb3b`。**留尾**：Docling 服务本体未部署（本机无 docling-serve），PDF 活体 E2E 待服务上线后补验；parser-service 配置暂无 UI 面（文件配置） | commit `c12e09c` + VLM 提交；活体：隔离 home 真网关 png→vlm→RYOW 命中 |

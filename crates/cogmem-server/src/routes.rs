@@ -1385,6 +1385,10 @@ async fn ingest_document(
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
+    // 图片 → VLM 转录（多模态导入主路径；无凭据 = 清晰拒绝，铁律 8）
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+        return ingest_via_vision(state, filename, content_base64, ws).await;
+    }
     if let Some(cfg) = crate::parser_service::ParserServiceConfig::load(&state.engine.home()) {
         if cfg.handles(&ext) {
             return ingest_via_parser_service(state, cfg, filename, content_base64, ws).await;
@@ -1420,22 +1424,79 @@ async fn ingest_via_parser_service(
         Ok(m) => m,
         Err(e) => return err(e),
     };
-    // 文件名标注解析来源；Markdown 走与本地 .md 完全相同的摄取面
-    let stem = filename
+    let stem = file_stem(&filename);
+    finish_markdown_ingest(&state, &ws, &format!("{stem}.parsed.md"), &md, &cfg.provider).await
+}
+
+/// 图片路径（多模态导入）：bytes → VLM 转录 Markdown → 标准管道。
+/// 无 LLM 凭据 = 清晰拒绝（图片通道依赖模型，确定性管道不受影响）；
+/// 转录失败/超时如实报错。token 计入当日计量。
+async fn ingest_via_vision(
+    state: AppState,
+    filename: String,
+    content_base64: String,
+    ws: String,
+) -> Response {
+    let Some(llm) = state.llm.clone() else {
+        return err(CogMemError::Invalid(
+            "image ingestion requires configured LLM credentials (VLM); zero-LLM mode has no vision path"
+                .into(),
+        ));
+    };
+    let bytes = match cogmem_core::store::okf::base64_decode(&content_base64) {
+        Ok(b) => b,
+        Err(e) => return err(e),
+    };
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    const VISION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+    let prompt = "把这张图片转录/描述为 Markdown，供认知记忆语料使用：文档/截图/白板中的文字请忠实转录；照片请描述关键内容。只输出 Markdown。";
+    let outcome =
+        tokio::time::timeout(VISION_TIMEOUT, llm.transcribe_image(prompt, &bytes, &ext)).await;
+    let reply = match outcome {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return err(e),
+        Err(_) => {
+            return err(CogMemError::Invalid("vision transcription timed out (120s)".into()))
+        }
+    };
+    state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
+    let stem = file_stem(&filename);
+    finish_markdown_ingest(&state, &ws, &format!("{stem}.vlm.md"), &reply.text, "vlm").await
+}
+
+fn file_stem(filename: &str) -> String {
+    filename
         .rsplit_once('.')
         .map(|(s, _)| s.to_string())
-        .unwrap_or(filename.clone());
-    let md_filename = format!("{stem}.parsed.md");
+        .unwrap_or_else(|| filename.to_string())
+}
+
+/// Markdown 文本回灌标准摄取管道（与本地 .md 完全相同的脱敏/去重/信任档/RYOW 面）；
+/// 文件名标注解析来源（.parsed.md / .vlm.md），响应附 parsed_by。
+async fn finish_markdown_ingest(
+    state: &AppState,
+    ws: &str,
+    md_filename: &str,
+    md: &str,
+    via: &str,
+) -> Response {
     let b64 = cogmem_core::store::okf::base64_encode(md.as_bytes());
     let engine = state.engine.clone();
-    let provider = cfg.provider.clone();
+    let ws = ws.to_string();
+    let md_filename = md_filename.to_string();
+    let via = via.to_string();
     let fut = tokio::task::spawn_blocking(move || {
-        engine.writer().ingest_document(&ws, &md_filename, &b64)
+        engine
+            .writer()
+            .ingest_document(&ws, &md_filename, &b64)
     });
     match fut.await {
         Ok(Ok(report)) => {
             let mut v = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
-            v["parsed_by"] = json!(provider);
+            v["parsed_by"] = json!(via);
             (StatusCode::OK, Json(v)).into_response()
         }
         Ok(Err(e)) => err(e),

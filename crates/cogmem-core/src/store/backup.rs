@@ -388,9 +388,161 @@ pub fn search(
     Ok(hits)
 }
 
+/// 向量增强检索（A2 API embeddings 档，SPEC §3.1.2）：qvec=None → 与
+/// [`search`] 完全一致（BM25 默认路径，铁律 8）；qvec=Some → BM25 ∪ 向量
+/// 召回 RRF 融合（k=60）。文档屏蔽/情景衰减/muted 口径两侧一致
+/// （`embedder::vector_recall` 复用宽容屏蔽过滤；衰减乘入余弦）。
+/// 向量独有命中（语义相近但词面零重叠）正是向量层的增量价值。
+pub fn search_with_query_embedding(
+    conn: &Connection,
+    workspace_id: &str,
+    query: &str,
+    limit: Option<usize>,
+    qvec: Option<&crate::embed::embedder::QueryEmbedding>,
+) -> Result<Vec<SearchHit>> {
+    let Some(qv) = qvec else {
+        return search(conn, workspace_id, query, limit);
+    };
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = limit.unwrap_or(20).min(100);
+    let fts = search(conn, workspace_id, query, Some(limit))?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let recall = crate::embed::embedder::vector_recall(
+        conn,
+        workspace_id,
+        qv,
+        &now,
+        (limit * 6).min(600) as i64,
+    )?;
+    if recall.is_empty() {
+        return Ok(fts);
+    }
+    const RRF_K: f64 = 60.0;
+    // entries/scores 平行数组：RRF 分 = Σ 1/(k+rank)，rank 为列表内 1-based 位次
+    let mut entries: Vec<SearchHit> = fts;
+    let mut scores: Vec<f64> = entries
+        .iter()
+        .enumerate()
+        .map(|(p, _)| 1.0 / (RRF_K + (p + 1) as f64))
+        .collect();
+    let mut pos_of: std::collections::HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(p, h)| (h.ref_id.clone(), p))
+        .collect();
+    for (vp, vh) in recall.into_iter().enumerate() {
+        let add = 1.0 / (RRF_K + (vp + 1) as f64);
+        match pos_of.get(&vh.unit_id).copied() {
+            Some(p) => scores[p] += add,
+            None => {
+                pos_of.insert(vh.unit_id.clone(), entries.len());
+                let gist_snip: String = vh.gist.chars().take(200).collect();
+                entries.push(SearchHit {
+                    kind: "semantic",
+                    snippet: gist_snip,
+                    ref_id: vh.unit_id,
+                    workspace_id: workspace_id.to_string(),
+                    rank: 0.0,
+                    trust_tier: vh.trust_tier,
+                    lifecycle: vh.lifecycle,
+                    via_bridge: None,
+                });
+                scores.push(add);
+            }
+        }
+    }
+    // 按 RRF 分降序；rank 输出负分（保持「越小越好」惯例，与 bm25 负值同向）
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|a, b| {
+        scores[*b]
+            .partial_cmp(&scores[*a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    order.truncate(limit);
+    let out: Vec<SearchHit> = order
+        .into_iter()
+        .map(|i| {
+            let mut h = entries[i].clone();
+            h.rank = -(scores[i]);
+            h
+        })
+        .collect();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A2 向量融合：向量独有命中（语义相近、词面零重叠）经 RRF 进入结果；
+    /// qvec=None 委托 BM25，行为完全一致。
+    #[test]
+    fn vector_fusion_adds_semantic_only_hits() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_EMBED).unwrap();
+        ensure_search_table(&conn).unwrap();
+        use crate::store::projection::ProjectionEngine as _;
+        let mut outbox = Vec::new();
+        // lex：词面命中 "gamma"；sem：词面零重叠，仅向量方向与查询对齐
+        let rep_lex = crate::embed::doc_ingest::ingest_document(
+            &mut conn,
+            "ws",
+            "lex.md",
+            b"# Lex\n\nlex doc gamma content\n",
+            "t",
+            &mut outbox,
+        )
+        .unwrap();
+        let rep_sem = crate::embed::doc_ingest::ingest_document(
+            &mut conn,
+            "ws",
+            "sem.md",
+            b"# Sem\n\nsem content here\n",
+            "t",
+            &mut outbox,
+        )
+        .unwrap();
+        for ev in &outbox {
+            crate::store::projection::FtsProjection::new()
+                .apply(&conn, ev)
+                .unwrap();
+        }
+        let su_lex = rep_lex.unit_ids[0].clone();
+        let su_sem = rep_sem.unit_ids[0].clone();
+        crate::embed::embedder::upsert_embedding(&conn, &su_lex, "ws", "m1", &[1.0, 0.0, 0.0], "t")
+            .unwrap();
+        crate::embed::embedder::upsert_embedding(&conn, &su_sem, "ws", "m1", &[0.0, 1.0, 0.0], "t")
+            .unwrap();
+        let qv = crate::embed::embedder::QueryEmbedding {
+            vec: vec![0.0, 1.0, 0.0],
+            model_id: "m1".into(),
+        };
+
+        // qvec=None → 委托 BM25（"gamma" 词面只命中 lex）
+        let bm25 = search(&conn, "ws", "gamma", None).unwrap();
+        assert_eq!(bm25.len(), 1, "sanity: BM25-only recall");
+        let delegated = search_with_query_embedding(&conn, "ws", "gamma", None, None).unwrap();
+        assert_eq!(delegated.len(), bm25.len(), "None must delegate verbatim");
+        assert_eq!(delegated[0].ref_id, su_lex);
+
+        // qvec=Some → 向量独有命中 sem 经 RRF 进入，词面命中 lex 保留
+        let fused = search_with_query_embedding(&conn, "ws", "gamma", None, Some(&qv)).unwrap();
+        let ids: Vec<&str> = fused.iter().map(|h| h.ref_id.as_str()).collect();
+        assert!(
+            ids.contains(&su_sem.as_str()),
+            "semantic-only hit must be recalled: {ids:?}"
+        );
+        assert!(
+            ids.contains(&su_lex.as_str()),
+            "lexical hit must be kept: {ids:?}"
+        );
+        // rank 输出保持「越小越好」惯例（RRF 负分）
+        assert!(fused.iter().all(|h| h.rank < 0.0));
+    }
 
     #[test]
     fn rebuild_is_idempotent_and_recovers() {

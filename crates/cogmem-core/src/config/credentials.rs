@@ -36,6 +36,10 @@ pub struct Credentials {
     /// 显示名（custom 服务商自由填写，如「内部网关」）；仅展示用，不参与路由。
     #[serde(default)]
     pub label: Option<String>,
+    /// Embedding 模型名（A2 API embeddings 档，SPEC §3.1.2）。None/空 = 向量
+    /// 路径关闭——检索恒为纯 BM25（铁律 8），rebuild 端点清晰拒绝。
+    #[serde(default)]
+    pub embedding_model: Option<String>,
 }
 
 impl Credentials {
@@ -106,6 +110,7 @@ mod tests {
             base_url: None,
             bearer_auth: false,
             label: None,
+            embedding_model: None,
         }
     }
 

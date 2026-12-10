@@ -182,6 +182,7 @@ mod tests {
             base_url: None,
             bearer_auth: false,
             label: None,
+            embedding_model: None,
         }
     }
 

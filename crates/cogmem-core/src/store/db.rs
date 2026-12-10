@@ -43,6 +43,11 @@ pub const MIGRATIONS_DISTILL_JUDGE: &str =
 pub const MIGRATIONS_DOCS: &str =
     include_str!("../../../../migrations/009_document_registry.sql");
 
+/// 单元向量索引增量迁移：A2 API embeddings 档（幂等 DDL；编号 010）。
+/// 派生数据不入导出清单（同 search_fts 口径）；向量召回/融合测试需执行本常量。
+pub const MIGRATIONS_EMBED: &str =
+    include_str!("../../../../migrations/010_unit_embeddings.sql");
+
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
 pub struct Engine {
@@ -74,6 +79,7 @@ impl Engine {
             conn.execute_batch(MIGRATIONS_CHAT)?;
             conn.execute_batch(MIGRATIONS_DISTILL_JUDGE)?;
             conn.execute_batch(MIGRATIONS_DOCS)?;
+            conn.execute_batch(MIGRATIONS_EMBED)?;
             super::backup::ensure_search_table(&conn)?;
         }
 

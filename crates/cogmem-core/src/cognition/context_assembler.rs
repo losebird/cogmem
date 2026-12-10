@@ -87,6 +87,15 @@ pub struct ContextPack {
 const MAX_MEMORIES: usize = 20;
 
 pub fn assemble(conn: &Connection, intent: &Intent) -> Result<ContextPack> {
+    assemble_with_query_embedding(conn, intent, None)
+}
+
+/// 向量增强组装（A2 API embeddings 档）：qvec=None → 与 [`assemble`] 完全一致。
+pub fn assemble_with_query_embedding(
+    conn: &Connection,
+    intent: &Intent,
+    qvec: Option<&crate::embed::embedder::QueryEmbedding>,
+) -> Result<ContextPack> {
     // ── 1) 制度 100% 全量注入（确定性定轨，不参与检索排序） ──
     let mut stmt = conn.prepare(
         "SELECT id, scope_tier, effect, title, rule_text, doc_uri
@@ -112,7 +121,8 @@ pub fn assemble(conn: &Connection, intent: &Intent) -> Result<ContextPack> {
         .filter_map(|r| r.ok())
         .collect::<Vec<_>>();
 
-    // ── 2) 记忆混合检索（BM25 + 显式桥接；过滤 muted/superseded 由 search 内部保证） ──
+    // ── 2) 记忆混合检索（BM25 + 显式桥接；过滤 muted/superseded 由 search 内部保证；
+    // qvec 在时为 RRF 融合——match_reason 保留 bm25 前缀，融合模式下代表混合召回） ──
     let mut memories = Vec::new();
     if let Some(q) = intent.query.as_deref().filter(|q| !q.trim().is_empty()) {
         let hits = bridges::search_bridged(
@@ -120,6 +130,7 @@ pub fn assemble(conn: &Connection, intent: &Intent) -> Result<ContextPack> {
             &intent.workspace_id,
             q,
             Some(MAX_MEMORIES),
+            qvec,
         )?;
         for h in hits {
             memories.push(MemoryHit {

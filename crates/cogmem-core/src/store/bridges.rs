@@ -14,7 +14,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::error::{CogMemError, Result};
-use crate::store::backup::{SearchHit, search};
+use crate::store::backup::{SearchHit, search_with_query_embedding};
 
 pub const SCOPE_FILTERS: &[&str] = &["beliefs_only", "all"];
 
@@ -115,14 +115,16 @@ pub fn delete(conn: &Connection, source: &str, target: &str) -> Result<bool> {
 
 /// 桥接感知检索：自有命中在前（via_bridge=None），桥接命中按
 /// scope_filter 过滤并打 `via_bridge` 归因标。总量截断到 limit。
+/// `qvec`：查询向量（A2 API embeddings 档；None = 纯 BM25，行为不变）。
 pub fn search_bridged(
     conn: &Connection,
     workspace_id: &str,
     query: &str,
     limit: Option<usize>,
+    qvec: Option<&crate::embed::embedder::QueryEmbedding>,
 ) -> Result<Vec<SearchHit>> {
     let limit = limit.unwrap_or(20).min(100);
-    let mut hits = search(conn, workspace_id, query, Some(limit))?;
+    let mut hits = search_with_query_embedding(conn, workspace_id, query, Some(limit), qvec)?;
     if hits.len() >= limit {
         return Ok(hits);
     }
@@ -130,7 +132,8 @@ pub fn search_bridged(
         if hits.len() >= limit {
             break;
         }
-        let mut bridged = search(conn, &bridge.target_workspace_id, query, Some(limit))?;
+        let mut bridged =
+            search_with_query_embedding(conn, &bridge.target_workspace_id, query, Some(limit), qvec)?;
         if bridge.scope_filter == "beliefs_only" {
             bridged.retain(|h| h.kind == "semantic");
         }
@@ -215,11 +218,11 @@ mod tests {
         seed(&c, "wsA", "su_a1", "fact", "自有 知识");
 
         // 无桥：只看到自有
-        let hits = search_bridged(&c, "wsA", "跨区", None).unwrap();
+        let hits = search_bridged(&c, "wsA", "跨区", None, None).unwrap();
         assert!(hits.is_empty());
 
         create(&c, "wsA", "wsB", Some("beliefs_only")).unwrap();
-        let hits = search_bridged(&c, "wsA", "跨区", None).unwrap();
+        let hits = search_bridged(&c, "wsA", "跨区", None, None).unwrap();
         assert_eq!(hits.len(), 1, "beliefs_only 不得带出 trace");
         assert_eq!(hits[0].via_bridge.as_deref(), Some("wsB"));
         assert_eq!(hits[0].kind, "semantic");
@@ -227,12 +230,12 @@ mod tests {
         // all：trace 也过桥
         delete(&c, "wsA", "wsB").unwrap();
         create(&c, "wsA", "wsB", Some("all")).unwrap();
-        let hits = search_bridged(&c, "wsA", "跨区", None).unwrap();
+        let hits = search_bridged(&c, "wsA", "跨区", None, None).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.via_bridge.as_deref() == Some("wsB")));
 
         // 自有命中不带桥标、排前
-        let hits = search_bridged(&c, "wsA", "自有", None).unwrap();
+        let hits = search_bridged(&c, "wsA", "自有", None, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].via_bridge, None);
     }

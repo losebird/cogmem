@@ -71,17 +71,20 @@ pub fn ingest_document(
             "redaction_hits": hits.hits,
         })
         .to_string();
+        // delta 承载块全文：FTS 投影面 = gist+delta+labels（backup::rebuild 口径），
+        // 而 gist 只有标题+首行 120 字符——没有 delta 文档就只有"每块首行"可搜。
         conn.execute(
             "INSERT INTO semantic_units
              (id, workspace_id, unit_type, gist, delta, labels_json, metadata_json,
               importance, confidence, lifecycle_state, trust_tier, origin_uri, content_sha256,
               created_at, updated_at, last_accessed_at)
-             VALUES (?1, ?2, 'context', ?3, '', ?4, ?5, 0.4, 0.5, 'active', 'untrusted_corpus',
-                     ?6, ?7, ?8, ?8, ?8)",
+             VALUES (?1, ?2, 'context', ?3, ?4, ?5, ?6, 0.4, 0.5, 'active', 'untrusted_corpus',
+                     ?7, ?8, ?9, ?9, ?9)",
             params![
                 id,
                 workspace_id,
                 gist,
+                text_red,
                 labels,
                 metadata,
                 format!("ingest://{filename}#{i}"),
@@ -93,7 +96,7 @@ pub fn ingest_document(
             workspace_id: workspace_id.to_string(),
             id: id.clone(),
             gist: gist.clone(),
-            delta: String::new(),
+            delta: text_red.clone(),
             labels_json: labels,
         });
         inserted += 1;
@@ -171,6 +174,35 @@ mod tests {
         let rep2 = ingest_document(&mut c, "ws", "制度.md", md.as_bytes(), "t", &mut outbox).unwrap();
         assert_eq!(rep2.inserted, 0);
         assert_eq!(rep2.skipped_duplicate, rep.chunks);
+    }
+
+    /// 全文可搜性：关键词在块的非首行段落也必须命中（delta 承载块全文；
+    /// gist 只有标题+首行 120 字符，历史行为下中段内容全部不可搜）。
+    #[test]
+    fn mid_chunk_text_is_searchable() {
+        let mut c = conn();
+        let md = "# 制度\n\n## 第一章\n\n开头一句只是引子。\n\n中间段出现关键词 螺旋藻 密度计。\n";
+        let mut outbox = Vec::new();
+        let rep = ingest_document(&mut c, "ws", "制度.md", md.as_bytes(), "t", &mut outbox).unwrap();
+        assert!(rep.inserted >= 1);
+        // delta 落库全文
+        let delta_len: i64 = c
+            .query_row(
+                "SELECT MAX(LENGTH(delta)) FROM semantic_units WHERE unit_type='context'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(delta_len > 0, "chunk full text must persist in delta");
+        use crate::store::projection::ProjectionEngine as _;
+        crate::store::backup::ensure_search_table(&c).unwrap();
+        for ev in &outbox {
+            crate::store::projection::FtsProjection::new()
+                .apply(&c, ev)
+                .unwrap();
+        }
+        let hits = crate::store::backup::search(&c, "ws", "螺旋藻", None).unwrap();
+        assert!(!hits.is_empty(), "mid-chunk keyword must be searchable");
     }
 
     #[test]

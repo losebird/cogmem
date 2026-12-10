@@ -22,6 +22,7 @@ datalogic-rs = "5.9"
 jsonschema = "0.61" # 0.62+ 要求 regex ^1.13.2，与 hawdb-search 0.44 锁死的 regex =1.13.1 冲突
 calamine = "0.39"
 pulldown-cmark = "0.12"
+encoding_rs = "0.8" # 文档解码：UTF-8 严格检测失败 → GB18030 兜底（中文企业导出 txt/csv 多为 GBK）
 zip = "2"
 quick-xml = "0.37"
 keyring = "3"

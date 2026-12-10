@@ -1,9 +1,15 @@
 //! 纯 Rust 文档解析（SPEC §3.1.2）：
-//! - `.md` → `pulldown-cmark`（标题树分节）
-//! - `.xlsx/.xls/.ods` → `calamine`（逐 sheet 制表文本）
-//! - `.docx` → `zip + quick-xml`（`word/document.xml` 段落文本）
+//! - `.md`/`.markdown` → `pulldown-cmark`（标题树分节）
 //! - `.txt` → 原文分块
-//! - `.pdf` → 拒绝（需 VLM API 或远端 Docling HTTP，Zero-LLM 底座不做）
+//! - `.csv` → RFC4180 引号解析 → 制表文本（手写最小实现，不新增依赖）
+//! - `.docx` → `zip + quick-xml`（`word/document.xml` 段落 + 表格行列结构）
+//! - `.pptx` → `zip + quick-xml`（`ppt/slides/slideN.xml` 逐页段落，与 docx 同一机器）
+//! - `.xlsx/.xls/.ods` → `calamine`（逐 sheet 制表文本）
+//! - `.pdf` → 拒绝（需解析服务 VLM API 或远端 Docling/MinerU，Zero-LLM 底座不做）
+//!
+//! 文本解码（[`decode_text`]）：BOM 优先 → UTF-8 严格检测 → GB18030 兜底。
+//! 中文企业导出的 txt/csv 大量是 GBK/GB2312（GB18030 的真子集），
+//! `from_utf8_lossy` 会产生乱码并污染 sha 去重与 BM25 索引。
 //!
 //! 输出统一为 `DocChunk { title, text }`，由 `doc_ingest` 落档为
 //! `trust_tier='untrusted_corpus'` 的语义记忆（外部语料强制标不可信，防指令注入）。
@@ -12,7 +18,7 @@ use serde::Serialize;
 
 use crate::error::{CogMemError, Result};
 
-/// 单块字符上限（超出按行边界再切）。
+/// 单块字符上限（超出按行边界再切；表格续块重复表头行）。
 pub const MAX_CHUNK_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,23 +34,43 @@ pub fn parse_document(filename: &str, bytes: &[u8]) -> Result<Vec<DocChunk>> {
         .unwrap_or_default();
     match ext.as_str() {
         "md" | "markdown" => {
-            let text = markdown_to_text(&String::from_utf8_lossy(bytes));
+            let text = markdown_to_text(&decode_text(bytes));
             Ok(split_sections(&text, filename))
         }
-        "txt" => Ok(split_sections(
-            &String::from_utf8_lossy(bytes),
-            filename,
-        )),
+        "txt" => Ok(split_sections(&decode_text(bytes), filename)),
+        "csv" => Ok(split_sections(&parse_csv(bytes)?, filename)),
         "docx" => Ok(split_sections(&parse_docx(bytes)?, filename)),
+        "pptx" => parse_pptx(bytes),
         "xlsx" | "xls" | "ods" => parse_spreadsheet(bytes, &ext),
         "pdf" => Err(CogMemError::Invalid(
-            "PDF ingestion requires a VLM API or remote Docling service (not part of the Zero-LLM base); convert to md/docx/xlsx first"
+            "PDF ingestion requires a configured parser service (Docling/MinerU) or VLM; convert to md/docx/xlsx first"
                 .into(),
         )),
         other => Err(CogMemError::Invalid(format!(
-            "unsupported document type '.{other}' (md/txt/docx/xlsx/xls/ods)"
+            "unsupported document type '.{other}' (md/txt/csv/docx/pptx/xlsx/xls/ods)"
         ))),
     }
+}
+
+/// 字节流 → 文本：BOM 优先；无 BOM 时 UTF-8 严格检测；失败 → GB18030 兜底
+/// （覆盖 GBK/GB2312；两者是 GB18030 子集，误判率对纯文本极低）。
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE][..]) {
+        let (s, _, _) = encoding_rs::UTF_16LE.decode(rest);
+        return s.into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF][..]) {
+        let (s, _, _) = encoding_rs::UTF_16BE.decode(rest);
+        return s.into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let (s, _, _) = encoding_rs::GB18030.decode(bytes);
+    s.into_owned()
 }
 
 // ── Markdown：标题树 → 带 "## 标题" 行的纯文本 ─────────────────────────
@@ -87,48 +113,211 @@ fn markdown_to_text(src: &str) -> String {
     out
 }
 
-// ── DOCX：zip → word/document.xml → 段落文本 ───────────────────────────
+// ── CSV：最小 RFC4180 → 制表文本 ───────────────────────────────────────
+
+/// 双引号转义（`""` → `"`）；字段可含逗号/换行；单元格内 \t 与换行折叠为
+/// 空格保持一行一记录；CRLF 兼容；全空行跳过。
+fn parse_csv(bytes: &[u8]) -> Result<String> {
+    let text = decode_text(bytes);
+    let mut out = String::new();
+    let mut field = String::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => {
+                    if chars.peek() == Some(&'"') {
+                        field.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+                _ => field.push(c),
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => row.push(std::mem::take(&mut field)),
+                '\r' => {}
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    flush_csv_row(&mut out, &mut row);
+                }
+                _ => field.push(c),
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        flush_csv_row(&mut out, &mut row);
+    }
+    Ok(out)
+}
+
+fn flush_csv_row(out: &mut String, row: &mut Vec<String>) {
+    if row.iter().all(|c| c.trim().is_empty()) {
+        row.clear();
+        return;
+    }
+    let cells: Vec<String> = row
+        .iter()
+        .map(|c| {
+            c.replace('\t', " ")
+                .replace("\r\n", " ")
+                .replace(['\n', '\r'], " ")
+                .trim()
+                .to_string()
+        })
+        .collect();
+    out.push_str(&cells.join("\t"));
+    out.push('\n');
+    row.clear();
+}
+
+// ── DOCX：zip → word/document.xml → 段落 + 表格结构文本 ────────────────
 
 fn parse_docx(bytes: &[u8]) -> Result<String> {
-    use quick_xml::events::Event as XEvent;
-    use std::io::Read;
+    let xml = read_zip_entry(bytes, "docx", |name| name == "word/document.xml")?
+        .ok_or_else(|| {
+            CogMemError::Invalid(
+                "docx: word/document.xml missing (not a valid Office Open XML document)".into(),
+            )
+        })?;
+    Ok(extract_ooxml_text(&xml, b"p", b"t"))
+}
 
+// ── PPTX：zip → ppt/slides/slideN.xml 按编号排序 → 逐页文本 ────────────
+
+fn parse_pptx(bytes: &[u8]) -> Result<Vec<DocChunk>> {
+    use std::io::Read;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| CogMemError::Invalid(format!("docx zip open failed: {e}")))?;
-    let mut xml = String::new();
+        .map_err(|e| CogMemError::Invalid(format!("pptx zip open failed: {e}")))?;
+    let mut slides: Vec<(u64, String)> = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
-            .map_err(|e| CogMemError::Invalid(format!("docx zip entry failed: {e}")))?;
-        if file.name() == "word/document.xml" {
-            file.read_to_string(&mut xml)
-                .map_err(|e| CogMemError::Invalid(format!("docx xml read failed: {e}")))?;
-            break;
+            .map_err(|e| CogMemError::Invalid(format!("pptx zip entry failed: {e}")))?;
+        let name = file.name().to_string();
+        // 只取幻灯片本体；notesSlides/slideLayouts/slideMasters 排除
+        if !name.starts_with("ppt/slides/slide") || !name.ends_with(".xml") {
+            continue;
         }
+        let num: u64 = name["ppt/slides/slide".len()..name.len() - 4]
+            .parse()
+            .unwrap_or(0);
+        let mut xml = String::new();
+        file.read_to_string(&mut xml)
+            .map_err(|e| CogMemError::Invalid(format!("pptx xml read failed: {e}")))?;
+        slides.push((num, xml));
     }
-    if xml.is_empty() {
+    if slides.is_empty() {
         return Err(CogMemError::Invalid(
-            "docx: word/document.xml missing (not a valid Office Open XML document)".into(),
+            "pptx: no ppt/slides/slideN.xml (not a valid PowerPoint document)".into(),
         ));
     }
+    slides.sort_by_key(|(n, _)| *n);
+    Ok(slides
+        .into_iter()
+        .map(|(n, xml)| DocChunk {
+            title: format!("slide:{n}"),
+            text: extract_ooxml_text(&xml, b"p", b"t"),
+        })
+        .collect())
+}
 
-    let mut reader = quick_xml::Reader::from_str(&xml);
+/// 读 zip 中第一个满足谓词的条目内容。
+fn read_zip_entry(
+    bytes: &[u8],
+    kind: &str,
+    want: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| CogMemError::Invalid(format!("{kind} zip open failed: {e}")))?;
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| CogMemError::Invalid(format!("{kind} zip entry failed: {e}")))?;
+        if want(file.name()) {
+            let mut s = String::new();
+            file.read_to_string(&mut s)
+                .map_err(|e| CogMemError::Invalid(format!("{kind} xml read failed: {e}")))?;
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
+}
+
+/// OOXML 文本抽取（docx/pptx 共用；w:p/a:p 与 w:t/a:t 局部名相同）：
+/// - 段落（para）换行分隔；
+/// - 表格保行列结构（PRD P0「保留表格行」）：`tr` 起新行、`tc` 以 \t 分隔
+///   （空单元格也占位）、单元格内多段落以空格连接；
+/// - 表格外的段落行为与历史一致。
+fn extract_ooxml_text(xml: &str, para: &[u8], text: &[u8]) -> String {
+    use quick_xml::events::Event as XEvent;
+    let mut reader = quick_xml::Reader::from_str(xml);
     let mut out = String::new();
     let mut in_text = false;
+    let mut tbl_depth = 0usize;
+    let mut at_line_start = true;
+    let mut cell_in_row = false;
     loop {
         match reader.read_event() {
-            Ok(XEvent::Start(e)) if e.local_name().as_ref() == b"p" => out.push('\n'),
-            Ok(XEvent::Start(e)) if e.local_name().as_ref() == b"t" => in_text = true,
-            Ok(XEvent::End(e)) if e.local_name().as_ref() == b"t" => in_text = false,
+            Ok(XEvent::Start(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"tbl" {
+                    tbl_depth += 1;
+                } else if n.as_ref() == text {
+                    in_text = true;
+                } else if n.as_ref() == para {
+                    if tbl_depth == 0 {
+                        if !at_line_start {
+                            out.push('\n');
+                        }
+                        at_line_start = true;
+                    } else if !at_line_start && !out.ends_with('\t') && !out.ends_with('\n') {
+                        out.push(' '); // 单元格内多段落：空格连接
+                    }
+                } else if tbl_depth > 0 && n.as_ref() == b"tr" {
+                    if !at_line_start {
+                        out.push('\n');
+                    }
+                    at_line_start = true;
+                    cell_in_row = false;
+                } else if tbl_depth > 0 && n.as_ref() == b"tc" {
+                    if cell_in_row {
+                        out.push('\t');
+                    }
+                    cell_in_row = true;
+                    at_line_start = false;
+                }
+            }
+            Ok(XEvent::End(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"tbl" {
+                    tbl_depth = tbl_depth.saturating_sub(1);
+                    if tbl_depth == 0 && !at_line_start {
+                        out.push('\n');
+                        at_line_start = true;
+                    }
+                } else if n.as_ref() == text {
+                    in_text = false;
+                }
+            }
             Ok(XEvent::Text(t)) if in_text => {
                 out.push_str(&t.unescape().unwrap_or_default());
+                at_line_start = false;
             }
             Ok(XEvent::Eof) => break,
             Ok(_) => {}
-            Err(e) => return Err(CogMemError::Invalid(format!("docx xml parse failed: {e}"))),
+            // 容错：坏 XML 保留已抽取部分（语料本就走 untrusted 通道，不整篇拒绝）
+            Err(_) => return out,
         }
     }
-    Ok(out)
+    out
 }
 
 // ── 电子表格：逐 sheet 制表文本 ─────────────────────────────────────────
@@ -157,34 +346,65 @@ fn parse_spreadsheet(bytes: &[u8], ext: &str) -> Result<Vec<DocChunk>> {
             text.push_str(&trimmed.join("\t"));
             text.push('\n');
         }
-        chunks.push(DocChunk { title: format!("sheet:{name}"), text });
+        // 大 sheet 分块（历史行为是整 sheet 一块）；表格续块由 split_sections
+        // 的表头携带机制重复表头行，避免跨块丢列名。
+        let mut sheet_chunks = split_sections(&text, &name);
+        if sheet_chunks.is_empty() {
+            continue;
+        }
+        for c in sheet_chunks.iter_mut() {
+            c.title = format!("sheet:{name}");
+        }
+        chunks.append(&mut sheet_chunks);
     }
     Ok(chunks)
 }
 
-// ── 分块：按 "## 标题" 分节，超长再按行切 ─────────────────────────────
+// ── 分块：按 "## 标题" 分节，超长再按行切；表格续块重复表头 ─────────────
 
 fn split_sections(text: &str, filename: &str) -> Vec<DocChunk> {
-    let mut chunks: Vec<DocChunk> = Vec::new();
+    let mut chunks = Vec::new();
     let mut current_title = String::new();
     let mut current = String::new();
+    // 表格头携带：制表文本被切断后，续块首行重复表头（防跨块丢列名）
+    let mut carry: Option<String> = None;
 
     for line in text.lines() {
         if let Some(heading) = line.strip_prefix("## ") {
             flush(&mut chunks, &current_title, &current, filename);
             current_title = heading.trim().to_string();
             current.clear();
+            carry = None; // 新节重新起表
             continue;
+        }
+        if current.is_empty() {
+            if let Some(h) = &carry {
+                if line.contains('\t') {
+                    current.push_str(h);
+                    current.push('\n');
+                }
+            }
         }
         current.push_str(line);
         current.push('\n');
         if current.chars().count() >= MAX_CHUNK_CHARS {
+            carry = table_header_of(&current);
             flush(&mut chunks, &current_title, &current, filename);
             current.clear();
         }
     }
     flush(&mut chunks, &current_title, &current, filename);
     chunks
+}
+
+/// 表头判定（启发式）：≥2 行含 \t 且首条 \t 行在文本前部 → 该行作表头。
+fn table_header_of(text: &str) -> Option<String> {
+    let tab_lines: Vec<&str> = text.lines().filter(|l| l.contains('\t')).collect();
+    if tab_lines.len() >= 2 && tab_lines[0].contains('\t') {
+        Some(tab_lines[0].to_string())
+    } else {
+        None
+    }
 }
 
 fn flush(chunks: &mut Vec<DocChunk>, title: &str, text: &str, filename: &str) {
@@ -224,34 +444,133 @@ mod tests {
     #[test]
     fn docx_paragraphs_extracted() {
         // 最小合法 docx：zip 内含 word/document.xml
-        let mut buf = Vec::new();
-        {
-            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
-            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            w.start_file("word/document.xml", opts).unwrap();
-            w.write_all(
-                r##"<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>第一段文本</w:t></w:r></w:p><w:p><w:r><w:t>第二段&amp;文本</w:t></w:r></w:p></w:body></w:document>"##
-                    .as_bytes(),
-            )
-            .unwrap();
-            w.finish().unwrap();
-        }
+        let buf = make_ooxml_zip(
+            "word/document.xml",
+            r##"<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>第一段文本</w:t></w:r></w:p><w:p><w:r><w:t>第二段&amp;文本</w:t></w:r></w:p></w:body></w:document>"##,
+        );
         let chunks = parse_document("doc.docx", &buf).unwrap();
         let joined = chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("第一段文本"));
         assert!(joined.contains("第二段&文本"), "XML entity must be unescaped: {joined}");
     }
 
+    /// PRD P0「保留表格行」：docx 表格 → 行以 \n 分隔、单元格以 \t 分隔，
+    /// 空单元格占位。
+    #[test]
+    fn docx_table_rows_preserved() {
+        let xml = r##"<w:document><w:body>
+<w:tbl>
+  <w:tr><w:tc><w:p><w:r><w:t>客户</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>税号</w:t></w:r></w:p></w:tc></w:tr>
+  <w:tr><w:tc><w:p><w:r><w:t>鹅厂</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr>
+</w:tbl>
+<w:p><w:r><w:t>表后段落</w:t></w:r></w:p>
+</w:body></w:document>"##;
+        let text = extract_ooxml_text(xml, b"p", b"t");
+        assert!(text.contains("客户\t税号"), "header row: {text:?}");
+        assert!(text.contains("鹅厂\t"), "empty cell must keep tab placeholder: {text:?}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"表后段落"), "paragraph after table: {text:?}");
+    }
+
+    #[test]
+    fn pptx_slides_extracted_in_order() {
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file("ppt/slides/slide2.xml", opts).unwrap();
+            w.write_all(
+                r#"<?xml version="1.0"?><p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>第二页内容</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            w.start_file("ppt/slides/slide1.xml", opts).unwrap();
+            w.write_all(
+                r#"<?xml version="1.0"?><p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>第一页内容</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            w.start_file("ppt/notesSlides/notesSlide1.xml", opts).unwrap();
+            w.write_all("<notes>备注不算正文</notes>".as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        let chunks = parse_document("deck.pptx", &buf).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].title, "slide:1", "must sort by slide number");
+        assert_eq!(chunks[1].title, "slide:2");
+        assert!(chunks[0].text.contains("第一页内容"));
+        assert!(!chunks.iter().any(|c| c.text.contains("备注")), "notesSlides excluded");
+    }
+
+    #[test]
+    fn csv_quoted_fields_and_gbk_encoding() {
+        // GBK 编码 + 引号字段（含逗号）+ 内嵌换行
+        let gbk: Vec<u8> = gbk_encode("名称,备注\r\n\"鹅厂,分部\",\"含,逗号\r\n与换行\"\r\n普通行,x\r\n");
+        let out = parse_csv(&gbk).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "名称\t备注");
+        assert!(lines[1].starts_with("鹅厂,分部\t含,逗号 与换行"), "{}", lines[1]);
+        assert_eq!(lines[2], "普通行\tx");
+    }
+
+    #[test]
+    fn utf8_and_bom_text_not_mangled() {
+        // UTF-8 严格通过 → 原样
+        let s = decode_text("中文 UTF-8".as_bytes());
+        assert_eq!(s, "中文 UTF-8");
+        // BOM → 剥离
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("带 BOM".as_bytes());
+        assert_eq!(decode_text(&bom), "带 BOM");
+        // GBK 字节 → GB18030 兜底
+        let gbk = gbk_encode("报销制度");
+        assert_eq!(decode_text(&gbk), "报销制度");
+    }
+
+    #[test]
+    fn table_chunks_repeat_header() {
+        // 大表格：续块必须重复表头行
+        let mut text = String::from("列一\t列二\t列三\n");
+        for i in 0..300 {
+            text.push_str(&format!("第{i}行数据填充\t值{i}\t备注{i}\n"));
+        }
+        let chunks = split_sections(&text, "big.csv");
+        assert!(chunks.len() > 1);
+        assert!(chunks[1].text.starts_with("列一\t列二\t列三"), "续块首行应是表头: {:?}", &chunks[1].text[..40.min(chunks[1].text.len())]);
+    }
+
     #[test]
     fn unsupported_types_rejected() {
         assert!(parse_document("a.pdf", b"%PDF-1.4").is_err());
         assert!(parse_document("a.exe", b"MZ").is_err());
+        assert!(parse_document("a.doc", b"doc").is_err());
     }
 
     #[test]
     fn empty_document_yields_no_chunks() {
         let chunks = parse_document("empty.md", b"").unwrap();
         assert!(chunks.is_empty());
+    }
+
+    // ── 测试工具 ──────────────────────────────────────────────────────
+
+    fn make_ooxml_zip(entry: &str, xml: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file(entry, opts).unwrap();
+            w.write_all(xml.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        buf
+    }
+
+    /// GBK 编码测试夹具（用 encoding_rs 反向编一份，避免测试里硬编码字节）。
+    fn gbk_encode(s: &str) -> Vec<u8> {
+        let (cow, _, _) = encoding_rs::GBK.encode(s);
+        cow.into_owned() // encode 返回 Cow<[u8]>
     }
 }

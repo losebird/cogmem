@@ -922,6 +922,7 @@ dependencies = [
  "calamine",
  "chrono",
  "datalogic-rs",
+ "encoding_rs",
  "fastembed",
  "hawdb",
  "jsonschema",

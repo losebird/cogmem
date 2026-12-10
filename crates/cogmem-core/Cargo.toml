@@ -18,6 +18,7 @@ rig-core = { workspace = true, features = ["reqwest"] } # issue #4: DeepSeek 方
 fastembed = { workspace = true, optional = true }
 calamine = { workspace = true }
 pulldown-cmark = { workspace = true }
+encoding_rs = { workspace = true }
 zip = { workspace = true }
 quick-xml = { workspace = true }
 keyring = { workspace = true }

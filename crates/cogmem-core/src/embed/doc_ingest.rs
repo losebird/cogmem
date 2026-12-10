@@ -364,6 +364,30 @@ mod tests {
         );
     }
 
+    /// 迁移韧性：注册表行缺失（009 前导出包恢复/历史数据）时旧文档块
+    /// 不得被检索屏蔽——过滤是宽容口径（仅注册行明示屏蔽才拦）。
+    #[test]
+    fn missing_registry_row_does_not_block_search() {
+        let mut c = conn();
+        let mut outbox = Vec::new();
+        crate::store::backup::ensure_search_table(&c).unwrap();
+        use crate::store::projection::ProjectionEngine as _;
+        let md = "# Epsilon\n\nepsilon keyword epsilonkey\n";
+        ingest_document(&mut c, "ws", "e.md", md.as_bytes(), "t", &mut outbox).unwrap();
+        for ev in &outbox {
+            crate::store::projection::FtsProjection::new().apply(&c, ev).unwrap();
+        }
+        assert!(!crate::store::backup::search(&c, "ws", "epsilonkey", None).unwrap().is_empty());
+        // 模拟导出恢复后注册表行丢失
+        c.execute("DELETE FROM ingested_documents WHERE workspace_id='ws'", [])
+            .unwrap();
+        let hits = crate::store::backup::search(&c, "ws", "epsilonkey", None).unwrap();
+        assert!(
+            !hits.is_empty(),
+            "chunks must stay visible when registry row is missing"
+        );
+    }
+
     /// 全文可搜性：关键词在块的非首行段落也必须命中（delta 承载块全文；
     /// gist 只有标题+首行 120 字符，历史行为下中段内容全部不可搜）。
     #[test]

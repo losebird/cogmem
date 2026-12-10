@@ -321,17 +321,18 @@ pub fn search(
                AND sj.workspace_id = search_fts.workspace_id
          WHERE search_fts MATCH ?1 AND search_fts.workspace_id = ?2
            -- 文档级生效期/废止替代屏蔽（PRD P0「检索时自动屏蔽过期文件」）：
-           -- chunk 关联的文档非生效（superseded / 已过期 / 未生效）则不参与检索；
-           -- 无 document_id 的旧数据不受影响。查询期比较 = 惰性过期，RYOW 安全。
+           -- 仅当注册表行存在且明示屏蔽（superseded / 已过期 / 未生效）时
+           -- 排除 chunk；注册表行缺失（009 前导出包恢复/历史数据）→ 不屏蔽，
+           -- 避免换机迁移后旧文档整体不可见。查询期比较 = 惰性过期，RYOW 安全。
            AND (
              search_fts.kind <> 'semantic'
              OR COALESCE(json_extract(sj.metadata_json, '$.document_id'), '') = ''
-             OR EXISTS (
+             OR NOT EXISTS (
                   SELECT 1 FROM ingested_documents d
                    WHERE d.id = json_extract(sj.metadata_json, '$.document_id')
-                     AND d.status = 'active'
-                     AND (d.effective_from IS NULL OR d.effective_from <= ?3)
-                     AND (d.effective_to IS NULL OR d.effective_to > ?3))
+                     AND (d.status <> 'active'
+                          OR (d.effective_from IS NOT NULL AND d.effective_from > ?3)
+                          OR (d.effective_to IS NOT NULL AND d.effective_to <= ?3)))
            )
          ORDER BY rank
          LIMIT ?4",

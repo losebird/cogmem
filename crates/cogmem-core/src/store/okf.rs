@@ -253,6 +253,9 @@ const EXPORT_TABLES: &[&str] = &[
     "distill_queue",
     "distill_candidates",
     "chat_sessions",
+    // A5 文档治理注册表：不进导出包则换机恢复后 chunk 的 document_id
+    // 指向不存在的行，检索屏蔽口径会失去依据（宽容过滤兜底，但恢复应完整）
+    "ingested_documents",
 ];
 
 pub fn export_table_names(include_traces: bool) -> Vec<String> {
@@ -691,7 +694,7 @@ mod tests {
     #[test]
     fn export_restore_roundtrip_includes_threads_distill_chat() {
         use crate::store::db::{
-            MIGRATIONS, MIGRATIONS_CHAT, MIGRATIONS_DISTILL, MIGRATIONS_THREADS,
+            MIGRATIONS, MIGRATIONS_CHAT, MIGRATIONS_DISTILL, MIGRATIONS_DOCS, MIGRATIONS_THREADS,
         };
 
         fn migrated() -> Connection {
@@ -700,6 +703,8 @@ mod tests {
             c.execute_batch(MIGRATIONS_THREADS).unwrap();
             c.execute_batch(MIGRATIONS_DISTILL).unwrap();
             c.execute_batch(MIGRATIONS_CHAT).unwrap();
+            // ingested_documents 在导出表清单内（A5），夹具必须建表
+            c.execute_batch(MIGRATIONS_DOCS).unwrap();
             c
         }
 
@@ -821,6 +826,15 @@ mod markdown_tests {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             rows,
         }
+    }
+
+    /// A5 注册表必须进导出包：否则换机恢复后 chunk 的 document_id
+    /// 指向不存在的行，文档治理口径失效。
+    #[test]
+    fn export_tables_include_document_registry() {
+        assert!(export_table_names(false)
+            .iter()
+            .any(|t| t == "ingested_documents"));
     }
 
     #[test]

@@ -55,7 +55,40 @@ async fn health_is_public() {
     assert_eq!(resp.status(), StatusCode::OK);
     let v = body_json(resp).await;
     assert_eq!(v["status"], "ok");
+    // 无凭据环境：zero_llm 与 llm.configured 同口径（铁律 8 降级态如实暴露）
+    assert_eq!(v["zero_llm"], json!(true), "{v}");
+    assert_eq!(v["llm"]["configured"], json!(false), "{v}");
     std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// zero_llm 反映真实状态：凭据在位 → 路由器构造成功 → false
+/// （修复前为硬编码 true，UI SkillWorldPanel 会恒显 Zero-LLM: true）。
+#[tokio::test]
+async fn health_zero_llm_reflects_credentials() {
+    let dir = std::env::temp_dir().join(format!("cogmem-api-test-{}", ulid::Ulid::new()));
+    let engine = Engine::open(&dir).expect("engine");
+    std::fs::write(
+        dir.join("credentials.json"),
+        json!({
+            "provider": "deepseek",
+            "api_key": "sk-health-test",
+            "reflex_model": "m-reflex",
+            "synthesis_model": "m-synthesis"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tokens = TokenSet::load_or_create(&dir).expect("tokens");
+    let state = AppState::new(engine, tokens);
+    let resp = router(state.clone())
+        .oneshot(req("GET", "/v1/health", None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["zero_llm"], json!(false), "{v}");
+    assert_eq!(v["llm"]["configured"], json!(true), "{v}");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]

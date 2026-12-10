@@ -648,7 +648,10 @@ async fn health(State(state): State<AppState>) -> Response {
             "status": "ok",
             "version": state.version,
             "uptime_secs": state.started_at.elapsed().as_secs(),
-            "zero_llm": true,
+            // zero_llm = LLM 路由器是否在位（启动时凭据缺失/无效即降级态，
+            // 与 llm.configured 同口径）；运行期可达性不属本字段（见 chat
+            // 响应的 degraded/llm_error）。修复前为硬编码 true（占位残余）。
+            "zero_llm": state.llm.is_none(),
             "llm": llm,
         })),
     )

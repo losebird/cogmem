@@ -33,6 +33,24 @@
 - **真实 home**：新二进制重启 daemon 后 recompute → **11 节点 · 12 边（全 associate）· 3 社区**（2+5+2，与三个会话组完全一致；2 孤立节点如实未聚类）。
 - **注意**：AppData 安装副本（cogmem.exe 2026-12-09）未含此修复，重新打包/安装后才生效；当前在跑 daemon 为仓库 release 构建。
 
+## 第三轮（2026-12-10）：LLM Critic 蒸馏（issue #4 最后一块）
+
+**背景**：「63 会话为何只有 11 条记忆」漏斗实测——78% 消息是 assistant/工具输出（不入蒸馏）、user 消息 40% 过短 27% 机器形态 32% 无标记词；词表方案对开集问题（"值不值得记"）本质失效。操作者决策：**语义判断取代词表**，高置信自动入库、低置信进裁决。
+
+**实现**（词表降级为 fallback，Zero-LLM 铁律 8 不动）：
+- `cognition/llm.rs`：`distill_prompt`/`parse_distill`/`judge_distill`（reflex 模型批量判定，与 critique/rerank 同构：纯函数可单测、超时 fail-soft、token 计量）
+- `distill_queue.rs`：`judgeable_messages`（与词表路径同过滤口径）、`ingest_verdicts`（候选落档 + 判定留痕 + **confidence ≥ 0.9 复用 decide(accept) 自动入库**：RYOW/去重/关联边链接）、`requeue_done`（再蒸馏）
+- 迁移 008：`distill_judgments` 判定留痕表（judge/model/reason，审计）；候选列表增 judge 字段
+- 编排（`distill.rs::llm_process_next` + worker）：一项一策——显式单条仅该项走词表；无可判消息空判定置 done；**仅 LLM 本身不可用才整批回落词表**（首版把"无可判消息"误当不可用，导致首轮大量回落，已修）
+- 新增 `POST /v1/distill/requeue`（admin，done→queued 限量）
+
+**测试**：新增 5 用例（parse 容错/越界/机器形态 gist、judgeable 口径、自动入库+留裁决+去重+skipped+requeue），core 158 + golden 24 + server 全量绿。
+
+**真实 home 推广**（63 线程 = 50 requeue + 13 补覆盖缺口，全部 mode=llm 零回落）：
+- LLM 候选 55：**27 自动入库**（≥0.9）+ 28 进人工裁决（pending，含跨会话同主题近重复——分诊 merge/reject 是设计内流程）
+- **记忆 11 → 38**；图谱 38 节点 · 144 边（全 associate）· 5 社区；RYOW 即验（q=OSSIE 命中新记忆）
+- token 消耗 24,201（本地网关 127.0.0.1:18500）；worker 让路口径正常（前台活跃时队列保持 queued）
+
 ### #2 蒸馏"积压 50" → 改判为测量伪影
 
 复核真相源：队列 50 条**全部 done**（2026-12-08 17:21–17:25 由 3s tick 蒸馏 worker 消费完毕，queued=0/failed=0）；10 个候选**全部 accepted**（2026-12-09 裁决）。"积压"是 full-volume-test 把 items 列表（最近 200 项、含全部状态）当积压计数所致。`sleep/run` 不消费队列是设计（消费归 3s worker + 手动「立即处理」），非缺陷。已修 `scripts/full-volume-test.py`：积压口径改用 `counts.queued` 权威计数。"记忆少"的正解 = 双门控抗噪（设计）：1388 traces/4005 messages → 10 条高价值记忆。

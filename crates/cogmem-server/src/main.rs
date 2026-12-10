@@ -163,9 +163,12 @@ fn spawn_sleep_worker(state: Arc<AppState>, cancel: CancellationToken) {
     });
 }
 
-/// 蒸馏队列 worker（P4）：每 3s 消费一批入队项（经写者 Actor 串行）。
-/// 让路语义与睡眠 worker 一致：前台会话活跃/静默期不足时队列保持 queued；
-/// 日预算只约束睡眠巩固，不约束用户触发的蒸馏（核心函数内判定）。
+/// 蒸馏队列 worker（P4）：每 3s 消费入队项（经写者 Actor 串行）。
+/// 判定层双通道（issue #4 LLM Critic 蒸馏）：reflex 已配置 → 每项语义
+/// 判定（高置信自动入库、低置信进裁决），显式单条/判定不可用 → 词表
+/// 启发式回落（fail-soft，铁律 8）。让路语义与睡眠 worker 一致：前台
+/// 会话活跃/静默期不足时队列保持 queued；日预算只约束睡眠巩固，不约束
+/// 用户触发的蒸馏（核心函数内判定）。
 fn spawn_distill_worker(state: Arc<AppState>, cancel: CancellationToken) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(3));
@@ -177,6 +180,31 @@ fn spawn_distill_worker(state: Arc<AppState>, cancel: CancellationToken) {
                     break;
                 }
                 _ = ticker.tick() => {
+                    // LLM 判定路径：每 tick 一项；让路口径与 process_queued 一致
+                    if state.llm.is_some()
+                        && !matches!(
+                            state.sleep_gate.check(),
+                            GateCheck::ForegroundActive | GateCheck::TooRecentActivity
+                        )
+                    {
+                        let ws = state.default_workspace();
+                        match cogmem_server::distill::llm_process_next(&state, &ws).await {
+                            Ok(Some(v)) => {
+                                tracing::info!(
+                                    state = v["state"].as_str().unwrap_or("?"),
+                                    created = v["created"].as_u64().unwrap_or(0),
+                                    auto_accepted = v["auto_accepted"].as_u64().unwrap_or(0),
+                                    skipped = v["skipped"].as_u64().unwrap_or(0),
+                                    "distill llm item consumed",
+                                );
+                                continue;
+                            }
+                            Ok(None) => continue, // 队列空
+                            Err(e) => {
+                                tracing::warn!(error = %e, "llm distill unavailable; marker fallback this tick");
+                            }
+                        }
+                    }
                     let engine = state.engine.clone();
                     let gate = state.sleep_gate.clone();
                     let ws = state.default_workspace();

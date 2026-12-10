@@ -33,6 +33,10 @@ pub const MIGRATIONS_ACCESS: &str =
 pub const MIGRATIONS_CHAT: &str =
     include_str!("../../../../migrations/006_chat_sessions.sql");
 
+/// LLM Critic 蒸馏增量迁移：判定留痕表（幂等 DDL；编号 008）。
+pub const MIGRATIONS_DISTILL_JUDGE: &str =
+    include_str!("../../../../migrations/008_distill_judgments.sql");
+
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
 pub struct Engine {
@@ -62,6 +66,7 @@ impl Engine {
             conn.execute_batch(MIGRATIONS_WIKI)?;
             conn.execute_batch(MIGRATIONS_ACCESS)?;
             conn.execute_batch(MIGRATIONS_CHAT)?;
+            conn.execute_batch(MIGRATIONS_DISTILL_JUDGE)?;
             super::backup::ensure_search_table(&conn)?;
         }
 

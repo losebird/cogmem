@@ -162,6 +162,20 @@ enum WriteCmd {
         expected_revision: i64,
         resp: Sender<Result<serde_json::Value>>,
     },
+    /// LLM 判定蒸馏入库（issue #4）：候选落档 + 高置信自动入库（RYOW Outbox）。
+    DistillLlmIngest {
+        workspace_id: String,
+        queue_id: String,
+        model: String,
+        verdicts: Vec<crate::memory::distill_queue::LlmVerdict>,
+        resp: Sender<Result<serde_json::Value>>,
+    },
+    /// 再蒸馏：done → queued（限量；LLM 判定层重判，既有候选去重）。
+    DistillRequeue {
+        workspace_id: String,
+        limit: usize,
+        resp: Sender<Result<serde_json::Value>>,
+    },
     /// digest 低风险清理（批审子流）：机器形态记忆批量静音/软删
     /// （RYOW Outbox；batch_runs 台账幂等）。
     DigestCleanup {
@@ -296,6 +310,32 @@ impl ActorHandle {
             decision: decision.to_string(),
             idempotency_key: idempotency_key.to_string(),
             expected_revision,
+            resp,
+        })
+    }
+
+    /// LLM 判定蒸馏入库（高置信自动入库 + 低置信进分诊；RYOW Outbox）。
+    pub fn distill_llm_ingest(
+        &self,
+        workspace_id: &str,
+        queue_id: &str,
+        model: &str,
+        verdicts: Vec<crate::memory::distill_queue::LlmVerdict>,
+    ) -> Result<serde_json::Value> {
+        self.call(|resp| WriteCmd::DistillLlmIngest {
+            workspace_id: workspace_id.to_string(),
+            queue_id: queue_id.to_string(),
+            model: model.to_string(),
+            verdicts,
+            resp,
+        })
+    }
+
+    /// 再蒸馏：done → queued（限量）。
+    pub fn distill_requeue(&self, workspace_id: &str, limit: usize) -> Result<serde_json::Value> {
+        self.call(|resp| WriteCmd::DistillRequeue {
+            workspace_id: workspace_id.to_string(),
+            limit,
             resp,
         })
     }
@@ -533,6 +573,39 @@ fn actor_loop(
                         &mut outbox,
                     )?;
                     serde_json::to_value(rep).map_err(Into::into)
+                })();
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::DistillLlmIngest {
+                workspace_id,
+                queue_id,
+                model,
+                verdicts,
+                resp,
+            } => {
+                let r = (|| -> Result<serde_json::Value> {
+                    let rep = crate::memory::distill_queue::ingest_verdicts(
+                        &conn,
+                        &workspace_id,
+                        &queue_id,
+                        &model,
+                        &verdicts,
+                        &mut outbox,
+                    )?;
+                    serde_json::to_value(rep).map_err(Into::into)
+                })();
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::DistillRequeue {
+                workspace_id,
+                limit,
+                resp,
+            } => {
+                let r = (|| -> Result<serde_json::Value> {
+                    let n = crate::memory::distill_queue::requeue_done(&conn, &workspace_id, limit)?;
+                    Ok(serde_json::json!({ "requeued": n }))
                 })();
                 drain_projections(&mut projections, &conn, &outbox);
                 let _ = resp.send(r);

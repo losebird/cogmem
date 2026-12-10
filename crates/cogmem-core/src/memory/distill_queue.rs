@@ -32,8 +32,8 @@ pub const BATCH_LIMIT: usize = 20;
 const MIN_CONTENT_CHARS: usize = 8;
 /// gist 截断长度。
 const GIST_MAX: usize = 160;
-/// 源文摘录截断长度（分诊对照用）。
-const SOURCE_MAX: usize = 240;
+/// 源文摘录截断长度（分诊对照用；LLM 判定提示词同口径）。
+pub const SOURCE_MAX: usize = 240;
 
 /// 偏好标记词（小写子串匹配）。
 const PREFERENCE_MARKERS: &[&str] = &[
@@ -519,6 +519,268 @@ struct Draft {
     confidence: f64,
 }
 
+// ──────────────────────────── LLM 判定蒸馏（issue #4） ────────────────────────────
+//
+// 词表启发式（[`extract`]）降级为无模型 fallback：reflex 模型可用时由编排层
+// （cogmem-server::distill）批量送判 → [`ingest_verdicts`] 落候选。高置信
+// （≥ [`AUTO_ACCEPT_CONFIDENCE`]）自动入库（复用 [`decide`] 的 accept 路径：
+// 内容去重、RYOW Outbox、关联边链接），低置信留 pending 走人工三选一。
+// 显式单条蒸馏（msg_seq>0）不过 LLM：用户已拍板，词表路径（explicit 语义）足够。
+
+/// 高置信自动入库阈值：LLM 判定 confidence ≥ 此值直接入库（操作者决策
+/// 2026-12-10：高置信自动入库、低置信进裁决）；以下留 pending 人工分诊。
+pub const AUTO_ACCEPT_CONFIDENCE: f64 = 0.9;
+/// 单次判定送判消息上限（提示词规模保护；超出部分留给下一轮再蒸馏）。
+pub const MAX_JUDGE_MESSAGES: usize = 60;
+
+/// LLM 判定结论（编排层由 [`crate::cognition::llm::DistillVerdict`] 映射
+/// msg_seq 后经写者 Actor 送达；跨线程 Send）。
+#[derive(Debug, Clone)]
+pub struct LlmVerdict {
+    pub msg_seq: i64,
+    pub unit_type: String,
+    pub gist: String,
+    pub confidence: f64,
+    pub reason: String,
+}
+
+/// LLM 入库报告。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LlmIngestReport {
+    pub queue_id: String,
+    /// done | skipped（并发已被消费）| failed
+    pub state: String,
+    /// 新落 pending 候选数
+    pub created: usize,
+    /// 高置信自动入库数
+    pub auto_accepted: usize,
+    /// 去重跳过数（已有候选，任意状态；rejected 不复活）
+    pub skipped: usize,
+    pub model: String,
+    pub error: String,
+}
+
+/// 可送 LLM 判定的消息（与 [`process_item`] 同过滤口径：整会话只看 user，
+/// 机器形态/过短过滤）。返回 (seq, role, 完整内容)——sha 与提示词截断分别
+/// 由入库/编排层负责。显式单条（msg_seq>0）不限角色。
+pub fn judgeable_messages(
+    conn: &Connection,
+    ws: &str,
+    thread_id: &str,
+    msg_seq: i64,
+) -> Result<Vec<(i64, String, String)>> {
+    let sql = if msg_seq > 0 {
+        "SELECT seq, role, content FROM thread_messages
+          WHERE workspace_id = ?1 AND thread_id = ?2 AND seq = ?3 ORDER BY seq"
+    } else {
+        "SELECT seq, role, content FROM thread_messages
+          WHERE workspace_id = ?1 AND thread_id = ?2 ORDER BY seq"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows: Vec<(i64, String, String)> = if msg_seq > 0 {
+        stmt.query_map(params![ws, thread_id, msg_seq], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .filter_map(|r| r.ok())
+        .collect()
+    } else {
+        stmt.query_map(params![ws, thread_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .filter_map(|r| r.ok())
+        .filter(|(_, role, _)| role == "user")
+        .collect()
+    };
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, content)| {
+            let t = content.trim();
+            t.chars().count() >= MIN_CONTENT_CHARS && !crate::textshape::is_machine_shaped(t)
+        })
+        .take(MAX_JUDGE_MESSAGES)
+        .collect())
+}
+
+/// LLM 判定结果入库（写路径：Writer Actor 内调用）。逐项：消息回读 →
+/// 内容去重 → 落候选（pending）+ 判定留痕 → 高置信复用 [`decide`] accept
+/// 自动入库（RYOW Outbox + 关联边链接）。完成后队列项置 done；任何错误
+/// 置 failed + last_error（重试经 retry/requeue，候选去重防重复入库）。
+pub fn ingest_verdicts(
+    conn: &Connection,
+    ws: &str,
+    queue_id: &str,
+    model: &str,
+    verdicts: &[LlmVerdict],
+    outbox: &mut Vec<ProjectionEvent>,
+) -> Result<LlmIngestReport> {
+    let item: Option<(String, String)> = conn
+        .query_row(
+            "SELECT state, thread_id FROM distill_queue
+              WHERE workspace_id = ?1 AND id = ?2",
+            params![ws, queue_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((state, thread_id)) = item else {
+        return Err(CogMemError::NotFound(format!("queue item {queue_id}")));
+    };
+    if state != "queued" {
+        // 并发消费（手动 process 抢先）：无操作，如实报告
+        return Ok(LlmIngestReport {
+            queue_id: queue_id.to_string(),
+            state: "skipped".into(),
+            created: 0,
+            auto_accepted: 0,
+            skipped: 0,
+            model: model.to_string(),
+            error: String::new(),
+        });
+    }
+
+    // attempts 先行落账（与 process_next 同语义：崩溃后重试计数不丢）
+    conn.execute(
+        "UPDATE distill_queue SET attempts = attempts + 1, updated_at = ?3
+          WHERE id = ?1 AND workspace_id = ?2",
+        params![queue_id, ws, now_rfc3339()],
+    )?;
+
+    let outcome = ingest_verdicts_inner(conn, ws, queue_id, model, &thread_id, verdicts, outbox);
+    let now = now_rfc3339();
+    match outcome {
+        Ok((ids, created, auto_accepted, skipped)) => {
+            conn.execute(
+                "UPDATE distill_queue
+                    SET state = 'done', last_error = '', candidate_ids_json = ?3,
+                        revision = revision + 1, updated_at = ?4
+                  WHERE id = ?1 AND workspace_id = ?2",
+                params![queue_id, ws, serde_json::to_string(&ids)?, now],
+            )?;
+            Ok(LlmIngestReport {
+                queue_id: queue_id.to_string(),
+                state: "done".into(),
+                created,
+                auto_accepted,
+                skipped,
+                model: model.to_string(),
+                error: String::new(),
+            })
+        }
+        Err(e) => {
+            conn.execute(
+                "UPDATE distill_queue
+                    SET state = 'failed', last_error = ?3, revision = revision + 1, updated_at = ?4
+                  WHERE id = ?1 AND workspace_id = ?2",
+                params![queue_id, ws, e.to_string(), now],
+            )?;
+            Ok(LlmIngestReport {
+                queue_id: queue_id.to_string(),
+                state: "failed".into(),
+                created: 0,
+                auto_accepted: 0,
+                skipped: 0,
+                model: model.to_string(),
+                error: e.to_string(),
+            })
+        }
+    }
+}
+
+fn ingest_verdicts_inner(
+    conn: &Connection,
+    ws: &str,
+    queue_id: &str,
+    model: &str,
+    thread_id: &str,
+    verdicts: &[LlmVerdict],
+    outbox: &mut Vec<ProjectionEvent>,
+) -> Result<(Vec<String>, usize, usize, usize)> {
+    let now = now_rfc3339();
+    let mut ids = Vec::new();
+    let (mut created, mut auto_accepted, mut skipped) = (0usize, 0usize, 0usize);
+    for v in verdicts {
+        // 消息回读（真相源单一口径：sha/摘录/角色都出自库内原文）
+        let msg: Option<(String, String)> = conn
+            .query_row(
+                "SELECT role, content FROM thread_messages
+                  WHERE workspace_id = ?1 AND thread_id = ?2 AND seq = ?3",
+                params![ws, thread_id, v.msg_seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((role, content)) = msg else { continue };
+        let sha = sha256_hex(content.as_bytes());
+        // 去重：同 (thread, msg, 内容) 已有候选（任意状态）→ 跳过，rejected 不复活
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT id FROM distill_candidates
+                  WHERE workspace_id = ?1 AND thread_id = ?2 AND msg_seq = ?3
+                    AND content_sha256 = ?4 LIMIT 1",
+                params![ws, thread_id, v.msg_seq, sha],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        {
+            ids.push(existing);
+            skipped += 1;
+            continue;
+        }
+        let cid = format!("dc_{}", ulid::Ulid::new());
+        conn.execute(
+            "INSERT INTO distill_candidates
+             (id, workspace_id, queue_id, thread_id, msg_seq, role, content_sha256,
+              source_text, gist, unit_type, confidence, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?12)",
+            params![
+                cid,
+                ws,
+                queue_id,
+                thread_id,
+                v.msg_seq,
+                role,
+                sha,
+                content.chars().take(SOURCE_MAX).collect::<String>(),
+                v.gist,
+                v.unit_type,
+                v.confidence,
+                now,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO distill_judgments (candidate_id, workspace_id, judge, model, reason, created_at)
+             VALUES (?1, ?2, 'llm', ?3, ?4, ?5)",
+            params![cid, ws, model, v.reason, now],
+        )?;
+        ids.push(cid.clone());
+        created += 1;
+
+        // 高置信自动入库：复用 decide 的 accept 路径（内容去重、RYOW、关联边、台账）
+        if v.confidence >= AUTO_ACCEPT_CONFIDENCE {
+            decide(
+                conn, ws, &cid, "accept",
+                &format!("auto:{cid}"), 1, outbox,
+            )?;
+            auto_accepted += 1;
+        }
+    }
+    Ok((ids, created, auto_accepted, skipped))
+}
+
+/// 再蒸馏：已消费（done）项重置回 queued（限量）。LLM 判定层重判后，
+/// 既有候选按内容去重（rejected 不复活），只有新发现落候选。
+pub fn requeue_done(conn: &Connection, ws: &str, limit: usize) -> Result<usize> {
+    let n = conn.execute(
+        "UPDATE distill_queue SET state = 'queued', last_error = '',
+                revision = revision + 1, updated_at = ?3
+          WHERE id IN (
+            SELECT id FROM distill_queue
+             WHERE workspace_id = ?1 AND state = 'done'
+             ORDER BY created_at, id LIMIT ?2
+          )",
+        params![ws, limit as i64, now_rfc3339()],
+    )?;
+    Ok(n)
+}
+
 // ──────────────────────────── 分诊候选 ────────────────────────────
 
 #[derive(Debug, Clone, Serialize)]
@@ -537,6 +799,12 @@ pub struct CandidateRow {
     pub memory_id: String,
     pub revision: i64,
     pub created_at: String,
+    /// 判定来源：llm | markers（LLM 判定候选有 distill_judgments 行）
+    pub judge: String,
+    /// LLM 判定所用 reflex 模型（markers 路径为空）
+    pub judge_model: String,
+    /// LLM 判定理由一句话（模型输出，视为不可信数据，仅呈现）
+    pub judge_reason: String,
 }
 
 /// 候选列表（读路径）：state 过滤（pending | accepted | merged | rejected | 全部）。
@@ -569,9 +837,11 @@ pub fn list_candidates(
     let mut stmt = conn.prepare(
         "SELECT c.id, c.queue_id, c.thread_id, COALESCE(t.title, ''), c.msg_seq, c.role,
                 c.source_text, c.gist, c.unit_type, c.confidence, c.state, c.memory_id,
-                c.revision, c.created_at
+                c.revision, c.created_at,
+                COALESCE(j.judge, 'markers'), COALESCE(j.model, ''), COALESCE(j.reason, '')
            FROM distill_candidates c
            LEFT JOIN threads t ON t.id = c.thread_id AND t.workspace_id = c.workspace_id
+           LEFT JOIN distill_judgments j ON j.candidate_id = c.id
           WHERE c.workspace_id = ?1 AND (?2 = '' OR c.state = ?2)
           ORDER BY c.created_at, c.id
           LIMIT 200",
@@ -593,6 +863,9 @@ pub fn list_candidates(
                 memory_id: r.get(11)?,
                 revision: r.get(12)?,
                 created_at: r.get(13)?,
+                judge: r.get(14)?,
+                judge_model: r.get(15)?,
+                judge_reason: r.get(16)?,
             })
         })?
         .filter_map(|r| r.ok())
@@ -802,7 +1075,9 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::db::{MIGRATIONS, MIGRATIONS_DISTILL, MIGRATIONS_THREADS};
+    use crate::store::db::{
+        MIGRATIONS, MIGRATIONS_DISTILL, MIGRATIONS_DISTILL_JUDGE, MIGRATIONS_THREADS,
+    };
     use crate::store::threads::{self, ImportInput, ParsedMessage};
     use std::time::Duration;
 
@@ -811,6 +1086,7 @@ mod tests {
         c.execute_batch(MIGRATIONS).unwrap();
         c.execute_batch(MIGRATIONS_THREADS).unwrap();
         c.execute_batch(MIGRATIONS_DISTILL).unwrap();
+        c.execute_batch(MIGRATIONS_DISTILL_JUDGE).unwrap();
         c
     }
 
@@ -1137,6 +1413,94 @@ mod tests {
             .unwrap();
         assert_eq!(st, "superseded");
         assert!(outbox.iter().any(|e| matches!(e, ProjectionEvent::SemanticRemove { .. })));
+    }
+
+    /// judgeable_messages 与 process_item 同过滤口径：整会话只看 user、
+    /// 过短过滤；显式单条不限角色。FIXTURE seq（1 基）：1=user 偏好、
+    /// 2=assistant、3=user 报错、4=user「好的」（过短）。
+    #[test]
+    fn judgeable_messages_filters_match_process_item() {
+        let mut c = conn();
+        let tid = import_thread(&mut c, "jm", FIXTURE);
+        let whole = judgeable_messages(&c, "ws", &tid, 0).unwrap();
+        let seqs: Vec<i64> = whole.iter().map(|(s, _, _)| *s).collect();
+        assert_eq!(seqs, vec![1, 3], "整会话：仅 user 且过滤过短");
+        let one = judgeable_messages(&c, "ws", &tid, 2).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].1, "assistant", "显式单条不限角色");
+    }
+
+    /// LLM 判定入库：高置信（≥0.9）自动入库（RYOW + 记忆落档 + 判定留痕），
+    /// 低置信留 pending 走人工裁决；done 后再 ingest → skipped；
+    /// requeue_done → queued 后重 ingest → 内容去重零新增。
+    #[test]
+    fn ingest_verdicts_auto_accepts_high_and_parks_low_confidence() {
+        let mut c = conn();
+        let tid = import_thread(&mut c, "llm-ing", FIXTURE);
+        let enq = enqueue(&c, "ws", &tid, 0).unwrap();
+
+        let verdicts = vec![
+            LlmVerdict {
+                msg_seq: 1,
+                unit_type: "preference".into(),
+                gist: "用户偏好 PDF 格式报表".into(),
+                confidence: 0.95,
+                reason: "持久格式偏好".into(),
+            },
+            LlmVerdict {
+                msg_seq: 3,
+                unit_type: "learning".into(),
+                gist: "单据创建失败需补货后再提交".into(),
+                confidence: 0.6,
+                reason: "操作性规则".into(),
+            },
+        ];
+        let mut outbox = Vec::new();
+        let rep = ingest_verdicts(&c, "ws", &enq.queue_id, "test-reflex", &verdicts, &mut outbox).unwrap();
+        assert_eq!(rep.state, "done");
+        assert_eq!(rep.created, 2);
+        assert_eq!(rep.auto_accepted, 1, "0.95 自动入库；0.6 留裁决");
+        assert_eq!(rep.model, "test-reflex");
+
+        // 高置信 → 记忆落档 + RYOW 投影事件
+        assert!(
+            outbox
+                .iter()
+                .any(|e| matches!(e, ProjectionEvent::SemanticUpsert { .. })),
+            "自动入库应推 RYOW 投影"
+        );
+        let cands = list_candidates(&c, "ws", None).unwrap();
+        assert_eq!(cands.len(), 2);
+        let auto = cands.iter().find(|x| x.confidence >= 0.9).unwrap();
+        assert_eq!(auto.state, "accepted");
+        assert!(!auto.memory_id.is_empty());
+        assert_eq!(auto.judge, "llm");
+        assert_eq!(auto.judge_model, "test-reflex");
+        assert_eq!(auto.judge_reason, "持久格式偏好");
+        let parked = cands.iter().find(|x| x.confidence < 0.9).unwrap();
+        assert_eq!(parked.state, "pending", "低置信留人工三选一");
+
+        // 词表路径候选判定来源 = markers（LEFT JOIN 缺省）
+        let st: String = c
+            .query_row("SELECT state FROM distill_queue WHERE id = ?1", params![enq.queue_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st, "done");
+
+        // done 后再 ingest → skipped（并发已消费的无操作语义）
+        let rep2 = ingest_verdicts(&c, "ws", &enq.queue_id, "test-reflex", &verdicts, &mut outbox).unwrap();
+        assert_eq!(rep2.state, "skipped");
+        assert_eq!(rep2.created, 0);
+
+        // requeue_done → 重 ingest：既有候选去重（零新增），不重复入库
+        assert_eq!(requeue_done(&c, "ws", 10).unwrap(), 1);
+        let rep3 = ingest_verdicts(&c, "ws", &enq.queue_id, "test-reflex", &verdicts, &mut outbox).unwrap();
+        assert_eq!(rep3.state, "done");
+        assert_eq!(rep3.created, 0);
+        assert_eq!(rep3.skipped, 2);
+        let units: i64 = c
+            .query_row("SELECT COUNT(*) FROM semantic_units", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(units, 1, "重蒸馏不重复入库");
     }
 
     /// 同会话裁决入库的两条记忆自动建 associate 边（图视图 unit↔unit 口径）。

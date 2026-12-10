@@ -367,6 +367,9 @@ export const zh = {
   "settings.provider.synthesis": "强模型",
   "settings.provider.embedding": "Embedding 模型（向量检索；留空 = 纯 BM25）",
   "settings.provider.embedding.placeholder": "OpenAI 兼容 /embeddings 端点的模型名",
+  "settings.provider.embedding.base": "Embedding 服务地址（可选）",
+  "settings.provider.embedding.base.placeholder":
+    "留空 = 复用 LLM 网关地址；如本地 Ollama：http://127.0.0.1:11434/v1",
   "settings.provider.bearer": "Bearer 认证（AUTH_TOKEN 型网关）",
   "settings.provider.rerank": "ContextPack LLM 重排",
   "settings.provider.save": "保存",
@@ -1168,6 +1171,9 @@ export const en: Record<MsgKey, string> = {
   "settings.provider.synthesis": "Synthesis model",
   "settings.provider.embedding": "Embedding model (vector search; empty = BM25 only)",
   "settings.provider.embedding.placeholder": "Model name on an OpenAI-compatible /embeddings endpoint",
+  "settings.provider.embedding.base": "Embedding service URL (optional)",
+  "settings.provider.embedding.base.placeholder":
+    "Empty = reuse the LLM gateway URL; e.g. local Ollama: http://127.0.0.1:11434/v1",
   "settings.provider.bearer": "Bearer auth (AUTH_TOKEN gateways)",
   "settings.provider.rerank": "ContextPack LLM rerank",
   "settings.provider.save": "Save",

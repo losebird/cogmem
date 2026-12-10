@@ -127,7 +127,7 @@
 | ~~KPI-2 一万条压测~~ | ✓ 已补做 | **万条压测通过**：10,000 合成记忆 search P95=30.2ms（客户端）/ 5ms（服务端）、today.md 读 P95=16.4ms，均达标（`scripts/stress-search.py` 可重复，--seed 固定） |
 | **rebuild 耗时（附带观察）** | ⚠ 非阻断 | 万条记忆 rebuild 约 **106s**（fts5 + hawdb 投影全量重建）——灾备重建恢复率 100%（KPI-5 达标），但耗时偏长；属一次性灾备路径、非热路径，后续可优化（不阻断上线） |
 | **P2-2 知识结晶无真实数据** | — 缺口 | crystals=0，需 3+ 独立来源印证；当前真实 home 无此数据。机制由 cargo 支撑，非功能缺失 |
-| **向量检索** | ◐ API 档已实现 | fastembed 本地档：windows-gnu 无预编译包（平台阻塞维持登记）。API embeddings 档（2026-12-10 用户拍板）：配 `embedding_model` 后检索 = BM25 ∪ 向量 RRF 融合（词面零重叠的语义相近命中可召回），未配置恒纯 BM25（铁律 8 fail-soft）；`POST /v1/embed/rebuild` 重建、diagnostics 看覆盖率。见 SPEC-PRD-AUDIT-REPORT A2 处置记录 |
+| **向量检索** | ✓ API 档已活体 | fastembed 本地档：windows-gnu 无预编译包（平台阻塞维持登记）。API embeddings 档（2026-12-10 用户拍板）：配 `embedding_model` 后检索 = BM25 ∪ 向量 RRF 融合，未配置恒纯 BM25（铁律 8 fail-soft）；`POST /v1/embed/rebuild` 重建、diagnostics 看覆盖率。**活体三证（2026-12-10 夜）**：本地 Ollama embeddinggemma-2:740m（768 维）经选项 B `embedding_base_url` 接入（strata 网关无 /embeddings 端点、anthropic 方言经显式 base 解耦）——rebuild 58/58 向量化+幂等+计量；A/B 对照：字面零重叠查询「产品订阅定价策略怎么定」向量档 20 命中（目标第 6）vs 纯 BM25 **0 命中**；chat 消费路径 mode=llm 正确引用决策。见 SPEC-PRD-AUDIT-REPORT A2 处置记录（选项 B 增量） |
 | **mac/linux 打包** | — CI-only | 本宿主仅 Windows；交叉打包由 CI 验证 |
 | **机制层用合成夹具** | ⚠ 已标注 | 实体实例/action/policy 为合成夹具（锚定真实对象、无真实记录值）。若要**全真实**验证消歧/红线，需读取真实 ERP 记录值（保密）+ 制度文档，属下一步、需你授权 |
 

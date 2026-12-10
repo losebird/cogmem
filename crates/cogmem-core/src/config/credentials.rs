@@ -40,6 +40,11 @@ pub struct Credentials {
     /// 路径关闭——检索恒为纯 BM25（铁律 8），rebuild 端点清晰拒绝。
     #[serde(default)]
     pub embedding_model: Option<String>,
+    /// Embeddings 独立 API 根（OpenAI 兼容 `{base}/embeddings`）。显式配置时
+    /// 向量档与 LLM 网关解耦（如本地 Ollama），且不受 Messages 方言门限制；
+    /// None/空 = 回落 `base_url` 并按 provider 方言解析（既有行为）。
+    #[serde(default)]
+    pub embedding_base_url: Option<String>,
 }
 
 impl Credentials {
@@ -111,6 +116,7 @@ mod tests {
             bearer_auth: false,
             label: None,
             embedding_model: None,
+            embedding_base_url: None,
         }
     }
 
@@ -118,12 +124,20 @@ mod tests {
     fn save_load_roundtrip() {
         let dir = std::env::temp_dir().join(format!("cogmem-creds-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
-        sample().save(&dir).unwrap();
+        let mut c = sample();
+        c.embedding_model = Some("embed-m".into());
+        c.embedding_base_url = Some("http://127.0.0.1:11434/v1".into());
+        c.save(&dir).unwrap();
         let loaded = Credentials::load(&dir).expect("load");
         assert_eq!(loaded.provider, "deepseek");
         assert_eq!(loaded.api_key, "sk-test-key");
         assert_eq!(loaded.reflex_model, DEFAULT_REFLEX_MODEL);
         assert!(!loaded.rerank);
+        assert_eq!(loaded.embedding_model.as_deref(), Some("embed-m"));
+        assert_eq!(
+            loaded.embedding_base_url.as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -155,7 +155,7 @@
 
 - **encoding_rs + reqwest-multipart**：SPEC §1.1 锁死选型未列的增补（用户 2026-12-10 批"依赖批"）；仅用于文档解析/解析服务适配层，不触核心真相源路径。
 - **parser-service.json 权限**：unix 0600；Windows 无等价权限面（文件仅 base_url/可选 api_key/timeout/extensions；api_key 可空、默认姿态为无 key 回环服务）。
-- **A2 fastembed**：windows-gnu 无预编译包 → 本地档维持平台阻塞。**API 档已实现（2026-12-10 用户拍板，见 A2 处置记录）**：配 embedding_model 后检索 = BM25 ∪ 向量 RRF 融合；未配置恒纯 BM25（铁律 8 fail-soft）。
+- **A2 fastembed**：windows-gnu 无预编译包 → 本地档维持平台阻塞。**API 档已实现（2026-12-10 用户拍板，见 A2 处置记录）**：配 embedding_model 后检索 = BM25 ∪ 向量 RRF 融合；未配置恒纯 BM25（铁律 8 fail-soft）。本机 strata 网关无 `/embeddings` 端点（2026-12-10 探测）→ 向量档需独立 embeddings 服务：本地 Ollama embeddinggemma-2:740m 部署中，经 `embedding_base_url` 接入（选项 B 增量，见下）。
 - **目录结构**：adapters 在仓库根 `adapters/`，非 SPEC §1.2 的 `packages/adapters`（C16，已登记）。
 
 ### 本轮验证与结论
@@ -178,3 +178,10 @@
 - **仍留**：fastembed 本地档（windows-gnu 无 ONNX 预编译，平台阻塞维持登记）；C19 面板级 Embedding 降级指示（diagnostics JSON 面已覆盖状态）。
 
 **验证**：core 新 6 测试（codec 往返/模型切换重嵌/同模型召回+正交排除/屏蔽与静音/衰减沉底/RRF 融合）+ server 新 3 E2E（mock 端点全链路：rebuild→向量独有召回→幂等→计量→覆盖率；零配置清晰拒绝；API 失败诚实+检索不受累）。core 178+24、server 全量（含 embeddings 3）全绿。
+
+**选项 B 增量（2026-12-10，用户拍板；场景 = 本地 Ollama embeddinggemma-2:740m）**：
+
+- **动因**：A2 客户端与 LLM 共用 `base_url` 且 anthropic 方言硬门（当前凭据即 anthropic → 向量档不可用）；本机 strata 网关又无 `/embeddings` 端点（探测 not found）。向量档需独立地址。
+- **实现**：凭据新增 `embedding_base_url` 可选字段（serde default，旧文件兼容）——显式配置时向量档独立指向该 OpenAI 兼容服务（与 LLM 方言解耦，Messages 方言门不再约束）；未配置回落 `base_url` + 方言规则（既有行为，存量测试原样护栏）。settings API 透传，GET 只回显在位与否（`embedding_base_url_set`，与 `base_url_set` 同口径）；设置页 ProviderPanel 新增字段（zh/en 727 键完整）。
+- **验证**：embeddings 新 E2E（anthropic + 显式 base → rebuild 走通；缺 base → 方言门清晰拒绝）+ p9 透传/回显测试。core 178+24、server 全量（embeddings 4 / p9 7）全绿；tsc 干净；bundle 重焊 index-Di52YSY7.js。
+- **活体验证（2026-12-10 夜，三证收口）**：本地 Ollama v0.40.19 部署 embeddinggemma-2:740m（1.3GB，768 维，RTX 5060 Ti 16GB 与 strata 网关共存）；凭据配 `embedding_base_url=http://127.0.0.1:11434/v1` + `embedding_model=embeddinggemma-2:740m` → `POST /v1/embed/rebuild` **58/58 活跃单元向量化**（3231 tokens 计量入当日；再跑 embedded=0 幂等）；diagnostics embeddings 节在位。**A/B 活体对照**：查询「产品订阅定价策略怎么定」（与目标记忆「取消AI用量收费的商业模式设计」字面零字符重叠）——向量档 20 命中（目标第 6），临时摘除 embedding_model 的纯 BM25 对照 **0 命中**（词面检索的盲区正是向量层增量价值）；chat 消费路径 mode=llm 不降级、20 引用、答案正确引用决策。

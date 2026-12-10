@@ -3,9 +3,14 @@
 //! 分层：core 只做存储与融合（`cogmem_core::embed::embedder`），网络调用
 //! 全部聚合在本模块——core 零新增依赖。
 //!
-//! 铁律 8 fail-soft：无凭据 / 未配 embedding_model / anthropic 方言 / 网络
+//! 铁律 8 fail-soft：无凭据 / 未配 embedding_model / 方言不支持 / 网络
 //! 失败 → 一律回落纯 BM25，主路径绝不阻塞。查询路径 5s 超时静默降级
 //! （热路径不为向量档等待）；rebuild 路径如实报错（治理动作要看得见）。
+//!
+//! 地址解析（2026-12-10 选项 B）：`embedding_base_url` 显式配置时向量档
+//! 独立指向该 OpenAI 兼容服务（如本地 Ollama），与 LLM 方言解耦；未配置
+//! 时回落 `base_url` 并按 provider 方言解析（anthropic Messages 方言无
+//! embeddings 端点 = 不可用）。
 
 use std::time::Duration;
 
@@ -40,21 +45,29 @@ pub struct EmbeddingClient {
 }
 
 impl EmbeddingClient {
-    /// 从凭据构造（rebuild 超时档）；None = 不可用（anthropic 方言 /
-    /// 未配 embedding_model / base_url 缺失）——调用方回落纯 BM25。
+    /// 从凭据构造（rebuild 超时档）；None = 不可用（未配 embedding_model /
+    /// 地址无法解析）——调用方回落纯 BM25。
     pub fn from_credentials(c: &Credentials) -> Option<Self> {
         Self::with_timeout(c, REBUILD_TIMEOUT)
     }
 
     pub fn with_timeout(c: &Credentials, timeout: Duration) -> Option<Self> {
-        if c.provider == "anthropic" {
-            return None; // Messages 方言无 embeddings 端点
-        }
         let model = c.embedding_model.as_deref()?.trim().to_string();
         if model.is_empty() {
             return None;
         }
-        let base = resolve_base(c)?;
+        // 地址解析：embedding_base_url 显式配置时向量档独立指向该服务
+        // （OpenAI 兼容契约，与 LLM 方言解耦——Messages 方言门只约束复用
+        // LLM base 的路径）；未配置回落 base_url + provider 方言规则。
+        let base = match explicit_embedding_base(c) {
+            Some(b) => b,
+            None => {
+                if c.provider == "anthropic" {
+                    return None; // Messages 方言无 embeddings 端点
+                }
+                resolve_base(c)?
+            }
+        };
         Some(Self {
             base,
             api_key: c.api_key.clone(),
@@ -140,8 +153,19 @@ impl EmbeddingClient {
     }
 }
 
-/// base_url 解析：custom 必须显式配置（凭据 validated() 已保证）；deepseek
-/// 尊重用户覆盖、否则官方根；其余方言无 embeddings 支持面。
+/// 显式 embedding_base_url（去空白；空白 = 未配置，回落 base_url 路径）。
+/// 配置即视为 OpenAI 兼容服务根，不论 LLM 方言。
+fn explicit_embedding_base(c: &Credentials) -> Option<String> {
+    c.embedding_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+}
+
+/// base_url 解析（embedding_base_url 未配置时的回落路径）：custom 必须
+/// 显式配置（凭据 validated() 已保证）；deepseek 尊重用户覆盖、否则官方根；
+/// 其余方言无 embeddings 支持面。
 fn resolve_base(c: &Credentials) -> Option<String> {
     let explicit = c
         .base_url
@@ -217,7 +241,7 @@ pub async fn embed_rebuild(
         Some(c) => c,
         None => {
             return err_msg(
-                "embeddings unavailable: provider must be OpenAI-compatible (custom/deepseek) and embedding_model must be set",
+                "embeddings unavailable: embedding_model must be set, and the address must resolve (OpenAI-compatible provider custom/deepseek with base_url, or an explicit embedding_base_url)",
             )
         }
     };

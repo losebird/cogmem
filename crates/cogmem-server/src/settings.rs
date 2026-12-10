@@ -142,6 +142,15 @@ async fn get_llm_settings(State(state): State<AppState>) -> Response {
             "bearer_auth": c.bearer_auth,
             "rerank": c.rerank,
             "embedding_model": c.embedding_model,
+            // 与 base_url_set 同口径：URL 只回显在位与否（不回显值）
+            "embedding_base_url_set": c
+                .embedding_base_url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .count()
+                > 0,
         }),
         None => json!({ "configured": false }),
     })
@@ -167,6 +176,10 @@ struct LlmBody {
     /// Embedding 模型名（A2 API embeddings 档；空 = 向量路径关闭，检索纯 BM25）
     #[serde(default)]
     embedding_model: Option<String>,
+    /// Embeddings 独立 API 根（向量档与 LLM 网关解耦，如本地 Ollama；
+    /// 空 = 回落 base_url 按 provider 方言解析）
+    #[serde(default)]
+    embedding_base_url: Option<String>,
 }
 
 impl LlmBody {
@@ -187,6 +200,7 @@ impl LlmBody {
             bearer_auth: self.bearer_auth,
             label: self.label.clone(),
             embedding_model: self.embedding_model.clone(),
+            embedding_base_url: self.embedding_base_url.clone(),
         };
         c.validated()?;
         // 离线构造复验（provider 方言支持面）

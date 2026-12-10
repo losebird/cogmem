@@ -498,3 +498,45 @@ async fn onboarding_and_diagnostics() {
     assert_eq!(v["credentials_configured"].as_bool().unwrap(), false);
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+/// 选项 B（2026-12-10）：embedding_base_url 透传落盘 + GET 只回显在位与否
+/// （与 base_url_set 同口径，不回显 URL 值）。
+#[tokio::test]
+async fn settings_llm_embedding_base_url_roundtrip() {
+    let env = test_env();
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token().to_string();
+
+    let r = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/settings/llm",
+            Some(admin.as_str()),
+            json!({"provider": "anthropic", "api_key": "sk-x",
+                   "embedding_model": "embed-m",
+                   "embedding_base_url": "http://127.0.0.1:11434/v1"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.dir.join("credentials.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        file["embedding_base_url"].as_str().unwrap(),
+        "http://127.0.0.1:11434/v1"
+    );
+
+    let r = app
+        .oneshot(req("GET", "/v1/settings/llm", Some(admin.as_str())))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["embedding_base_url_set"].as_bool().unwrap(), true);
+    assert!(
+        !v.to_string().contains("11434"),
+        "URL 值不回显（与 base_url_set 同口径）: {v}"
+    );
+    std::fs::remove_dir_all(&env.dir).ok();
+}

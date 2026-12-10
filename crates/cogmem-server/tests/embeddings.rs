@@ -327,6 +327,92 @@ async fn zero_config_clear_rejection_and_bm25_normal() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// 选项 B（2026-12-10）：embedding_base_url 让向量档与 LLM 方言解耦——
+/// anthropic provider + 显式 embedding_base_url → rebuild 指向独立服务
+/// （本地 Ollama 场景）可用；缺 embedding_base_url 时 Messages 方言门
+/// 仍生效（清晰拒绝）。
+#[tokio::test]
+async fn anthropic_provider_with_explicit_embedding_base_url() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let app = router(env.state.clone());
+    let mock = spawn_mock_embeddings(0);
+    {
+        let conn = env.state.engine.read_conn().unwrap();
+        seed_unit(&conn, "su_alpha", "alpha content alphacontent");
+    }
+
+    // anthropic + embedding_model 但无 embedding_base_url：方言门 → 清晰拒绝
+    let creds = json!({
+        "provider": "anthropic",
+        "api_key": "sk-ant-test",
+        "reflex_model": "m-reflex",
+        "synthesis_model": "m-synthesis",
+        "embedding_model": "test-embed"
+    });
+    std::fs::write(env.dir.join("credentials.json"), creds.to_string()).unwrap();
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/embed/rebuild",
+            Some(admin.as_str()),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let v = body_json(r).await;
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("embeddings unavailable"),
+        "{v}"
+    );
+
+    // 显式 embedding_base_url：向量档独立指向该地址（Ollama 形态，带 /v1 后缀），
+    // 不受 anthropic 方言门约束——rebuild 走通
+    let creds = json!({
+        "provider": "anthropic",
+        "api_key": "sk-ant-test",
+        "reflex_model": "m-reflex",
+        "synthesis_model": "m-synthesis",
+        "embedding_model": "test-embed",
+        "embedding_base_url": format!("{mock}/v1")
+    });
+    std::fs::write(env.dir.join("credentials.json"), creds.to_string()).unwrap();
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/embed/rebuild",
+            Some(admin.as_str()),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["embedded"], 1, "{v}");
+    assert_eq!(v["coverage"]["vectorized"], 1);
+
+    // 查询路径同走 with_timeout 同一构造口径：检索不受累（铁律 8 冒烟）
+    let r = app
+        .oneshot(req(
+            "GET",
+            "/v1/search?q=alphacontent",
+            Some(admin.as_str()),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert!(v["hits"].as_array().is_some(), "{v}");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 #[tokio::test]
 async fn mock_failure_is_honest_and_search_stays_up() {
     let env = test_env();

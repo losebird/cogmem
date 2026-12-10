@@ -830,19 +830,35 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
         // 桥接感知检索：显式 memory_bridges 的跨区命中带 via_bridge 归因
         let mut hits = cogmem_core::store::bridges::search_bridged(&conn, &ws, &query_c, limit)?;
         if deep {
-            // 召回扩展（确定性、零 LLM）：标签子串或 gist 子串命中补入
+            // 召回扩展（确定性、零 LLM）：标签子串或 gist 子串命中补入。
+            // 文档屏蔽与 backup::search 同口径（宽容过滤：仅注册行明示
+            // 屏蔽才拦）——否则被废止/过期文档的块会从这条 LIKE 补召回绕过。
             let mut stmt = conn.prepare(
                 "SELECT id, substr(gist, 1, 200), trust_tier, lifecycle_state
                    FROM semantic_units
                   WHERE workspace_id = ?1
                     AND lifecycle_state IN ('active','draft') AND muted = 0
                     AND (labels_json LIKE '%' || ?2 || '%' OR gist LIKE '%' || ?2 || '%')
+                    AND (COALESCE(json_extract(metadata_json, '$.document_id'), '') = ''
+                         OR NOT EXISTS (
+                              SELECT 1 FROM ingested_documents d
+                               WHERE d.id = json_extract(metadata_json, '$.document_id')
+                                 AND (d.status <> 'active'
+                                      OR (d.effective_from IS NOT NULL AND d.effective_from > ?4)
+                                      OR (d.effective_to IS NOT NULL AND d.effective_to <= ?4))))
                   LIMIT ?3",
             )?;
             let seen: std::collections::HashSet<String> =
                 hits.iter().map(|h| h.ref_id.clone()).collect();
             let extra: Vec<cogmem_core::store::backup::SearchHit> = stmt
-                .query_map(rusqlite::params![ws, query_c, (limit.unwrap_or(20) * 2) as i64], |r| {
+                .query_map(
+                    rusqlite::params![
+                        ws,
+                        query_c,
+                        (limit.unwrap_or(20) * 2) as i64,
+                        cogmem_core::store::actor::now_rfc3339()
+                    ],
+                    |r| {
                     Ok(cogmem_core::store::backup::SearchHit {
                         kind: "semantic",
                         ref_id: r.get::<_, String>(0)?,
@@ -1389,6 +1405,34 @@ async fn list_documents(State(state): State<AppState>, Query(q): Query<Documents
     }
 }
 
+/// 生效期日期边界归一：RFC3339（任意时区偏移）→ UTC 毫秒 Z；纯日期
+/// YYYY-MM-DD → 当日 00:00:00.000Z（UI 日期控件产出纯日期；effective_to
+/// 同为「自该时刻起屏蔽」的排他口径，与检索过滤 `effective_to <= now` 一致）。
+/// 空/空白 = 未指定。不可解析 → 400（拒收，而非存下会让屏蔽语义悄悄失真的值）。
+fn normalize_effective_date(
+    v: Option<String>,
+    field: &str,
+) -> Result<Option<String>, CogMemError> {
+    let Some(s) = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&s) {
+        return Ok(Some(
+            dt.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d") {
+        let dt = d.and_hms_opt(0, 0, 0).expect("midnight is valid").and_utc();
+        return Ok(Some(
+            dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ));
+    }
+    Err(CogMemError::Invalid(format!(
+        "{field} must be RFC3339 or YYYY-MM-DD: {s}"
+    )))
+}
+
 #[derive(Deserialize)]
 struct IngestBody {
     #[serde(default)]
@@ -1422,6 +1466,15 @@ async fn ingest_document(
         effective_to,
         supersedes,
     } = body;
+    // 生效期日期在边界归一（检索屏蔽是字典序比较，混时区偏移会破坏序）
+    let effective_from = match normalize_effective_date(effective_from, "effective_from") {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let effective_to = match normalize_effective_date(effective_to, "effective_to") {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
     let ws = workspace_id.unwrap_or_else(|| state.default_workspace());
     let ext = filename
         .rsplit_once('.')

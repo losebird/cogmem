@@ -256,7 +256,23 @@ const EXPORT_TABLES: &[&str] = &[
     // A5 文档治理注册表：不进导出包则换机恢复后 chunk 的 document_id
     // 指向不存在的行，检索屏蔽口径会失去依据（宽容过滤兜底，但恢复应完整）
     "ingested_documents",
+    // 二轮复审补齐：其余按 workspace 的用户数据表（001/004/005/008 迁移，
+    // 均带 workspace_id 列、无 FK/BLOB——通用导出/恢复路径安全）
+    "spaces",
+    "eval_runs",
+    "batch_runs",
+    "tool_chain_runs",
+    "graph_node_stats",
+    "wiki_topics",
+    "distill_judgments",
 ];
+
+/// 刻意不导出的表（复审登记，防"清单遗漏"误判）：
+/// - `access_tokens`：token_hash 属凭据类（铁律 8 精神——导出包会离机，
+///   令牌绝不随包走）；换机恢复后由 tokens.json 重新签发。
+/// - `memory_bridges`：无 workspace_id 列（只有 source/target_workspace_id），
+///   通用导出路径按 workspace_id 过滤的口径套不上；属少量桥接配置，
+///   换机后按需重建。
 
 pub fn export_table_names(include_traces: bool) -> Vec<String> {
     let mut v: Vec<String> = EXPORT_TABLES.iter().map(|s| s.to_string()).collect();
@@ -694,7 +710,8 @@ mod tests {
     #[test]
     fn export_restore_roundtrip_includes_threads_distill_chat() {
         use crate::store::db::{
-            MIGRATIONS, MIGRATIONS_CHAT, MIGRATIONS_DISTILL, MIGRATIONS_DOCS, MIGRATIONS_THREADS,
+            MIGRATIONS, MIGRATIONS_CHAT, MIGRATIONS_DISTILL, MIGRATIONS_DISTILL_JUDGE,
+            MIGRATIONS_DOCS, MIGRATIONS_GRAPH, MIGRATIONS_THREADS, MIGRATIONS_WIKI,
         };
 
         fn migrated() -> Connection {
@@ -703,8 +720,13 @@ mod tests {
             c.execute_batch(MIGRATIONS_THREADS).unwrap();
             c.execute_batch(MIGRATIONS_DISTILL).unwrap();
             c.execute_batch(MIGRATIONS_CHAT).unwrap();
-            // ingested_documents 在导出表清单内（A5），夹具必须建表
+            // 导出清单内所有表都必须建（PRAGMA 空列会让导出 SQL 直接报错）：
+            // ingested_documents（A5）、graph_node_stats（004）、wiki_topics（005）、
+            // distill_judgments（008）
             c.execute_batch(MIGRATIONS_DOCS).unwrap();
+            c.execute_batch(MIGRATIONS_GRAPH).unwrap();
+            c.execute_batch(MIGRATIONS_WIKI).unwrap();
+            c.execute_batch(MIGRATIONS_DISTILL_JUDGE).unwrap();
             c
         }
 
@@ -832,9 +854,41 @@ mod markdown_tests {
     /// 指向不存在的行，文档治理口径失效。
     #[test]
     fn export_tables_include_document_registry() {
-        assert!(export_table_names(false)
-            .iter()
-            .any(|t| t == "ingested_documents"));
+        // 全量清单断言（25 表）：新增用户数据表必须入册，防止导出面回退。
+        // access_tokens（凭据）与 memory_bridges（无 workspace_id 列）刻意排除。
+        let names = export_table_names(false);
+        for t in [
+            "semantic_units",
+            "cognitive_edges",
+            "procedural_skills",
+            "working_memory",
+            "world_objects",
+            "world_links",
+            "canonical_entities",
+            "entity_xref",
+            "world_actions",
+            "world_policies",
+            "world_proposals",
+            "pending_interventions",
+            "threads",
+            "thread_messages",
+            "distill_queue",
+            "distill_candidates",
+            "chat_sessions",
+            "ingested_documents",
+            "spaces",
+            "eval_runs",
+            "batch_runs",
+            "tool_chain_runs",
+            "graph_node_stats",
+            "wiki_topics",
+            "distill_judgments",
+        ] {
+            assert!(names.iter().any(|n| n == t), "export list must include {t}");
+        }
+        assert_eq!(names.len(), 25, "export list size regression: {names:?}");
+        assert!(!names.iter().any(|n| n == "access_tokens"));
+        assert!(!names.iter().any(|n| n == "memory_bridges"));
     }
 
     #[test]

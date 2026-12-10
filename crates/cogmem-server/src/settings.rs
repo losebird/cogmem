@@ -512,11 +512,20 @@ async fn put_parser_service(
     if b.base_url.trim().is_empty() {
         return err(CogMemError::Invalid("base_url required".into()));
     }
+    let provider = b.provider.unwrap_or_else(|| "docling".into());
+    // 仅支持 docling：收下其它 provider 名会让消费侧（load 的
+    // provider=="docling" 判定）静默不生效，UI「已保存」与行为背离
+    if provider != "docling" {
+        return err(CogMemError::Invalid(format!(
+            "unsupported parser provider: {provider} (only docling)"
+        )));
+    }
     let cfg = ParserServiceConfig {
-        provider: b.provider.unwrap_or_else(|| "docling".into()),
+        provider,
         base_url: b.base_url.trim().to_string(),
         api_key: b.api_key.filter(|k| !k.trim().is_empty()),
-        timeout_secs: b.timeout_secs.unwrap_or(300),
+        // 钳制 1..3600：0 → 摄取即刻超时；巨值 → 摄取请求悬挂过久
+        timeout_secs: b.timeout_secs.unwrap_or(300).clamp(1, 3600),
         extensions: b.extensions.unwrap_or_else(|| vec!["pdf".into()]),
     };
     match cfg.save(state.engine.home()) {

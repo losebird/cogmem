@@ -67,6 +67,17 @@ async fn hit_count(app: &axum::Router, admin: &str, q: &str) -> usize {
     v["hits"].as_array().map(|a| a.len()).unwrap_or(0)
 }
 
+async fn hit_count_deep(app: &axum::Router, admin: &str, q: &str) -> usize {
+    let resp = app
+        .clone()
+        .oneshot(req("GET", &format!("/v1/search?q={q}&mode=deep"), Some(admin), None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    v["hits"].as_array().map(|a| a.len()).unwrap_or(0)
+}
+
 #[tokio::test]
 async fn supersede_and_effective_window_via_api() {
     let env = test_env();
@@ -232,5 +243,185 @@ async fn parser_service_settings_routes() {
     )
     .await;
     assert_eq!(v["configured"], false);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// deep 补召回与 backup::search 同口径屏蔽：被废止文档的块不得从
+/// LIKE 补召回路径绕过屏蔽（二轮复审·接口 N1）。
+#[tokio::test]
+async fn deep_recall_blocks_superseded_document() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    app.clone()
+        .oneshot(ingest_req(
+            admin,
+            "alpha-deep.md",
+            "# Alpha Deep\n\nalpha deep content\n",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        hit_count_deep(&app, admin, "alpha-deep").await,
+        1,
+        "sanity: visible before supersede"
+    );
+
+    app.clone()
+        .oneshot(ingest_req(
+            admin,
+            "beta-deep.md",
+            "# Beta Deep\n\nbeta deep content\n",
+            json!({"supersedes": "alpha-deep.md"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        hit_count_deep(&app, admin, "alpha-deep").await,
+        0,
+        "deep LIKE supplementary recall must honor document blocking"
+    );
+    assert_eq!(hit_count_deep(&app, admin, "beta-deep").await, 1);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// 生效期日期边界归一（二轮复审·接口 N2/铁律 N3）：RFC3339 偏移 →
+/// UTC 毫秒 Z（屏蔽是字典序比较，混偏移会破坏序）；纯日期（UI 日期控件
+/// 产出）→ 当日 00:00Z；不可解析 → 400 拒收。
+#[tokio::test]
+async fn effective_date_normalization_via_api() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    // 偏移时区 → 归一 UTC：2030-06-01T07:00+08:00 = 2030-05-31T23:00Z（未来 → 屏蔽）
+    let r = app
+        .clone()
+        .oneshot(ingest_req(
+            admin,
+            "tz.md",
+            "# Tz\n\ntz keyword tzkey\n",
+            json!({"effective_from": "2030-06-01T07:00:00+08:00"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hit_count(&app, admin, "tzkey").await, 0);
+
+    // 纯日期（过去）→ 当日 00:00Z → 过期屏蔽
+    let r = app
+        .clone()
+        .oneshot(ingest_req(
+            admin,
+            "dateonly.md",
+            "# Do\n\ndo keyword dokey\n",
+            json!({"effective_to": "2024-06-01"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(hit_count(&app, admin, "dokey").await, 0);
+
+    // 不可解析 → 400（拒收而非存下失真值）
+    let r = app
+        .clone()
+        .oneshot(ingest_req(
+            admin,
+            "bad.md",
+            "# Bad\n\nbad keyword badkey\n",
+            json!({"effective_from": "not-a-date"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // 归一值回显核对
+    let v = body_json(
+        app.oneshot(req("GET", "/v1/ingest/documents", Some(admin), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let docs = v["documents"].as_array().cloned().unwrap_or_default();
+    let field = |f: &str, k: &str| {
+        docs.iter()
+            .find(|d| d["filename"] == f)
+            .map(|d| d[k].as_str().unwrap_or("?").to_string())
+            .unwrap_or_else(|| "?".into())
+    };
+    assert_eq!(field("tz.md", "effective_from"), "2030-05-31T23:00:00.000Z");
+    assert_eq!(field("dateonly.md", "effective_to"), "2024-06-01T00:00:00.000Z");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// parser-service PUT 边界校验（二轮复审·接口 N3）：provider 白名单拒绝、
+/// timeout 钳制——否则消费侧 load 的 provider=="docling" 判定会静默禁用，
+/// UI「已保存」与实际行为背离。
+#[tokio::test]
+async fn parser_service_put_validation() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    // provider 非 docling → 400
+    let r = app
+        .clone()
+        .oneshot(req(
+            "PUT",
+            "/v1/settings/parser-service",
+            Some(admin),
+            Some(json!({"provider": "mineru", "base_url": "http://127.0.0.1:5001"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let v = body_json(r).await;
+    assert!(
+        v.to_string().contains("unsupported parser provider"),
+        "{v}"
+    );
+
+    // timeout 超界 → 钳制上界
+    let r = app
+        .clone()
+        .oneshot(req(
+            "PUT",
+            "/v1/settings/parser-service",
+            Some(admin),
+            Some(json!({"base_url": "http://127.0.0.1:5001", "timeout_secs": 999999})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(
+        app.clone()
+            .oneshot(req("GET", "/v1/settings/parser-service", Some(admin), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v["timeout_secs"], 3600);
+
+    // timeout 0 → 钳制下界
+    let r = app
+        .clone()
+        .oneshot(req(
+            "PUT",
+            "/v1/settings/parser-service",
+            Some(admin),
+            Some(json!({"base_url": "http://127.0.0.1:5001", "timeout_secs": 0})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(
+        app.oneshot(req("GET", "/v1/settings/parser-service", Some(admin), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v["timeout_secs"], 1);
     std::fs::remove_dir_all(&env.dir).ok();
 }

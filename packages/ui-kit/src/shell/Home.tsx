@@ -1,6 +1,7 @@
-import { useEffect, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useState, type ReactElement } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
+import { eventTypeLabel, unitTypeLabel } from "../i18n/tokens";
 import type { ViewId } from "./nav";
 import { Icon } from "./icons";
 import { Btn, Card, NotificationStrip, StatTile, TabRow } from "./ui";
@@ -37,6 +38,70 @@ function previewOf(s: string, max = 72): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+/** 三 tab 分页尺寸。 */
+const TAB_PAGE = 20;
+
+/** 阅读列条目卡（feed 与三 tab 共用）：徽章+时间固定一行；正文绝不溢出
+   （anywhere + 钳制）；机器形态内容收进「原始内容」折叠披露。 */
+function ItemCard({ f, onOpen }: { f: any; onOpen?: () => void }) {
+  const { t } = useI18n();
+  const title: string = String(f.title ?? "");
+  const machine = isMachineShaped(title);
+  const badge =
+    f.kind === "memory"
+      ? unitTypeLabel(t, String(f.unit_type ?? "fact"))
+      : f.event_type
+        ? eventTypeLabel(t, String(f.event_type))
+        : t("home.feed.event");
+  return (
+    <div
+      onClick={onOpen}
+      className={
+        "rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm" +
+        (onOpen ? " cursor-pointer" : "")
+      }
+    >
+      <div className="flex items-center gap-2">
+        <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs text-[var(--accent-fg)]">
+          {badge}
+        </span>
+        {f.kind === "memory" && f.trust_tier === "untrusted_corpus" && (
+          <span className="shrink-0 rounded border border-[var(--border)] px-1.5 py-0.5 text-xs text-[var(--muted)]">
+            {t("home.badge.untrusted")}
+          </span>
+        )}
+        {f.kind !== "memory" && String(f.caller_id ?? "") !== "" && (
+          <span className="shrink-0 text-xs text-[var(--muted)]">
+            {String(f.caller_id)}
+          </span>
+        )}
+        <span className="ml-auto shrink-0 text-xs text-[var(--muted)]">
+          {String(f.at ?? "").slice(0, 10)}
+        </span>
+      </div>
+      {machine ? (
+        <details className="group mt-1.5">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs text-[var(--muted)] [&::-webkit-details-marker]:hidden">
+            <span className="shrink-0 group-open:hidden">▸</span>
+            <span className="hidden shrink-0 group-open:inline">▾</span>
+            <span className="shrink-0 rounded border border-[var(--border)] px-1.5 py-px">
+              {t("home.feed.raw")}
+            </span>
+            <span className="min-w-0 truncate">{previewOf(title)}</span>
+          </summary>
+          <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2 font-mono text-xs leading-5 text-[var(--fg)]/90">
+            {title}
+          </pre>
+        </details>
+      ) : (
+        <p className="mt-1 line-clamp-4 [overflow-wrap:anywhere] text-[var(--fg)]/90">
+          {title}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** 首页（P1b 对齐参考结构）：大标题 → 统计磁贴+活动日历 → 通知行 →
    时间线 tab+搜索 → 底部提问条（P7 起启用，跳转对话助手）。 */
 export function Home({
@@ -62,6 +127,74 @@ export function Home({
   const [noteText, setNoteText] = useState("");
   const [strip, setStrip] = useState<{ tone: "neutral" | "danger"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  // 三 tab 数据接线：all → /v1/timeline；memories → /v1/memories（既有治理面
+  // 同口径 active）；activity → /v1/traces。游标分页（memories 走 offset+total）。
+  const [items, setItems] = useState<any[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [offset, setOffset] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [listBusy, setListBusy] = useState(false);
+  const [listErr, setListErr] = useState("");
+
+  const loadTab = useCallback(
+    (tabId: string, before: string | null, off: number, append: boolean) => {
+      setListBusy(true);
+      setListErr("");
+      const ws = encodeURIComponent(getWs());
+      const cur = before ? `&before=${encodeURIComponent(before)}` : "";
+      const url =
+        tabId === "memories"
+          ? `/v1/memories?workspace_id=${ws}&state=active&sort=newest&limit=${TAB_PAGE}&offset=${off}`
+          : tabId === "all"
+            ? `/v1/timeline?workspace_id=${ws}&limit=${TAB_PAGE}${cur}`
+            : `/v1/traces?workspace_id=${ws}&limit=${TAB_PAGE}${cur}`;
+      api
+        .get(url)
+        .then((v: any) => {
+          const raw = Array.isArray(v?.items) ? v.items : [];
+          // /v1/memories 的行形状（gist/created_at）映射到阅读列条目卡
+          const got =
+            tabId === "memories"
+              ? raw.map((i: any) => ({
+                  kind: "memory",
+                  id: i.id,
+                  unit_type: i.unit_type,
+                  title: i.gist,
+                  at: i.created_at,
+                  trust_tier: i.trust_tier,
+                }))
+              : raw;
+          if (tabId === "memories") {
+            const total = v?.total ?? 0;
+            setOffset(off);
+            setHasMore(off + got.length < total);
+          } else {
+            setCursor(v?.next_before ?? null);
+            setHasMore(!!v?.has_more);
+          }
+          setItems((prev) => (append ? [...prev, ...got] : got));
+        })
+        .catch((e: any) => {
+          setListErr(String(e.message ?? e));
+          if (!append) setItems([]);
+        })
+        .finally(() => setListBusy(false));
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setItems([]);
+    setCursor(null);
+    setOffset(0);
+    setHasMore(false);
+    loadTab(tab, null, 0, false);
+  }, [tab, loadTab]);
+
+  const loadMore = () => {
+    if (tab === "memories") loadTab(tab, null, offset + TAB_PAGE, true);
+    else if (cursor) loadTab(tab, cursor, 0, true);
+  };
 
   const submitNote = () => {
     setBusy(true);
@@ -324,47 +457,15 @@ export function Home({
                 <p className="text-sm text-[var(--muted)]">{t("home.feed.empty")}</p>
               </Card>
             )}
-            {extras.feed.map((f: any, idx: number) => {
-              // ISSUE 4：徽章+时间固定一行；正文绝不溢出（anywhere + 钳制）；
-              // 机器形态内容收进「原始内容」折叠披露，人话 gist 正常呈现。
-              const title: string = String(f.title ?? "");
-              const machine = isMachineShaped(title);
-              return (
-                <div
-                  key={`${f.id}-${idx}`}
-                  onClick={() => onNavigate(f.kind === "memory" ? "memories" : "threads")}
-                  className="cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs text-[var(--accent-fg)]">
-                      {f.kind === "memory" ? t("home.feed.memory") : t("home.feed.event")}
-                    </span>
-                    <span className="ml-auto shrink-0 text-xs text-[var(--muted)]">
-                      {f.at?.slice(0, 10)}
-                    </span>
-                  </div>
-                  {machine ? (
-                    <details className="group mt-1.5">
-                      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs text-[var(--muted)] [&::-webkit-details-marker]:hidden">
-                        <span className="shrink-0 group-open:hidden">▸</span>
-                        <span className="hidden shrink-0 group-open:inline">▾</span>
-                        <span className="shrink-0 rounded border border-[var(--border)] px-1 py-px">
-                          {t("home.feed.raw")}
-                        </span>
-                        <span className="min-w-0 truncate">{previewOf(title)}</span>
-                      </summary>
-                      <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2 font-mono text-xs leading-5 text-[var(--fg)]/90">
-                        {title}
-                      </pre>
-                    </details>
-                  ) : (
-                    <p className="mt-1 line-clamp-4 [overflow-wrap:anywhere] text-[var(--fg)]/90">
-                      {title}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
+            {/* ISSUE 4 呈现规则收进 ItemCard（与三 tab 列表共用）：徽章+时间
+                固定一行；正文绝不溢出；机器形态内容折叠进「原始内容」披露。 */}
+            {extras.feed.map((f: any, idx: number) => (
+              <ItemCard
+                key={`${f.id}-${idx}`}
+                f={f}
+                onOpen={() => onNavigate(f.kind === "memory" ? "memories" : "threads")}
+              />
+            ))}
           </div>
         </div>
       )}
@@ -390,9 +491,36 @@ export function Home({
             {t("home.search")}
           </button>
         </div>
-        <Card className="mt-3">
-          <p className="text-sm text-[var(--muted)]">{timelineEmpty}</p>
-        </Card>
+        {listErr ? (
+          <Card className="mt-3">
+            <p className="text-sm text-[var(--danger-fg)]">
+              {`${t("home.omni.fail")}: ${listErr}`}
+            </p>
+          </Card>
+        ) : items.length === 0 ? (
+          <Card className="mt-3">
+            <p className="text-sm text-[var(--muted)]">
+              {listBusy ? "…" : timelineEmpty}
+            </p>
+          </Card>
+        ) : (
+          <div className="mt-3 flex flex-col gap-2">
+            {items.map((f, idx) => (
+              <ItemCard
+                key={`${f.id}-${idx}`}
+                f={f}
+                onOpen={f.kind === "memory" ? () => onNavigate("memories") : undefined}
+              />
+            ))}
+            {hasMore && (
+              <div className="flex justify-center py-1">
+                <Btn variant="secondary" disabled={listBusy} onClick={loadMore}>
+                  {t("home.timeline.loadmore")}
+                </Btn>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 底部提问条：P7 对话面落地前为禁用态，标注如实 */}

@@ -102,5 +102,15 @@
 | A4 Markdown 导出 | **已实现**：`GET /v1/export?format=markdown`（admin 档，无需口令）——`okf::render_markdown` 渲染与加密导出同一份 manifest：working_memory 原文 fenced 分节、semantic_units 列表条目（类型/生命周期/信任档/gist/labels/origin）、其余表通用 Markdown 表格（管道符转义、160 字符截断）。UI「导出（Markdown）」按钮（SkillWorldPanel 运维区） | core `markdown_tests::render_markdown_shapes`；server `export_markdown_via_api`；活体实测 200 / text/markdown / 1.4MB 全 section 在位 |
 | C18 消歧合并动作 | **复判为虚缺，无需代码**（见 C 节修订）：合并裁决入口已在批审中心 | proposal.rs:128/:723、DigestReviewPanel.tsx:287-315 |
 | C17 rule_fields diff 门控 | **缓修（依赖决策）**：diff 数据源在宿主确认抽屉（fde-x-desktop 本体即 A6 阻塞项），组件侧 props 契约未定，现在实现属推测性代码 | ActionAdvicesBanner.tsx:9-10 设计注释 |
-| A5 文档级生效期 | **缓修（依赖决策）**：需新表/迁移与设置 UI 的数据模型决策 | 本报告 E 节 |
-| A3 PDF / 多模态导入 | **决策已落（用户批：Docling 先行 + 依赖批），实现完毕**：① 可选外部解析服务适配器 `parser-service.json`（Docling `POST /v1/convert/file` → `document.md_content`，契约对照上游源码核实），pdf 转 Markdown 回灌标准管道，未配置=清晰拒绝、失败=如实报错；② VLM 图片通道：png/jpg/jpeg/webp/gif → `LlmRouter::transcribe_image`（rig-core 多模态）→ 转录 Markdown 落档；③ 配套 Part 1 纯 Rust 增强（GBK 解码/csv/pptx/docx 表格行/全文落库可搜）独立提交 `6d2eb3b`。**留尾**：Docling 服务本体未部署（本机无 docling-serve），PDF 活体 E2E 待服务上线后补验；parser-service 配置暂无 UI 面（文件配置） | commit `c12e09c` + VLM 提交；活体：隔离 home 真网关 png→vlm→RYOW 命中 |
+| A5 文档级生效期 | **已实现（2026-12-10 用户拍板"剩下的都做"）**：迁移 009 `ingested_documents` 注册表 + 摄取期 supersedes/生效期写入 + 检索期惰性过期屏蔽（`backup::search`，ContextPack/桥接同口径）+ list_documents 治理状态 + 资料视图治理表单/状态列。commit `7db9896` | `migrations/009`、`document_supersede_and_effective_window_filter_search`、`supersede_and_effective_window_via_api` |
+| A3 PDF / 多模态导入 | **决策已落（用户批：Docling 先行 + 依赖批），实现完毕**：① 可选外部解析服务适配器 `parser-service.json`（Docling `POST /v1/convert/file` → `document.md_content`，契约对照上游源码核实），pdf 转 Markdown 回灌标准管道，未配置=清晰拒绝、失败=如实报错；② VLM 图片通道：png/jpg/jpeg/webp/gif → `LlmRouter::transcribe_image`（rig-core 多模态）→ 转录 Markdown 落档；③ 配套 Part 1 纯 Rust 增强（GBK 解码/csv/pptx/docx 表格行/全文落库可搜）独立提交 `6d2eb3b`。~~留尾：Docling 服务本体未部署~~ **已于同日部署并活体验证（见下节）**；配置面 UI 亦已补齐 | commit `c12e09c` + VLM 提交；活体：隔离 home 真网关 png→vlm→RYOW 命中 |
+
+## 修复记录（2026-12-10，留尾全清：Docling 部署 + 活体 E2E + 配置面 UI）
+
+| 项 | 处置 | 证据 |
+| :-- | :--- | :--- |
+| Docling 服务部署 | **已部署常驻**：专用 venv `~/docling-venv`（docling-serve 1.41.0 + torch/ray 全套），绑 `127.0.0.1:5001`；启动脚本 `scripts/run-docling-serve.sh` 固化本机三要点——`PYTHONUTF8=1`（banner 含 emoji，GBK 控制台不设会崩）、`HF_ENDPOINT` 镜像（huggingface.co 直连受限，镜像 308 回源亦通）、首次启动模型预加载 3-4 分钟（缓存后免下载）。真实 home `parser-service.json` 已写入（docling / 5001 / timeout 600 / pdf） | `/health {"status":"ok"}`；主 daemon 设置端点回显 `configured=true`（api_key 不回显） |
+| PDF 活体 E2E | **通过**：隔离 home 全链路——中文制度 PDF（reportlab STSong-Light，无字体文件依赖）→ Docling 真实模型转换（**7s**）→ `parsed_by=docling`、`.parsed.md` 命名 → CJK 关键词"总监审批"RYOW 检索命中（semantic/untrusted_corpus，**全文入 delta 可搜**，含第二条/第三条/第四条正文）→ 文档列表治理状态 active；隔离实例即用即清 | `.tmp-docling-e2e.py` 可重复，`E2E_RESULT: PASS` |
+| 解析服务配置面 UI | **已实现**：GET/PUT/DELETE `/v1/settings/parser-service`（读 read_only、写 admin、api_key 绝不回显、保存即时生效——摄取时读文件无缓存）+ 设置页「服务商」tab `ParserServicePanel` 卡片 + 资料视图治理表单（生效期/废止替代）与状态列；i18n zh/en 各 +23 键（728 键编译期 parity） | `parser_service_settings_routes`、`supersede_and_effective_window_via_api`、`document_supersede_and_effective_window_filter_search`；core 170+24 / server 96 全绿 |
+| 部署核验 | release 重建（含 A5 + UI bundle）后主 daemon 重启，`/ui/` 挂载新 bundle `index-C9RIOuDG.js`；真实 home 文档列表带治理状态 | 活体核验输出 |
+| 仍遗留 | 低优口径偏差（C1-C16 等）维持"记录即可"；C17 diff 门控等宿主接入（A6 阻塞）；mac/linux 交叉打包验收依赖外部 CI | 本报告 C/E 节 |

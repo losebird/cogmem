@@ -391,10 +391,10 @@ episodic 30 天半衰期；semantic 永不时间遗忘（仅 EVOLVES superseded�
 
 | 编号 | 指标 | 目标（PRD §7） | 测量法 | 当前状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| KPI-01 | 安装包/二进制体积 | <50MB | NSIS 产物 + `target/release/cogmem.exe` 字节数 | 安装包 16.13 MiB ✓；二进制 50,228,736 B = 47.9 MiB / **50.2 MB（十进制）——口径临界，需与 PRD 作者确认 MB 定义或瘦身** |
-| KPI-02 | 快搜 P95 | <100ms（10k 记忆） | 灌库后 20 次 search 计时 | 待压测（FTS 链路；向量未接入不影响快搜口径） |
-| KPI-03 | 冷启动 | <500ms | 杀进程→health 200 计时，10 次取 P95 | 待测 |
-| KPI-04 | today.md 降级读取 | <30ms | 本地读计时 | 待测 |
+| KPI-01 | 安装包/二进制体积 | <50MB | NSIS 产物 + `target/release/cogmem.exe` 字节数 | 安装包 16.13 MiB ✓；二进制 50,735,616 B = **48.39 MiB 达标**（口径已定 MiB，2026-12-10）/ 50.74 MB（十进制），余量持续收窄（C21 趋势，见 SPEC-PRD-AUDIT-REPORT） |
+| KPI-02 | 快搜 P95 | <100ms（10k 记忆） | 灌库后 20 次 search 计时 | **✓ 达标**（2026-12-10 万条压测：search P95=30.2ms 客户端 / 5ms 服务端，100% 有命中；`scripts/stress-search.py` 可重复，VERIFICATION-REPORT KPI-2） |
+| KPI-03 | 冷启动 | <500ms | 杀进程→health 200 计时，10 次取 P95 | **✓ 达标**（2026-12-10 实测 50ms，进程→health 200；VERIFICATION-REPORT KPI-1） |
+| KPI-04 | today.md 降级读取 | <30ms | 本地读计时 | **✓ 达标**（2026-12-10 实测降级读 P95=16.4ms；VERIFICATION-REPORT KPI-2） |
 | KPI-05 | 红线命中率/误召回 | 100% / 0% | 黄金评测集（golden_eval.rs）+ 作废条款注入 | 黄金集绿；活体抽样待跑 |
 | KPI-06 | 抗噪 | 熟练 50 次零冗余；恶意跳过确认拦截 100% | 双门控回归 + 对抗集 | 双门控单测绿（2026-12-10 起 50 次循环口径，`golden_repeated_known_ops_zero_new_memory`）；恶意跳过确认对抗集仍待补 |
 | KPI-07 | 灾备 | 删索引重建恢复 100%；分节互冲 0% | rebuild 注入 + 并发 PUT | GATE-P1 覆盖 |

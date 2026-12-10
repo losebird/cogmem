@@ -63,7 +63,7 @@
 - C20 fs_cat 浏览器是 200 行窗口而非页码分页（无 offset 翻页）。
 
 **其他**
-- C21 二进制 50,562,560 B：MiB 口径 48.22 达标，十进制口径 50.56 MB 略超（既有裁定为 MiB）；较上次测量增大 ~320KB，余量在收窄。
+- C21 二进制 50,562,560 B（一轮）→ 50,735,616 B（二轮复审构建 b9f5226）：MiB 口径 48.39 达标，十进制口径 50.74 MB 略超（既有裁定为 MiB）；余量持续收窄。
 - C22 "切换连接账号时自动刷新权限边界"仅见 account_fingerprint 记录，无独立权限刷新证据（PRD P0 L1 同步）。
 - C23 link_proposer 为确定性启发式，LLM 增强提案注明 Phase 3 接入（SPEC §3.2.1 要求 rig-core 驱动生成草稿；rig-core 本身已在用，见下）。
 
@@ -113,4 +113,54 @@
 | PDF 活体 E2E | **通过**：隔离 home 全链路——中文制度 PDF（reportlab STSong-Light，无字体文件依赖）→ Docling 真实模型转换（**7s**）→ `parsed_by=docling`、`.parsed.md` 命名 → CJK 关键词"总监审批"RYOW 检索命中（semantic/untrusted_corpus，**全文入 delta 可搜**，含第二条/第三条/第四条正文）→ 文档列表治理状态 active；隔离实例即用即清 | `.tmp-docling-e2e.py` 可重复，`E2E_RESULT: PASS` |
 | 解析服务配置面 UI | **已实现**：GET/PUT/DELETE `/v1/settings/parser-service`（读 read_only、写 admin、api_key 绝不回显、保存即时生效——摄取时读文件无缓存）+ 设置页「服务商」tab `ParserServicePanel` 卡片 + 资料视图治理表单（生效期/废止替代）与状态列；i18n zh/en 各 +23 键（728 键编译期 parity） | `parser_service_settings_routes`、`supersede_and_effective_window_via_api`、`document_supersede_and_effective_window_filter_search`；core 170+24 / server 96 全绿 |
 | 部署核验 | release 重建（含 A5 + UI bundle）后主 daemon 重启，`/ui/` 挂载新 bundle `index-C9RIOuDG.js`；真实 home 文档列表带治理状态 | 活体核验输出 |
+
+---
+
+## 二轮复审记录（2026-12-10，缺口清零确认轮）
+
+**方法**：5 路并行只读复审 agent（DDL/技术栈、接口、铁律/模块、UI、PRD/KPI）。全部发现经 ground truth 逐条复核后才采纳——过程中抓到 1 例误报（复审称 `world_policies` 缺导出清单，直读确认在 okf.rs:248 在位；真实缺集见 R1）。
+
+### 上轮条目现状（证据 = 代码/测试/活体，非修复记录自称）
+
+| 项 | 状态 | 证据 |
+| :-- | :-- | :-- |
+| A1 Episodic 30 天衰减 | **已清零** | `backup.rs` `episodic_decay_factor`（0.5^(age/30)，fail-open）+ `decay_tests` 三测试；REST 检索、ContextPack、MCP memory_search 三路收口（前两者经 search_bridged）同过衰减+屏蔽 SQL |
+| A2 Embedding 三级降级 | 仍开放（偏差已记录） | `embedder.rs` 仍 stub；SPEC §3.1.2 三级条文未改——建议 SPEC 回注为现行架构（BM25 + 可选 LLM rerank） |
+| A3 PDF/多模态导入 | **已清零** | 路由分发完整（图片→VLM / pdf→Docling / 其余→本地）；活体 E2E PASS（中文制度 PDF→7s 转换→"总监审批"全文可搜）；错误分型清晰（未配置=清晰拒绝、失败=如实报错、无凭据=400） |
+| A4 Markdown 导出 | **已清零** | `render_markdown` + `GET /v1/export?format=markdown` + UI 按钮；活体 200 / text/markdown |
+| A5 文档级生效期/废止 | **已清零** | 迁移 009 + 摄取注册 + 检索期宽容屏蔽 + list 治理状态 + UI 表单；REST/桥接/ContextPack/MCP/deep 补召回（本轮）全同口径 |
+| A6 fde-x-desktop | 仍阻塞（外部依赖） | 宿主仓库不在本机；adapters/ 仅 BLUEPRINT.md |
+| B1-B3 失实修正 | 到位 | VERIFICATION-REPORT/TEST-CASES 改判恰当；修正后的二次刷新欠账本轮已清（R5） |
+| C13 daily_token_spent | **已清零** | `state.rs` packed CAS + 跨 UTC 日自动清零；/v1/metrics 读当日值（后半 search_fast_p95_ms 窗口混入 deep 延迟见 R11） |
+| KPI 连续 50 次零冗余 | 达标（实测口径） | `golden_eval.rs` 0..50 循环 + 收尾零新增断言 |
+
+### 本轮新发现与处置
+
+| # | 发现 | 级 | 处置 |
+| :-- | :-- | :-- | :-- |
+| R1 | EXPORT_TABLES 18 表缺 7 张按 workspace 的用户数据表（spaces/eval_runs/batch_runs/tool_chain_runs/graph_node_stats/wiki_topics/distill_judgments；均带 workspace_id、无 FK/BLOB） | 中 | **已修（b9f5226）**：清单扩至 25 表；全库 28 表对账——余 event_traces（走 include_traces 开关）+ access_tokens/memory_bridges（排除理由入代码注释：凭据类令牌不离机 / 无 workspace_id 列通用路径口径套不上）；roundtrip 夹具补 004/005/008；全清单断言测试（len==25） |
+| R2 | deep 模式 LIKE 补召回直查 semantic_units，绕过文档屏蔽（被废止/过期文档的块可经文件名/正文子串召回） | 中 | **已修（b9f5226）**：加与 backup::search 同口径的宽容过滤；E2E `deep_recall_blocks_superseded_document`（废止前后可见性断言） |
+| R3 | 生效期日期无校验/归一：混时区偏移破坏字典序屏蔽；UI 日期控件产出纯日期而 API 侧按 RFC3339 假设 | 中 | **已修（b9f5226）**：边界 `normalize_effective_date`（RFC3339→UTC 毫秒 Z；YYYY-MM-DD→当日 00:00Z，effective_to 同为"自该时刻起屏蔽"排他口径；不可解析→400）；E2E `effective_date_normalization_via_api`（偏移归一回显 + 纯日期 + 400） |
+| R4 | parser-service PUT 不校验 provider（收 mineru 等会被消费侧 load 静默禁用，与 UI"已保存"背离）、timeout 不钳制（0=即刻超时/巨值=悬挂） | 低 | **已修（b9f5226）**：provider 白名单拒非 docling 400；timeout 钳制 1..3600；E2E `parser_service_put_validation` |
+| R5 | VERIFICATION-REPORT/TEST-CASES 在 A3/A5 落地后未二次刷新（P0-5 仍写"PDF 显式拒绝"、KPI-02/03/04 仍写"待压测/待测"） | 低 | **已修（本提交）**：P0-5 回升达标、P0 小结同步、17 表标注历史口径、TEST-CASES KPI-01..04 更新为实测值 |
+| R6 | E2E 脚本未收编（.tmp-* 未跟踪，复现依赖临时文件） | 低 | **已修（本提交）**：收编 `scripts/docling-e2e.py` + `scripts/make-test-pdf.py`（仓库根运行） |
+| R7 | VFS/grep 浏览面不受文档屏蔽（屏蔽仅检索面） | 低 | **登记（设计决策）**：PRD 条文只要求"检索时自动屏蔽"；VFS 是浏览/审计面，屏蔽反而藏数据。维持检索口径 |
+| R8 | 跨文档同内容块摄取时 sha 去重跳过、不带新文档 document_id——废止屏蔽对该去重内容不生效（其仍随旧文档注册行） | 低 | **登记（边缘）**：同 filename 重摄取复用同一 doc_id、口径仍随注册表行；跨文档共享内容再废止的场景罕见 |
+| R9 | docx/pptx 标题树退化为平铺段落（不识别 pStyle），表格行结构完整 | 低 | **登记（字面差距）**：PRD"保留完整章节树"对这两格式按条文严格口径部分满足；工程实质（结构/表格不丢）可接受 |
+| R10 | 图片通道判断先于 parser-service 扩展名判断（png 配入 extensions 仍走 VLM） | 信息 | **登记（行为事实）**：与 PRD"图片经 VLM"一致；默认配置（仅 pdf）下无实际影响 |
+| R11 | search_fast_p95_ms 窗口混入 deep 延迟（C13 后半） | 低 | **登记**：指标口径问题，不影响功能 |
+| R12 | UI 四项低优：MD 导出标签硬编码（既有模式）、parser 状态行未显 provider、timeout 非法值静默回退（R4 服务端钳制已断根因）、supersedes 下拉仅列 active 文档 | 低 | **登记**：均非功能缺陷 |
+
+### 偏差登记册（新技术栈与文件口径，汇总）
+
+- **encoding_rs + reqwest-multipart**：SPEC §1.1 锁死选型未列的增补（用户 2026-12-10 批"依赖批"）；仅用于文档解析/解析服务适配层，不触核心真相源路径。
+- **parser-service.json 权限**：unix 0600；Windows 无等价权限面（文件仅 base_url/可选 api_key/timeout/extensions；api_key 可空、默认姿态为无 key 回环服务）。
+- **A2 fastembed**：windows-gnu 无预编译包 → embedding 现为 BM25 stub + 可选 LLM rerank；建议 SPEC 条文回注现行架构（原偏差登记维持）。
+- **目录结构**：adapters 在仓库根 `adapters/`，非 SPEC §1.2 的 `packages/adapters`（C16，已登记）。
+
+### 本轮验证与结论
+
+- `cargo test -p cogmem-core` 172+24 全绿；`cargo test -p cogmem-server` 17 lib + 82 集成全绿（新增 3 E2E：deep 屏蔽/日期归一/PUT 校验）。
+- release 重建（b9f5226）后主 daemon 重启（pid 7576）活体回归：health 200；fast/deep 检索"记忆"各 1 hit（UTF-8 正确编码口径——Git Bash 内联中文会转码失真致 0 命中，系 shell 编码坑非回归）；parser-service configured=true（api_key 不回显）；docling /health ok；export markdown 渲染全部 7 新表节 + ingested_documents；二进制 50,735,616 B = 48.39 MiB。
+- **结论：缺口清零。** 上轮 6 硬缺口中 A1/A3/A4/A5 全部清零（代码+测试+活体三证）；A2（平台限制）与 A6（外部依赖）维持"登记开放"；二轮新发现 12 项全部处置（6 修 6 登记），**无新增硬缺口**。已知留尾不变：C17/C19/C20 UI 口径、KPI 对抗集、mac/linux 交叉打包（外部 CI）、distill 候选待处理。
 | 仍遗留 | 低优口径偏差（C1-C16 等）维持"记录即可"；C17 diff 门控等宿主接入（A6 阻塞）；mac/linux 交叉打包验收依赖外部 CI | 本报告 C/E 节 |

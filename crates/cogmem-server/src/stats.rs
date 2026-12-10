@@ -94,53 +94,105 @@ pub fn activity(conn: &Connection, ws: &str) -> Result<Value> {
 
 // ── P9 首页追加块（labs 隔离；并发合并：新代码只加在本块内） ───────────
 
-use axum::extract::State;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cogmem_core::config::labs::LabsConfig;
+use serde::Deserialize;
 
 use crate::state::AppState;
 
-/// 首页 feed 条数上限（阅读列，不翻页）。
-const FEED_LIMIT: i64 = 20;
+/// 首页 feed 每侧配额：记忆与事件各取独立窗口再合并（至多 2×配额 条）。
+/// 活跃宿主的 event_traces 会洪水般占据最近记录（真实 home 实测：42 分钟的
+/// trace 就填满全局 20 条窗口），union 后全局 LIMIT 把记忆全部挤出窗口、
+/// 机器形态事件又被整体过滤 → 阅读列恒空。分侧配额保证记忆恒有席位。
+const FEED_PER_SIDE: i64 = 10;
+/// 事件侧超采倍数：机器形态过滤后再截断到配额。
+const EVENT_OVERFETCH: i64 = 5;
+
+/// 记忆/事件两侧取条目（按 `at` 降序合并；至多 2×per_side 条）。
+/// `before` = created_at 游标（排他；None = 最近页）。记忆侧口径 = feed
+/// （active 且未静音）；事件侧超采后过滤机器形态（工具 stdout / JSON 转储，
+/// 与 textshape 单一真相同口径）再截断到配额——过滤在窗口内完成，机器
+/// 内容不再挤占席位。
+/// 返回 (条目, has_more)：任一侧多取 1 条判定「还有更旧的」，游标翻页用。
+fn fetch_merged_items(
+    conn: &Connection,
+    ws: &str,
+    per_side: i64,
+    before: Option<&str>,
+) -> Result<(Vec<Value>, bool)> {
+    let mut items: Vec<Value> = Vec::new();
+    let mem_full;
+    let ev_more;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, unit_type, gist, created_at, trust_tier FROM semantic_units
+              WHERE workspace_id = ?1 AND lifecycle_state = 'active' AND muted = 0
+                AND (?2 IS NULL OR created_at < ?2)
+              ORDER BY created_at DESC LIMIT ?3",
+        )?;
+        let mut rows: Vec<Value> = stmt
+            .query_map(params![ws, before, per_side + 1], |r| {
+                Ok(json!({
+                    "kind": "memory",
+                    "id": r.get::<_, String>(0)?,
+                    "unit_type": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "at": r.get::<_, String>(3)?,
+                    "trust_tier": r.get::<_, String>(4)?,
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        mem_full = rows.len() as i64 > per_side;
+        rows.truncate(per_side.max(0) as usize);
+        items.extend(rows);
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, event_type,
+                    COALESCE(NULLIF(actual_outcome, ''), NULLIF(expected_outcome, ''),
+                             substr(input_json, 1, 120)),
+                    created_at, caller_id
+               FROM event_traces
+              WHERE workspace_id = ?1 AND event_type != 'tombstone'
+                AND (?2 IS NULL OR created_at < ?2)
+              ORDER BY created_at DESC LIMIT ?3",
+        )?;
+        let rows: Vec<Value> = stmt
+            .query_map(params![ws, before, per_side * EVENT_OVERFETCH], |r| {
+                Ok(json!({
+                    "kind": "event",
+                    "id": r.get::<_, String>(0)?,
+                    "event_type": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "at": r.get::<_, String>(3)?,
+                    "caller_id": r.get::<_, String>(4)?,
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let kept = rows
+            .into_iter()
+            .filter(|v| !is_machine_shaped(v.get("title").and_then(Value::as_str).unwrap_or("")))
+            .collect::<Vec<_>>();
+        ev_more = kept.len() as i64 > per_side;
+        items.extend(kept.into_iter().take(per_side.max(0) as usize));
+    }
+    items.sort_by(|a, b| {
+        b.get("at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(a.get("at").and_then(Value::as_str).unwrap_or(""))
+    });
+    items.truncate(per_side.max(0) as usize * 2);
+    Ok((items, mem_full || ev_more))
+}
 
 /// 首页追加数据（labs 隔离门）：开关未开 → feed/briefing 为 null，
 /// 默认面（P1b 首页）不受实验特性触及。
 pub fn home_extras(conn: &Connection, ws: &str, labs: &LabsConfig) -> Result<Value> {
     let feed = if labs.enabled("home_feed") {
-        let mut stmt = conn.prepare(
-            "SELECT 'memory', id, gist, created_at FROM semantic_units
-              WHERE workspace_id = ?1 AND lifecycle_state = 'active' AND muted = 0
-             UNION ALL
-             SELECT 'event', id,
-                    COALESCE(NULLIF(actual_outcome, ''), NULLIF(expected_outcome, ''),
-                             substr(input_json, 1, 120)),
-                    created_at
-               FROM event_traces
-              WHERE workspace_id = ?1 AND event_type != 'tombstone'
-             ORDER BY created_at DESC LIMIT ?2",
-        )?;
-        let items: std::result::Result<Vec<Value>, _> = stmt
-            .query_map(params![ws, FEED_LIMIT], |r| {
-                Ok(json!({
-                    "kind": r.get::<_, String>(0)?,
-                    "id": r.get::<_, String>(1)?,
-                    "title": r.get::<_, String>(2)?,
-                    "at": r.get::<_, String>(3)?,
-                }))
-            })?
-            .collect();
-        // 首页阅读列不展示机器形态事件转储（工具 stdout / JSON）：与记忆净化
-        // 同口径（textshape 单一真相）；记忆条目不受影响。
-        let items: Vec<Value> = items?
-            .into_iter()
-            .filter(|v| {
-                v.get("kind").and_then(Value::as_str) != Some("event")
-                    || !is_machine_shaped(
-                        v.get("title").and_then(Value::as_str).unwrap_or(""),
-                    )
-            })
-            .collect();
-        Some(items)
+        Some(fetch_merged_items(conn, ws, FEED_PER_SIDE, None)?.0)
     } else {
         None
     };
@@ -159,24 +211,125 @@ pub fn home_extras(conn: &Connection, ws: &str, labs: &LabsConfig) -> Result<Val
     Ok(json!({ "feed": feed, "briefing": briefing }))
 }
 
+#[derive(Deserialize)]
+pub struct ExtrasQuery {
+    /// 工作区（与 /v1/stats、/v1/activity 同口径；缺省回落默认工作区）
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
 /// `GET /v1/home-extras` — 首页追加只读聚合（read_only；labs 隔离）。
-pub async fn home_extras_handler(State(state): State<AppState>) -> Response {
+pub async fn home_extras_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ExtrasQuery>,
+) -> Response {
     let labs = LabsConfig::load(state.engine.home());
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let engine = state.engine.clone();
     let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
         let conn = engine.read_conn()?;
-        home_extras(&conn, &engine.default_workspace(), &labs)
+        home_extras(&conn, &ws, &labs)
     });
+    respond(fut).await
+}
+
+#[derive(Deserialize)]
+pub struct PageQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    /// 每侧配额/条数上限（timeline clamp 1..50 默认 20；traces clamp 1..100 默认 30）
+    #[serde(default)]
+    limit: Option<i64>,
+    /// created_at 游标（排他）：只返回比它更早的条目；缺省 = 最近页
+    #[serde(default)]
+    before: Option<String>,
+}
+
+/// `GET /v1/timeline` — 全部时间线：记忆 ∪ 事件按时间降序合并
+///（read_only；首页「全部时间线」tab）。与首页 feed 同口径：active 未静音
+/// 记忆、非 tombstone 事件，机器形态事件不进阅读列。
+pub async fn timeline_handler(
+    State(state): State<AppState>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let per_side = q.limit.unwrap_or(20).clamp(1, 50);
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let before = q.before.filter(|s| !s.trim().is_empty());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = engine.read_conn()?;
+        let (items, more) = fetch_merged_items(&conn, &ws, per_side, before.as_deref())?;
+        Ok(page_value(&items, more))
+    });
+    respond(fut).await
+}
+
+/// `GET /v1/traces` — 我的活动：事件流水明细（read_only；排除 tombstone；
+/// 首页「我的活动」tab）。title 为结果摘要（输入兜底）500 字符截断；
+/// 机器形态内容不过滤——明细面就是要看原文，呈现层负责折叠。
+pub async fn traces_handler(
+    State(state): State<AppState>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(30).clamp(1, 100);
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let before = q.before.filter(|s| !s.trim().is_empty());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let conn = engine.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, event_type, caller_id, actor, tool_chain_sig,
+                    substr(COALESCE(NULLIF(actual_outcome, ''), NULLIF(expected_outcome, ''),
+                                    substr(input_json, 1, 120)), 1, 500),
+                    created_at, surprise_score, novelty_flag, redacted
+               FROM event_traces
+              WHERE workspace_id = ?1 AND event_type != 'tombstone'
+                AND (?2 IS NULL OR created_at < ?2)
+              ORDER BY created_at DESC LIMIT ?3",
+        )?;
+        // 多取 1 条判定 has_more（经典 +1 法），再截断到 limit
+        let mut items: Vec<Value> = stmt
+            .query_map(params![ws, before, limit + 1], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "event_type": r.get::<_, String>(1)?,
+                    "caller_id": r.get::<_, String>(2)?,
+                    "actor": r.get::<_, String>(3)?,
+                    "tool_chain_sig": r.get::<_, String>(4)?,
+                    "title": r.get::<_, String>(5)?,
+                    "at": r.get::<_, String>(6)?,
+                    "surprise_score": r.get::<_, f64>(7)?,
+                    "novelty_flag": r.get::<_, i64>(8)? != 0,
+                    "redacted": r.get::<_, i64>(9)? != 0,
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let more = items.len() as i64 > limit;
+        items.truncate(limit.max(0) as usize);
+        Ok(page_value(&items, more))
+    });
+    respond(fut).await
+}
+
+fn page_value(items: &[Value], has_more: bool) -> Value {
+    json!({
+        "items": items,
+        "next_before": items.last().and_then(|v| v.get("at")).cloned(),
+        "has_more": has_more,
+    })
+}
+
+async fn respond(fut: tokio::task::JoinHandle<Result<Value>>) -> Response {
     match fut.await {
-        Ok(Ok(v)) => (axum::http::StatusCode::OK, axum::Json(v)).into_response(),
+        Ok(Ok(v)) => (StatusCode::OK, axum::Json(v)).into_response(),
         Ok(Err(e)) => (
-            axum::http::StatusCode::from_u16(e.status_code())
-                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+            StatusCode::from_u16(e.status_code())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             axum::Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
         Err(join) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({ "error": format!("task join failed: {join}") })),
         )
             .into_response(),

@@ -183,6 +183,8 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         | ("GET", "/v1/metrics")
         | ("GET", "/v1/stats")
         | ("GET", "/v1/activity")
+        | ("GET", "/v1/timeline")
+        | ("GET", "/v1/traces")
         | ("GET", "/v1/projection/status")
         | ("GET", "/v1/cognition/causal-trace")
         | ("GET", "/v1/ontology/inspect")

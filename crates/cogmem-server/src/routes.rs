@@ -83,6 +83,9 @@ pub fn router(state: AppState) -> Router {
         // 首页只读聚合（P1b）：统计磁贴 + 按日活动日历
         .route("/v1/stats", get(stats))
         .route("/v1/activity", get(activity))
+        // 首页三 tab 数据源（read_only）：合并时间线 / 事件流水明细
+        .route("/v1/timeline", get(crate::stats::timeline_handler))
+        .route("/v1/traces", get(crate::stats::traces_handler))
         // 记忆视图（P2）：列表 + 批量 preview/commit（单条静音仍在上方 /v1/memories/{id}/mute）
         .merge(crate::memories::router())
         // 会话 threads（P3）：列表/转录/导入导出/批量/watcher

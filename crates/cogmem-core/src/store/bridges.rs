@@ -152,6 +152,7 @@ mod tests {
     fn conn() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
         crate::store::backup::ensure_search_table(&c).unwrap();
         c
     }

@@ -268,7 +268,22 @@ async fn objects(State(state): State<AppState>, Query(q): Query<OverviewQuery>) 
                 }))
             })?
             .collect();
-        Ok(json!({ "objects": items? }))
+        // 本体关系（world_links，active）：UI 本体关系图的数据源
+        let mut ls = conn.prepare(
+            "SELECT from_object_id, to_object_id, relation, cardinality
+             FROM world_links WHERE workspace_id = ?1 AND status = 'active'",
+        )?;
+        let links: std::result::Result<Vec<Value>, _> = ls
+            .query_map(params![ws], |r| {
+                Ok(json!({
+                    "from": r.get::<_, String>(0)?,
+                    "to": r.get::<_, String>(1)?,
+                    "relation": r.get::<_, String>(2)?,
+                    "cardinality": r.get::<_, String>(3)?,
+                }))
+            })?
+            .collect();
+        Ok(json!({ "objects": items?, "links": links? }))
     })
 }
 

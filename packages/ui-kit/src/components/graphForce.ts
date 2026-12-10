@@ -121,7 +121,8 @@ export function createForceSim(nodes: SeedNode[], edges: SeedEdge[]): ForceSim {
   const fnodes: ForceNode[] = sorted.map((n) => {
     const impN = maxImp > 0 ? clamp01(n.importance / maxImp) : 0;
     const degN = Math.sqrt(clamp01(n.degree / maxDeg));
-    const r = 4 + 16 * (0.6 * impN + 0.4 * degN);
+    // 半径 3..10：度/重要度只决定轻微层级差，避免密集图里枢纽圆点压屏
+    const r = 3 + 7 * (0.6 * impN + 0.4 * degN);
     return { id: n.id, x: 0, y: 0, vx: 0, vy: 0, r, community: n.community };
   });
 

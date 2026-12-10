@@ -373,9 +373,10 @@ function renderGraph(p: RenderParams): void {
 
   // ── 屏幕坐标遍：标签（缩放分级 + 数量上限，避免糊屏） ──
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.font = "11px system-ui, 'Microsoft YaHei', sans-serif";
+  ctx.font = "10px system-ui, 'Microsoft YaHei', sans-serif";
   ctx.textBaseline = "middle";
-  const labelBudget = Math.min(110, Math.round(14 * Math.max(0.6, k)));
+  // 标签预算收紧：默认只标 ~8 个枢纽（聚焦/悬停时另算），避免白盒糊屏
+  const labelBudget = Math.min(40, Math.round(8 * Math.max(0.6, k)));
   const labeled = new Set<string>();
   if (active !== null) {
     // focus 模式：只标 active + 邻居
@@ -399,12 +400,12 @@ function renderGraph(p: RenderParams): void {
     const sy = nd.y * k + ty;
     if (sx < -60 || sx > size.w + 60 || sy < -40 || sy > size.h + 40) continue;
     const r = Math.max(nd.r, minScreenR) * k;
-    let text = g.gist.length > 20 ? g.gist.slice(0, 20) + "…" : g.gist;
+    let text = g.gist.length > 12 ? g.gist.slice(0, 12) + "…" : g.gist;
     if (!text) text = id.slice(0, 8);
     const tw = ctx.measureText(text).width;
-    const px = 6;
+    const px = 5;
     const bw = tw + px * 2;
-    const bh = 18;
+    const bh = 15;
     const bx = clamp(sx - bw / 2, 4, size.w - bw - 4);
     const byy = sy + r + 6;
     if (byy + bh > size.h) continue;
@@ -415,6 +416,61 @@ function renderGraph(p: RenderParams): void {
     ctx.globalAlpha = 1;
     ctx.fillStyle = colors.fg;
     ctx.fillText(text, bx + px, byy + bh / 2 + 0.5);
+  }
+  ctx.globalAlpha = 1;
+}
+
+/** 本体关系图渲染（objects tab）：边 = world_links，节点 = 业务对象
+ * （按系统着色，半径随链接度），标签 = 显示名（屏空间纯文本，无底盒）。 */
+function renderObjectGraph(
+  ctx: CanvasRenderingContext2D,
+  sim: ForceSim,
+  tr: { k: number; x: number; y: number },
+  size: { w: number; h: number },
+  dpr: number,
+  colors: ThemeColors,
+  selected: string | null,
+  labelOf: (id: string) => string,
+): void {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, size.w, size.h);
+  ctx.setTransform(dpr * tr.k, 0, 0, dpr * tr.k, dpr * tr.x, dpr * tr.y);
+  const k = tr.k;
+  ctx.strokeStyle = colors.muted;
+  ctx.globalAlpha = 0.4;
+  ctx.lineWidth = 1 / k;
+  ctx.beginPath();
+  for (const e of sim.edges) {
+    const a = sim.nodes[e.a];
+    const b = sim.nodes[e.b];
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+  }
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  for (const nd of sim.nodes) {
+    ctx.beginPath();
+    ctx.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+    ctx.fillStyle = communityColor(nd.community);
+    ctx.fill();
+    if (nd.id === selected) {
+      ctx.strokeStyle = colors.accent;
+      ctx.lineWidth = 2 / k;
+      ctx.stroke();
+    }
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = "10px system-ui, 'Microsoft YaHei', sans-serif";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = colors.fg;
+  ctx.globalAlpha = 0.85;
+  for (const nd of sim.nodes) {
+    const sx = nd.x * k + tr.x;
+    const sy = nd.y * k + tr.y;
+    if (sx < -60 || sx > size.w + 60 || sy < -40 || sy > size.h + 40) continue;
+    const text = labelOf(nd.id);
+    if (!text) continue;
+    ctx.fillText(text, sx + nd.r * k + 4, sy);
   }
   ctx.globalAlpha = 1;
 }
@@ -431,6 +487,10 @@ export default function GraphView(): ReactElement {
   const [selActions, setSelActions] = useState<any[] | null>(null);
   const [detail, setDetail] = useState<NodeDetail | null>(null);
   const [objects, setObjects] = useState<ObjRow[] | null>(null);
+  const [objLinks, setObjLinks] = useState<any[] | null>(null);
+  const [objSize, setObjSize] = useState({ w: 800, h: 320 });
+  const [objTr, setObjTr] = useState({ k: 1, x: 0, y: 0 });
+  const [objFrame, setObjFrame] = useState(0); // 本体图分帧推进的渲染触发器
   const [ents, setEnts] = useState<{ entities: EntityRow[]; xrefs: XrefRow[] } | null>(null);
   const [size, setSize] = useState({ w: 800, h: 520 });
   const [transform, setTransform] = useState({ k: 1, x: 0, y: 0 });
@@ -438,6 +498,10 @@ export default function GraphView(): ReactElement {
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const objWrapRef = useRef<HTMLDivElement>(null);
+  const objCanvasRef = useRef<HTMLCanvasElement>(null);
+  const objMovedRef = useRef(false);
+  const objSizeRef = useRef(objSize);
   const userMovedRef = useRef(false); // 用户手动缩放/平移后停止自动 fit
   const sizeRef = useRef(size);
   const dragRef = useRef({ active: false, moved: 0, lastX: 0, lastY: 0 });
@@ -464,7 +528,10 @@ export default function GraphView(): ReactElement {
     if (tab === "objects" && objects === null) {
       api
         .get(`/v1/graph/objects?workspace_id=${encodeURIComponent(getWs())}`)
-        .then((v) => setObjects(Array.isArray(v?.objects) ? v.objects : []))
+        .then((v) => {
+          setObjects(Array.isArray(v?.objects) ? v.objects : []);
+          setObjLinks(Array.isArray(v?.links) ? v.links : []);
+        })
         .catch(() => setObjects([]));
     }
     if (tab === "entities" && ents === null) {
@@ -597,6 +664,139 @@ export default function GraphView(): ReactElement {
       cancelAnimationFrame(raf);
     };
   }, [sim, tab]);
+
+  // ── 本体关系图（objects tab）：对象 × world_links 力导向 + 点选 ─────
+  const objSim = useMemo<ForceSim | null>(() => {
+    if (!objects || objects.length === 0 || !objLinks) return null;
+    const sysIdx = new Map<string, number>();
+    for (const o of objects) {
+      const s = (o as any).system_id as string;
+      if (!sysIdx.has(s)) sysIdx.set(s, sysIdx.size);
+    }
+    const deg = new Map<string, number>();
+    for (const l of objLinks) {
+      deg.set(l.from, (deg.get(l.from) ?? 0) + 1);
+      deg.set(l.to, (deg.get(l.to) ?? 0) + 1);
+    }
+    const ids = new Set(objects.map((o) => (o as any).id as string));
+    const nodes = objects.map((o) => ({
+      id: (o as any).id as string,
+      community: sysIdx.get((o as any).system_id as string) ?? 0,
+      degree: deg.get((o as any).id as string) ?? 0,
+      importance: 0.5,
+    }));
+    const edges = objLinks
+      .filter((l: any) => ids.has(l.from) && ids.has(l.to))
+      .map((l: any) => ({ source: l.from as string, target: l.to as string, confidence: 1 }));
+    return createForceSim(nodes, edges);
+  }, [objects, objLinks]);
+
+  useEffect(() => {
+    objSizeRef.current = objSize;
+  }, [objSize]);
+
+  useEffect(() => {
+    const el = objWrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() =>
+      setObjSize({ w: el.clientWidth, h: el.clientHeight }),
+    );
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tab]);
+
+  useEffect(() => {
+    if (!objSim || tab !== "objects") return;
+    objMovedRef.current = false;
+    let cancelled = false;
+    let raf = 0;
+    const fitNow = () => {
+      if (objMovedRef.current) return;
+      setObjTr(fitTransform(bounds(objSim.nodes), objSizeRef.current));
+    };
+    const loop = () => {
+      if (cancelled) return;
+      let ticks = 0;
+      while (ticks < 3 && !objSim.converged) {
+        objSim.tick();
+        ticks++;
+      }
+      fitNow();
+      setObjFrame((f) => f + 1);
+      if (!objSim.converged) raf = requestAnimationFrame(loop);
+    };
+    fitNow();
+    setObjFrame((f) => f + 1);
+    raf = requestAnimationFrame(loop);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [objSim, tab]);
+
+  useEffect(() => {
+    const canvas = objCanvasRef.current;
+    if (!canvas || tab !== "objects") return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      setObjTr((tr) => {
+        const factor = Math.exp(-e.deltaY * 0.0015);
+        const k2 = clamp(tr.k * factor, 0.2, 4);
+        const wx = (mx - tr.x) / tr.k;
+        const wy = (my - tr.y) / tr.k;
+        return { k: k2, x: mx - wx * k2, y: my - wy * k2 };
+      });
+      objMovedRef.current = true;
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [tab]);
+
+  useEffect(() => {
+    const canvas = objCanvasRef.current;
+    if (!canvas || tab !== "objects" || !objSim) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = objSize.w * dpr;
+    canvas.height = objSize.h * dpr;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const styles = getComputedStyle(document.documentElement);
+    const colors: ThemeColors = {
+      fg: styles.getPropertyValue("--fg").trim() || "#20242b",
+      muted: styles.getPropertyValue("--muted").trim() || "#8a8f98",
+      accent: styles.getPropertyValue("--accent").trim() || "#6366f1",
+      panel: styles.getPropertyValue("--panel").trim() || "#161c24",
+    };
+    renderObjectGraph(ctx, objSim, objTr, objSize, dpr, colors, selObj, (id) => {
+      const o = (objects ?? []).find((x: any) => x.id === id);
+      const name = ((o as any)?.display_name || (o as any)?.name || id) as string;
+      return name.length > 12 ? name.slice(0, 12) + "…" : name;
+    });
+  }, [objFrame, objSim, objTr, objSize, objects, selObj, tab]);
+
+  const onObjClick = (e: RMouseEvent) => {
+    if (!objSim || !objCanvasRef.current) return;
+    const rect = objCanvasRef.current.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const wx = (mx - objTr.x) / objTr.k;
+    const wy = (my - objTr.y) / objTr.k;
+    const tol = 6 / objTr.k;
+    let best: string | null = null;
+    let bestD = Infinity;
+    for (const nd of objSim.nodes) {
+      const d = Math.hypot(nd.x - wx, nd.y - wy);
+      const hitR = Math.max(nd.r, 2 / objTr.k) + tol;
+      if (d < hitR && d < bestD) {
+        bestD = d;
+        best = nd.id;
+      }
+    }
+    setSelObj(best);
+  };
 
   // 尺寸变化重新 fit（用户未手动调整时）
   useEffect(() => {
@@ -1049,7 +1249,26 @@ export default function GraphView(): ReactElement {
       )}
 
       {tab === "objects" && (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-[220px_1fr_1fr]">
+        <div className="flex flex-col gap-3">
+          <div
+            ref={objWrapRef}
+            className="relative h-[320px] shrink-0 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)]"
+          >
+            {objects === null ? (
+              <p className="p-4 text-sm text-[var(--muted)]">…</p>
+            ) : objects.length === 0 || !objLinks || objLinks.length === 0 ? (
+              <p className="p-4 text-sm text-[var(--muted)]">
+                {t("graph.obj.rel_empty")}
+              </p>
+            ) : (
+              <canvas
+                ref={objCanvasRef}
+                className="h-full w-full cursor-pointer"
+                onPointerUp={onObjClick}
+              />
+            )}
+          </div>
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-[220px_1fr_1fr]">
           <Card className="p-2">
             <div className="mb-1 text-xs font-semibold text-[var(--muted)]">
               {t("graph.obj.pick")}
@@ -1155,6 +1374,7 @@ export default function GraphView(): ReactElement {
               </ul>
             )}
           </Card>
+          </div>
         </div>
       )}
 

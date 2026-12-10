@@ -14,6 +14,7 @@ export function ProviderPanel(): ReactElement {
   const [baseUrl, setBaseUrl] = useState("");
   const [reflex, setReflex] = useState("");
   const [synthesis, setSynthesis] = useState("");
+  const [embedding, setEmbedding] = useState("");
   const [bearer, setBearer] = useState(false);
   const [rerank, setRerank] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
@@ -43,6 +44,7 @@ export function ProviderPanel(): ReactElement {
     ...(baseUrl ? { base_url: baseUrl } : {}),
     ...(reflex ? { reflex_model: reflex } : {}),
     ...(synthesis ? { synthesis_model: synthesis } : {}),
+    ...(embedding.trim() ? { embedding_model: embedding.trim() } : {}),
     bearer_auth: bearer,
     rerank,
   });
@@ -59,6 +61,7 @@ export function ProviderPanel(): ReactElement {
         label: label.trim() || null,
         reflex_model: reflex || "deepseek-flash",
         synthesis_model: synthesis || "deepseek-v4-pro",
+        embedding_model: embedding.trim() || null,
         bearer_auth: bearer,
         rerank,
       });
@@ -176,6 +179,15 @@ export function ProviderPanel(): ReactElement {
           <input className={inputCls} value={synthesis} onChange={(e) => setSynthesis(e.target.value)} />
         </label>
       </div>
+      <label className="flex flex-col gap-1 text-xs text-[var(--muted)]">
+        {t("settings.provider.embedding")}
+        <input
+          className={inputCls}
+          value={embedding}
+          placeholder={t("settings.provider.embedding.placeholder")}
+          onChange={(e) => setEmbedding(e.target.value)}
+        />
+      </label>
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={bearer} onChange={(e) => setBearer(e.target.checked)} />
         {t("settings.provider.bearer")}

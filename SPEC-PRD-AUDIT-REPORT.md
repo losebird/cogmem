@@ -125,7 +125,7 @@
 | 项 | 状态 | 证据 |
 | :-- | :-- | :-- |
 | A1 Episodic 30 天衰减 | **已清零** | `backup.rs` `episodic_decay_factor`（0.5^(age/30)，fail-open）+ `decay_tests` 三测试；REST 检索、ContextPack、MCP memory_search 三路收口（前两者经 search_bridged）同过衰减+屏蔽 SQL |
-| A2 Embedding 三级降级 | 仍开放（偏差已记录） | `embedder.rs` 仍 stub；SPEC §3.1.2 三级条文未改——建议 SPEC 回注为现行架构（BM25 + 可选 LLM rerank） |
+| A2 Embedding 三级降级 | ~~仍开放~~ **当日清零（API 档，见文末 A2 处置记录）** | 复审时 `embedder.rs` 仍 stub；后经用户拍板「API embeddings 方案」实现 API 档 + BM25 默认（fastembed 本地档维持平台阻塞登记） |
 | A3 PDF/多模态导入 | **已清零** | 路由分发完整（图片→VLM / pdf→Docling / 其余→本地）；活体 E2E PASS（中文制度 PDF→7s 转换→"总监审批"全文可搜）；错误分型清晰（未配置=清晰拒绝、失败=如实报错、无凭据=400） |
 | A4 Markdown 导出 | **已清零** | `render_markdown` + `GET /v1/export?format=markdown` + UI 按钮；活体 200 / text/markdown |
 | A5 文档级生效期/废止 | **已清零** | 迁移 009 + 摄取注册 + 检索期宽容屏蔽 + list 治理状态 + UI 表单；REST/桥接/ContextPack/MCP/deep 补召回（本轮）全同口径 |
@@ -155,7 +155,7 @@
 
 - **encoding_rs + reqwest-multipart**：SPEC §1.1 锁死选型未列的增补（用户 2026-12-10 批"依赖批"）；仅用于文档解析/解析服务适配层，不触核心真相源路径。
 - **parser-service.json 权限**：unix 0600；Windows 无等价权限面（文件仅 base_url/可选 api_key/timeout/extensions；api_key 可空、默认姿态为无 key 回环服务）。
-- **A2 fastembed**：windows-gnu 无预编译包 → embedding 现为 BM25 stub + 可选 LLM rerank；建议 SPEC 条文回注现行架构（原偏差登记维持）。
+- **A2 fastembed**：windows-gnu 无预编译包 → 本地档维持平台阻塞。**API 档已实现（2026-12-10 用户拍板，见 A2 处置记录）**：配 embedding_model 后检索 = BM25 ∪ 向量 RRF 融合；未配置恒纯 BM25（铁律 8 fail-soft）。
 - **目录结构**：adapters 在仓库根 `adapters/`，非 SPEC §1.2 的 `packages/adapters`（C16，已登记）。
 
 ### 本轮验证与结论
@@ -164,3 +164,17 @@
 - release 重建（b9f5226）后主 daemon 重启（pid 7576）活体回归：health 200；fast/deep 检索"记忆"各 1 hit（UTF-8 正确编码口径——Git Bash 内联中文会转码失真致 0 命中，系 shell 编码坑非回归）；parser-service configured=true（api_key 不回显）；docling /health ok；export markdown 渲染全部 7 新表节 + ingested_documents；二进制 50,735,616 B = 48.39 MiB。
 - **结论：缺口清零。** 上轮 6 硬缺口中 A1/A3/A4/A5 全部清零（代码+测试+活体三证）；A2（平台限制）与 A6（外部依赖）维持"登记开放"；二轮新发现 12 项全部处置（6 修 6 登记），**无新增硬缺口**。已知留尾不变：C17/C19/C20 UI 口径、KPI 对抗集、mac/linux 交叉打包（外部 CI）、distill 候选待处理。
 | 仍遗留 | 低优口径偏差（C1-C16 等）维持"记录即可"；C17 diff 门控等宿主接入（A6 阻塞）；mac/linux 交叉打包验收依赖外部 CI | 本报告 C/E 节 |
+
+---
+
+## A2 处置记录（2026-12-10，用户拍板「API embeddings 方案」）
+
+**实现**（SPEC §3.1.2 首档；分层原则：core 纯存储+融合零触网，网络聚合 server）：
+- **客户端**：cogmem-server `embed_api` — OpenAI 兼容 `POST {base}/embeddings`（custom/deepseek 方言；anthropic 无 embeddings 端点 = 不可用）。凭据复用 credentials.json，新增 `embedding_model` 字段（空 = 向量档关闭）；设置页 ProviderPanel 加字段（UI 明示"留空 = 纯 BM25"）。
+- **存储**：迁移 010 `unit_embeddings`（PK unit_id、f32 小端、按 model_id 过滤——换模型旧向量自动失效重嵌）。派生数据不入 OKF 导出（同 search_fts 口径，可无损重建）。
+- **检索**：`backup::search_with_query_embedding` — BM25 ∪ 向量召回 **RRF 融合（k=60）**；文档屏蔽/情景衰减/muted 口径两侧一致（衰减乘入余弦，铁律 2 同律）；**qvec=None 时与纯 BM25 逐字一致**（存量测试原样护栏）。向量独有命中（语义相近、词面零重叠）= 向量层增量价值。
+- **收口点**：REST search、ContextPack（chat / context-pack 路由）、MCP memory_search/context_pack 全部接查询向量——查询路径 5s 超时静默降级（热路径不等待），token 计入当日计量（C13 口径）。
+- **重建**：`POST /v1/embed/rebuild`（admin 档；分批 64 选「活跃未静音且缺当前模型向量」→ 嵌入 → 经 Writer Actor 落库；无配置 = 清晰拒绝、API 失败 = 如实报错带已嵌入数、幂等）。覆盖率入 `/v1/diagnostics` embeddings 节。
+- **仍留**：fastembed 本地档（windows-gnu 无 ONNX 预编译，平台阻塞维持登记）；C19 面板级 Embedding 降级指示（diagnostics JSON 面已覆盖状态）。
+
+**验证**：core 新 6 测试（codec 往返/模型切换重嵌/同模型召回+正交排除/屏蔽与静音/衰减沉底/RRF 融合）+ server 新 3 E2E（mock 端点全链路：rebuild→向量独有召回→幂等→计量→覆盖率；零配置清晰拒绝；API 失败诚实+检索不受累）。core 178+24、server 全量（含 embeddings 3）全绿。

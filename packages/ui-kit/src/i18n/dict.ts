@@ -87,7 +87,6 @@ export const zh = {
   "act.type.impasse": "僵局求证",
   "home.search": "搜索",
   "home.search.title": "打开命令面板（Ctrl+K）",
-  "home.ask.disabled": "AI 对话提问将在后续版本开放，此输入框暂不可用。",
 
   "skills.subtitle": "从你的经验中提炼出的可复用流程",
   "skills.intro.desc":
@@ -151,18 +150,6 @@ export const zh = {
   "digest.subtitle": "提案与中断的批量审阅裁决",
   "advice.subtitle": "动作预检：制度引文与经验提示",
   "impasse.subtitle": "断点裁决与规则提案",
-
-  "empty.materials.title": "资料视图",
-  "empty.materials.desc": "外部资料的摄取与浏览将在后续版本交付。",
-  "empty.graph.title": "图谱视图",
-  "empty.graph.desc": "知识图谱可视化将在后续版本交付。",
-  "empty.wiki.title": "知识库视图",
-  "empty.wiki.desc": "主题页生成与知识树浏览将在后续版本交付。",
-  "empty.chat.title": "助手视图",
-  "empty.chat.desc": "带记忆引用的对话将在后续版本交付。",
-  "empty.identity.title": "身份（此面尚未完成）",
-  "empty.identity.desc":
-    "身份档案计划聚合睡眠巩固生成的结晶（悟晶）与蒸馏分诊提取的偏好。当前可在「记忆」页按类型 crystal 筛选查看结晶；结晶由「技能 → 运行与运维 → Dry-run 沙箱回放」（/v1/sleep/run）生成。",
 
   /* ── P2 记忆视图追加区（并发合并：新键只加在本块内） ── */
   "memories.title": "记忆",
@@ -457,7 +444,6 @@ export const zh = {
 
   "home.feed.title": "最近活动",
   "home.feed.empty": "暂无近期活动。",
-  "home.feed.memory": "记忆",
   "home.feed.event": "事件",
   "home.briefing.title": "AI 晨报",
   "home.briefing.empty": "今日尚无晨报；睡眠巩固后生成。",
@@ -779,7 +765,6 @@ export const zh = {
   "digest.cleanup.selectall": "全选",
   "digest.cleanup.mute": "静音",
   "digest.cleanup.delete": "删除",
-  "digest.cleanup.notready": "清理后端未就绪（并行增量，端点尚未合并；接线已按契约完成）",
   "digest.cleanup.select.first": "先勾选条目",
   "digest.cleanup.applied": "清理完成：{action} {n} 条",
   "digest.report": "批量结果",
@@ -890,7 +875,6 @@ export const en: Record<MsgKey, string> = {
   "act.type.impasse": "Impasse",
   "home.search": "Search",
   "home.search.title": "Open command palette (Ctrl+K)",
-  "home.ask.disabled": "AI chat ships in a later release. This bar is not active yet.",
 
   "skills.subtitle": "Reusable routines distilled from your experience",
   "skills.intro.desc":
@@ -957,18 +941,6 @@ export const en: Record<MsgKey, string> = {
   "digest.subtitle": "Batch review of proposals and interventions",
   "advice.subtitle": "Precheck for actions: policy citations and advisories",
   "impasse.subtitle": "Resolve impasses and turn choices into rule proposals",
-
-  "empty.materials.title": "Materials",
-  "empty.materials.desc": "Ingesting and browsing external materials ships in a later release.",
-  "empty.graph.title": "Graph",
-  "empty.graph.desc": "Knowledge graph visualization ships in a later release.",
-  "empty.wiki.title": "Knowledge Base",
-  "empty.wiki.desc": "Topic-page generation and knowledge-tree browsing ship in a later release.",
-  "empty.chat.title": "Assistant",
-  "empty.chat.desc": "Chat with memory citations ships in a later release.",
-  "empty.identity.title": "Identity (not yet complete)",
-  "empty.identity.desc":
-    "The identity profile will aggregate crystals from nightly consolidation and preferences from distill triage. Crystals are already browsable in Memories filtered by type crystal; they are produced by sleep consolidation (Skills → Runtime & ops → Dry-run replay, or /v1/sleep/run).",
 
   /* ── P2 memories view append block (concurrent-merge safe) ── */
   "memories.title": "Memories",
@@ -1271,7 +1243,6 @@ export const en: Record<MsgKey, string> = {
 
   "home.feed.title": "Recent activity",
   "home.feed.empty": "Nothing recent.",
-  "home.feed.memory": "Memory",
   "home.feed.event": "Event",
   "home.briefing.title": "AI briefing",
   "home.briefing.empty": "No briefing yet today; the sleep worker writes one.",
@@ -1597,8 +1568,6 @@ export const en: Record<MsgKey, string> = {
   "digest.cleanup.selectall": "Select all",
   "digest.cleanup.mute": "Mute",
   "digest.cleanup.delete": "Delete",
-  "digest.cleanup.notready":
-    "Cleanup backend not ready (parallel increment; endpoints not merged yet — wiring follows the contract)",
   "digest.cleanup.select.first": "Select items first",
   "digest.cleanup.applied": "Cleanup done: {action} {n}",
   "digest.report": "Batch report",

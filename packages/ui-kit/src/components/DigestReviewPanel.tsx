@@ -42,7 +42,6 @@ export default function DigestReviewPanel() {
   const [scanItems, setScanItems] = useState<CleanupItem[] | null>(null);
   const [cleanupSelected, setCleanupSelected] = useState<Set<string>>(new Set());
   const [cleanupError, setCleanupError] = useState("");
-  const [cleanupNotReady, setCleanupNotReady] = useState(false);
 
   const load = async () => {
     setError("");
@@ -131,21 +130,15 @@ export default function DigestReviewPanel() {
     }
   };
 
-  // FX2：低风险清理扫描（并行增量契约；404 = 端点未合并，如实提示）
+  // FX2：低风险清理扫描（端点已合并；错误如实呈现）
   const scan = async () => {
     setCleanupError("");
-    setCleanupNotReady(false);
     try {
       const r = await api.get("/v1/digest/machine-scan");
       setScanItems(Array.isArray(r.items) ? r.items : []);
       setCleanupSelected(new Set());
     } catch (e: any) {
-      if (e instanceof ApiError && e.status === 404) {
-        setCleanupNotReady(true);
-        setScanItems(null);
-      } else {
-        setCleanupError(String(e.message ?? e));
-      }
+      setCleanupError(String(e.message ?? e));
     }
   };
 
@@ -449,11 +442,6 @@ export default function DigestReviewPanel() {
                 </>
               )}
             </div>
-            {cleanupNotReady && (
-              <div className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn-fg)]">
-                {t("digest.cleanup.notready")}
-              </div>
-            )}
             {cleanupError && (
               <span className="text-sm text-[var(--danger-fg)]">
                 {cleanupError}

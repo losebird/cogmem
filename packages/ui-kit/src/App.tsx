@@ -20,9 +20,8 @@ import MaterialsView from "./components/MaterialsView";
 import IdentityView from "./components/IdentityView";
 import { I18nProvider, useI18n } from "./i18n";
 import { useShellPrefs, type ShellPrefs } from "./prefs";
-import { ALL_ENTRIES, PLACEHOLDER_KEYS, type ViewId } from "./shell/nav";
+import { ALL_ENTRIES, type ViewId } from "./shell/nav";
 import { CommandPalette, type PaletteItem } from "./shell/CommandPalette";
-import { EmptyState } from "./shell/EmptyState";
 import { Home } from "./shell/Home";
 import { Sidebar } from "./shell/Sidebar";
 import { TopBar } from "./shell/TopBar";
@@ -325,17 +324,6 @@ function Shell({
         return <MaterialsView />;
       case "identity":
         return <IdentityView />;
-      default: {
-        const k = PLACEHOLDER_KEYS[view];
-        const e = ALL_ENTRIES.find((x) => x.id === view);
-        return (
-          <EmptyState
-            icon={e?.icon ?? "box"}
-            title={t(k.title)}
-            desc={t(k.desc)}
-          />
-        );
-      }
     }
   };
 

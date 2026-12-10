@@ -504,7 +504,9 @@ export default function GraphView(): ReactElement {
   const objSizeRef = useRef(objSize);
   const userMovedRef = useRef(false); // 用户手动缩放/平移后停止自动 fit
   const sizeRef = useRef(size);
-  const dragRef = useRef({ active: false, moved: 0, lastX: 0, lastY: 0 });
+  // node >= 0：正在拖节点（直接搬位置+重热）；否则拖空白=平移
+  const dragRef = useRef({ active: false, moved: 0, lastX: 0, lastY: 0, node: -1 });
+  const objDragRef = useRef({ active: false, moved: 0, lastX: 0, lastY: 0, node: -1 });
 
   const load = () => {
     api
@@ -688,7 +690,8 @@ export default function GraphView(): ReactElement {
     const edges = objLinks
       .filter((l: any) => ids.has(l.from) && ids.has(l.to))
       .map((l: any) => ({ source: l.from as string, target: l.to as string, confidence: 1 }));
-    return createForceSim(nodes, edges);
+    // spread 1.4：对象图链接密（31×70），放大布局尺度避免中心糊团
+    return createForceSim(nodes, edges, 1.4);
   }, [objects, objLinks]);
 
   useEffect(() => {
@@ -777,13 +780,16 @@ export default function GraphView(): ReactElement {
     });
   }, [objFrame, objSim, objTr, objSize, objects, selObj, tab]);
 
-  const onObjClick = (e: RMouseEvent) => {
-    if (!objSim || !objCanvasRef.current) return;
-    const rect = objCanvasRef.current.getBoundingClientRect();
+  // ── 本体图交互：拖节点 / 拖空白平移 / 点击选对象 ──
+  const toObjWorld = (e: RMouseEvent) => {
+    const rect = objCanvasRef.current!.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
-    const wx = (mx - objTr.x) / objTr.k;
-    const wy = (my - objTr.y) / objTr.k;
+    return { mx, my, wx: (mx - objTr.x) / objTr.k, wy: (my - objTr.y) / objTr.k };
+  };
+
+  const objHit = (wx: number, wy: number): string | null => {
+    if (!objSim) return null;
     const tol = 6 / objTr.k;
     let best: string | null = null;
     let bestD = Infinity;
@@ -795,7 +801,55 @@ export default function GraphView(): ReactElement {
         best = nd.id;
       }
     }
-    setSelObj(best);
+    return best;
+  };
+
+  const onObjDown = (e: RMouseEvent) => {
+    if (!objSim) return;
+    const { wx, wy } = toObjWorld(e);
+    const hit = objHit(wx, wy);
+    objDragRef.current = {
+      active: true,
+      moved: 0,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      node: hit !== null ? (objSim.indexOf.get(hit) ?? -1) : -1,
+    };
+  };
+
+  const onObjMove = (e: RMouseEvent) => {
+    const d = objDragRef.current;
+    if (!d.active) return;
+    const dx = e.clientX - d.lastX;
+    const dy = e.clientY - d.lastY;
+    d.moved += Math.abs(dx) + Math.abs(dy);
+    d.lastX = e.clientX;
+    d.lastY = e.clientY;
+    if (d.node >= 0 && objSim) {
+      const { wx, wy } = toObjWorld(e);
+      const nd = objSim.nodes[d.node];
+      nd.x = wx;
+      nd.y = wy;
+      nd.vx = 0;
+      nd.vy = 0;
+      objSim.reheat(0.3);
+      objSim.tick();
+      objSim.tick();
+      setObjFrame((f) => f + 1);
+    } else if (d.moved > 3) {
+      setObjTr((tr) => ({ ...tr, x: tr.x + dx, y: tr.y + dy }));
+      objMovedRef.current = true;
+    }
+  };
+
+  const onObjUp = (e: RMouseEvent) => {
+    const d = objDragRef.current;
+    d.active = false;
+    d.node = -1;
+    if (d.moved > 3) return; // 拖拽，不算点击
+    if (!objSim) return;
+    const { wx, wy } = toObjWorld(e);
+    setSelObj(objHit(wx, wy));
   };
 
   // 尺寸变化重新 fit（用户未手动调整时）
@@ -892,7 +946,19 @@ export default function GraphView(): ReactElement {
       d.moved += Math.abs(dx) + Math.abs(dy);
       d.lastX = e.clientX;
       d.lastY = e.clientY;
-      if (d.moved > 3) {
+      if (d.node >= 0 && sim) {
+        // 拖节点：搬到光标 + 重热，邻居随之收敛
+        const { wx, wy } = toWorld(e);
+        const nd = sim.nodes[d.node];
+        nd.x = wx;
+        nd.y = wy;
+        nd.vx = 0;
+        nd.vy = 0;
+        sim.reheat(0.3);
+        sim.tick();
+        sim.tick();
+        setFrame((f) => f + 1);
+      } else if (d.moved > 3) {
         setTransform((tr) => ({ ...tr, x: tr.x + dx, y: tr.y + dy }));
         userMovedRef.current = true;
       }
@@ -904,12 +970,25 @@ export default function GraphView(): ReactElement {
   };
 
   const onDown = (e: RMouseEvent) => {
-    dragRef.current = { active: true, moved: 0, lastX: e.clientX, lastY: e.clientY };
+    let node = -1;
+    if (sim) {
+      const { wx, wy } = toWorld(e);
+      const hit = hitNode(wx, wy);
+      if (hit !== null) node = sim.indexOf.get(hit) ?? -1;
+    }
+    dragRef.current = {
+      active: true,
+      moved: 0,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      node,
+    };
   };
 
   const onUp = (e: RMouseEvent) => {
     const d = dragRef.current;
     d.active = false;
+    d.node = -1;
     if (d.moved > 3 || !sim || !ov) return; // 拖拽平移，不算点击
     const { wx, wy } = toWorld(e);
     const nodeHit = hitNode(wx, wy);
@@ -1252,7 +1331,7 @@ export default function GraphView(): ReactElement {
         <div className="flex flex-col gap-3">
           <div
             ref={objWrapRef}
-            className="relative h-[320px] shrink-0 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)]"
+            className="relative h-[460px] shrink-0 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)]"
           >
             {objects === null ? (
               <p className="p-4 text-sm text-[var(--muted)]">…</p>
@@ -1264,7 +1343,9 @@ export default function GraphView(): ReactElement {
               <canvas
                 ref={objCanvasRef}
                 className="h-full w-full cursor-pointer"
-                onPointerUp={onObjClick}
+                onPointerDown={onObjDown}
+                onPointerMove={onObjMove}
+                onPointerUp={onObjUp}
               />
             )}
           </div>

@@ -48,6 +48,8 @@ export interface ForceSim {
   alpha: number;
   tick(): void;
   converged: boolean;
+  /** 外部重热（节点拖拽等）：抬升 alpha 恢复退火收敛。 */
+  reheat(a: number): void;
 }
 
 /** mulberry32：小而快的确定性 PRNG。 */
@@ -102,12 +104,30 @@ interface SeedEdge {
  * 构建力导向模拟器。nodes/edges 来自 /v1/graph/overview（REST 契约不变）。
  * 半径 r 在此统一计算（重要度 + 度归一化），渲染与碰撞共用，保证视觉层级一致。
  */
-export function createForceSim(nodes: SeedNode[], edges: SeedEdge[]): ForceSim {
+/** 力参数（模块常量为基准；spread 放大布局尺度：斥力域/弹簧原长/播种半径）。 */
+interface ForceParams {
+  cell: number;
+  repK: number;
+  collideK: number;
+  restBase: number;
+  springK: number;
+  gravity: number;
+}
+
+export function createForceSim(nodes: SeedNode[], edges: SeedEdge[], spread = 1): ForceSim {
   // 稳定顺序（按 id），保证确定性。
   const order = nodes.map((_, i) => i).sort((i, j) => (nodes[i].id < nodes[j].id ? -1 : nodes[i].id > nodes[j].id ? 1 : 0));
   const sorted = order.map((i) => nodes[i]);
   const indexOf = new Map<string, number>();
   sorted.forEach((n, i) => indexOf.set(n.id, i));
+  const params: ForceParams = {
+    cell: REPULSIVE_RANGE * spread,
+    repK: REPULSIVE_K,
+    collideK: COLLIDE_K,
+    restBase: SPRING_REST * spread,
+    springK: SPRING_K,
+    gravity: GRAVITY,
+  };
 
   // 归一化基准。
   let maxImp = 0;
@@ -126,7 +146,7 @@ export function createForceSim(nodes: SeedNode[], edges: SeedEdge[]): ForceSim {
     return { id: n.id, x: 0, y: 0, vx: 0, vy: 0, r, community: n.community };
   });
 
-  seedPositions(fnodes, rng);
+  seedPositions(fnodes, rng, spread);
 
   const fedges: ForceEdge[] = [];
   const seen = new Set<string>();
@@ -152,15 +172,18 @@ export function createForceSim(nodes: SeedNode[], edges: SeedEdge[]): ForceSim {
       return alpha <= 0.001;
     },
     tick() {
-      alpha = step(fnodes, fedges, alphaDecay, alpha);
+      alpha = step(fnodes, fedges, alphaDecay, alpha, params);
       sim.alpha = alpha;
+    },
+    reheat(a: number) {
+      alpha = Math.max(alpha, a);
     },
   };
   return sim;
 }
 
 /** 叶序布种：社区质心排布 + 社区内黄金角螺旋；孤立节点（无社区）中央叶序盘。 */
-function seedPositions(nodes: ForceNode[], rng: () => number): void {
+function seedPositions(nodes: ForceNode[], rng: () => number, spread = 1): void {
   const byComm = new Map<number, number[]>();
   const iso: number[] = [];
   nodes.forEach((n, i) => {
@@ -175,22 +198,22 @@ function seedPositions(nodes: ForceNode[], rng: () => number): void {
 
   if (byComm.size === 0) {
     // 全部孤立：中央叶序盘，读作「记忆星野」而非一环。
-    phyllotaxis(nodes, iso, 0, 0, 26 + 7 * Math.sqrt(iso.length), rng);
+    phyllotaxis(nodes, iso, 0, 0, (26 + 7 * Math.sqrt(iso.length)) * spread, rng);
     return;
   }
 
   const comms = [...byComm.keys()].sort((a, b) => a - b);
-  const ringR = 60 + 26 * Math.sqrt(nodes.length);
+  const ringR = (60 + 26 * Math.sqrt(nodes.length)) * spread;
   comms.forEach((c, i) => {
     const members = byComm.get(c)!;
     const ang = (2 * Math.PI * i) / comms.length - Math.PI / 2;
     const ccx = comms.length > 1 ? ringR * Math.cos(ang) : 0;
     const ccy = comms.length > 1 ? ringR * Math.sin(ang) * 0.82 : 0;
-    phyllotaxis(nodes, members, ccx, ccy, 22 + 6 * Math.sqrt(members.length), rng);
+    phyllotaxis(nodes, members, ccx, ccy, (22 + 6 * Math.sqrt(members.length)) * spread, rng);
   });
   if (iso.length > 0) {
     // 孤立节点撒在社区环外圈，力导向会再收编。
-    const outer = ringR + 90;
+    const outer = ringR + 90 * spread;
     iso.forEach((idx, j) => {
       const ang = (2 * Math.PI * j) / iso.length + rng() * 0.5;
       nodes[idx].x = outer * Math.cos(ang);
@@ -224,12 +247,13 @@ function step(
   edges: ForceEdge[],
   alphaDecay: number,
   alpha: number,
+  p: ForceParams,
 ): number {
   const n = nodes.length;
   if (n === 0 || alpha <= 0.001) return alpha;
 
   // 1) 空间网格。
-  const cell = REPULSIVE_RANGE;
+  const cell = p.cell;
   const grid = new Map<number, number[]>();
   for (let i = 0; i < n; i++) {
     const key = gridKey(Math.floor(nodes[i].x / cell), Math.floor(nodes[i].y / cell));
@@ -263,9 +287,9 @@ function step(
           const d = Math.sqrt(d2);
           const ux = dx / d;
           const uy = dy / d;
-          let mag = REPULSIVE_K * (1 - d / cell);
+          let mag = p.repK * (1 - d / cell);
           const minDist = a.r + b.r + 2;
-          if (d < minDist) mag += COLLIDE_K * (minDist - d);
+          if (d < minDist) mag += p.collideK * (minDist - d);
           const fx = ux * mag * alpha;
           const fy = uy * mag * alpha;
           a.vx += fx;
@@ -284,8 +308,8 @@ function step(
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const d = Math.sqrt(dx * dx + dy * dy) || 0.01;
-    const rest = SPRING_REST * (1.25 - 0.5 * e.w);
-    const k = SPRING_K * (0.4 + 0.6 * e.w);
+    const rest = p.restBase * (1.25 - 0.5 * e.w);
+    const k = p.springK * (0.4 + 0.6 * e.w);
     const f = (k * (d - rest) * alpha) / d;
     const fx = dx * f;
     const fy = dy * f;
@@ -308,8 +332,8 @@ function step(
 
   // 5) 引力/向心 + 积分。
   for (const nd of nodes) {
-    nd.vx -= nd.x * GRAVITY * alpha;
-    nd.vy -= nd.y * GRAVITY * alpha;
+    nd.vx -= nd.x * p.gravity * alpha;
+    nd.vy -= nd.y * p.gravity * alpha;
     if (nd.community >= 0) {
       const c = commSum.get(nd.community);
       if (c && c.n > 1) {

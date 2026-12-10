@@ -11,7 +11,7 @@
 use cogmem_core::cognition::arbiter::{
     PrecheckRequest, SkillMatchRequest, precheck, skill_match,
 };
-use cogmem_core::cognition::context_assembler::{Intent, assemble};
+use cogmem_core::cognition::context_assembler::{Intent, assemble_with_query_embedding};
 use cogmem_core::error::CogMemError;
 use cogmem_core::ontology::policy_compiler::{PolicyInput, propose_policy};
 use cogmem_core::ontology::proposal::insert_proposal;
@@ -200,9 +200,12 @@ impl CogmemMcp {
     async fn memory_search(&self, Parameters(p): Parameters<SearchParams>) -> String {
         let engine = self.state.engine.clone();
         let ws = self.ws(p.workspace_id);
+        // A2 向量档（fail-soft）：未配置/失败 → None = 纯 BM25
+        let qvec = crate::embed_api::query_embedding(&self.state, &p.query).await;
         let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
             let conn = engine.read_conn()?;
-            let hits = backup::search(&conn, &ws, &p.query, p.limit)?;
+            let hits =
+                backup::search_with_query_embedding(&conn, &ws, &p.query, p.limit, qvec.as_ref())?;
             Ok(json!({ "ok": true, "hits": hits }))
         });
         envelope(fut).await
@@ -319,15 +322,23 @@ impl CogmemMcp {
     async fn context_pack(&self, Parameters(p): Parameters<FsRecallParams>) -> String {
         let engine = self.state.engine.clone();
         let ws = self.ws(p.workspace_id);
+        // A2 向量档（fail-soft）：与 REST context-pack 同一查询向量口径
+        let qvec = match p.query.as_deref() {
+            Some(qt) if !qt.trim().is_empty() => {
+                crate::embed_api::query_embedding(&self.state, qt).await
+            }
+            _ => None,
+        };
         let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
             let conn = engine.read_conn()?;
-            let pack = assemble(
+            let pack = assemble_with_query_embedding(
                 &conn,
                 &Intent {
                     workspace_id: ws,
                     query: p.query,
                     ..Default::default()
                 },
+                qvec.as_ref(),
             )?;
             let mut v = serde_json::to_value(&pack)?;
             v["ok"] = json!(true);

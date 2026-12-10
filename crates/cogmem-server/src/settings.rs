@@ -141,6 +141,7 @@ async fn get_llm_settings(State(state): State<AppState>) -> Response {
             "base_url_set": c.base_url.as_deref().unwrap_or("").trim().chars().count() > 0,
             "bearer_auth": c.bearer_auth,
             "rerank": c.rerank,
+            "embedding_model": c.embedding_model,
         }),
         None => json!({ "configured": false }),
     })
@@ -163,6 +164,9 @@ struct LlmBody {
     /// custom 服务商显示名（仅展示，不参与路由）
     #[serde(default)]
     label: Option<String>,
+    /// Embedding 模型名（A2 API embeddings 档；空 = 向量路径关闭，检索纯 BM25）
+    #[serde(default)]
+    embedding_model: Option<String>,
 }
 
 impl LlmBody {
@@ -182,6 +186,7 @@ impl LlmBody {
             base_url: self.base_url.clone(),
             bearer_auth: self.bearer_auth,
             label: self.label.clone(),
+            embedding_model: self.embedding_model.clone(),
         };
         c.validated()?;
         // 离线构造复验（provider 方言支持面）
@@ -443,6 +448,24 @@ async fn diagnostics(State(state): State<AppState>) -> Response {
                   + (SELECT COUNT(*) FROM event_traces WHERE event_type != 'tombstone')",
         )?;
         let onboarding_done = home.join("onboarding.json").exists();
+        // A2 向量层覆盖率（诊断）：未配 embedding_model → configured=false（纯 BM25 默认）
+        let embed_model = Credentials::load(&home)
+            .and_then(|c| c.embedding_model.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let embeddings = match &embed_model {
+            Some(m) => {
+                let (vec_n, total) =
+                    cogmem_core::embed::embedder::embedding_coverage(&conn, m).unwrap_or((0, 0));
+                json!({
+                    "configured": true,
+                    "model": m,
+                    "vectorized": vec_n,
+                    "active_units": total,
+                })
+            }
+            None => json!({ "configured": false }),
+        };
         Ok(json!({
             "db_bytes": db_bytes,
             "counts": {
@@ -462,6 +485,7 @@ async fn diagnostics(State(state): State<AppState>) -> Response {
                 "consistent": fts_exists && fts_rows == expected,
             },
             "credentials_configured": Credentials::load(&home).is_some(),
+            "embeddings": embeddings,
             "onboarding_completed": onboarding_done,
             "projection": projection.map(|p| serde_json::to_value(p).unwrap_or(Value::Null)),
         }))

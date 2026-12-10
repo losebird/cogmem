@@ -89,17 +89,20 @@ async fn chat(State(state): State<AppState>, Json(body): Json<ChatBody>) -> Resp
 
     // 检索（ContextPack）+ today.md 摘要：同一只读连接，阻塞任务让路
     let engine = state.engine.clone();
+    // A2 向量档（fail-soft）：与 search 处理器同一查询向量口径
+    let qvec = crate::embed_api::query_embedding(&state, &question).await;
     let q = question.clone();
     let w = ws.clone();
     let fut = tokio::task::spawn_blocking(move || -> Result<(Value, String)> {
         let conn = engine.read_conn()?;
-        let pack = context_assembler::assemble(
+        let pack = context_assembler::assemble_with_query_embedding(
             &conn,
             &Intent {
                 workspace_id: w.clone(),
                 query: Some(q),
                 ..Default::default()
             },
+            qvec.as_ref(),
         )?;
         let today = vfs::render_today(&conn, &w, "default")?;
         Ok((serde_json::to_value(&pack)?, today))

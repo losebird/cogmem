@@ -31,6 +31,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/redact/preview", post(redact_preview))
         .route("/v1/redact/commit", post(redact_commit))
         .route("/v1/rebuild", post(rebuild))
+        // A2 向量索引重建（admin；API embeddings 档，派生数据可无损重建）
+        .route("/v1/embed/rebuild", post(crate::embed_api::embed_rebuild))
         .route("/v1/search", get(search))
         .route("/v1/fs/ls", get(fs_ls))
         .route("/v1/fs/cat", get(fs_cat))
@@ -544,9 +546,18 @@ async fn cognition_context_pack(
     let engine = state.engine.clone();
     // LLM 重排所需的查询词快照（intent 稍后 move 进阻塞任务）
     let query = intent.query.clone();
+    // A2 向量档（fail-soft）：与 search 处理器同一查询向量口径
+    let qvec = match query.as_deref() {
+        Some(qt) if !qt.trim().is_empty() => crate::embed_api::query_embedding(&state, qt).await,
+        _ => None,
+    };
     let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
         let conn = engine.read_conn()?;
-        let pack = cogmem_core::cognition::context_assembler::assemble(&conn, &intent)?;
+        let pack = cogmem_core::cognition::context_assembler::assemble_with_query_embedding(
+            &conn,
+            &intent,
+            qvec.as_ref(),
+        )?;
         Ok(serde_json::to_value(pack)?)
     });
     match fut.await {
@@ -828,10 +839,14 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     let limit = q.limit;
     let t0 = std::time::Instant::now();
     let deep = q.mode.as_deref() == Some("deep");
+    // A2 向量档（fail-soft）：查询向量 → RRF 融合；未配置/不可用/失败 →
+    // None = 纯 BM25（铁律 8；5s 超时，热路径不等待）
+    let qvec = crate::embed_api::query_embedding(&state, &query).await;
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
         // 桥接感知检索：显式 memory_bridges 的跨区命中带 via_bridge 归因
-        let mut hits = cogmem_core::store::bridges::search_bridged(&conn, &ws, &query_c, limit)?;
+        let mut hits =
+            cogmem_core::store::bridges::search_bridged(&conn, &ws, &query_c, limit, qvec.as_ref())?;
         if deep {
             // 召回扩展（确定性、零 LLM）：标签子串或 gist 子串命中补入。
             // 文档屏蔽与 backup::search 同口径（宽容过滤：仅注册行明示

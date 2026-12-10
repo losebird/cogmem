@@ -29,8 +29,9 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/mcp" {
         return Some(Scope::AgentStandard);
     }
-    // redact 全家桶仅 admin（外部 Agent 无权调用 /redact，SPEC §4.1）
-    if path.starts_with("/v1/redact/") || path == "/v1/rebuild" {
+    // redact 全家桶仅 admin（外部 Agent 无权调用 /redact，SPEC §4.1）；
+    // 向量索引重建同属治理动作（消耗当日 token 预算）
+    if path.starts_with("/v1/redact/") || path == "/v1/rebuild" || path == "/v1/embed/rebuild" {
         return Some(Scope::Admin);
     }
     // 澄清卡裁决仅 admin（路径含动态 id）

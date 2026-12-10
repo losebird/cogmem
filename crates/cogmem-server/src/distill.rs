@@ -11,7 +11,6 @@
 //! 能力分级见 `auth::min_scope_for`：GET 只读档，入队/消费/裁决为治理
 //! 动作仅 admin。
 
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -240,11 +239,8 @@ pub async fn llm_process_next(state: &AppState, ws: &str) -> Result<Option<Value
     let model = router.reflex_model.clone();
     let report = state.engine.writer().distill_llm_ingest(ws, &qid, &model, llm_verdicts)?;
 
-    // 5) token 计量（与 Critic/rerank 同源）
-    state
-        .metrics
-        .llm_tokens_spent
-        .fetch_add(tokens, Ordering::Relaxed);
+    // 5) token 计量（与 Critic/rerank 同源；当日计数跨日自动清零）
+    state.metrics.add_llm_tokens(tokens);
     Ok(Some(serde_json::to_value(report)?))
 }
 

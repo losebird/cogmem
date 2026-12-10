@@ -5,8 +5,6 @@
 //! 有凭据时经 [`crate::state::AppState::llm`] 双模型路由的 synthesis 模型作答，
 //! 提示词注入制度 100% 全量条目与记忆命中（ID 供回答内引用）。
 
-use std::sync::atomic::Ordering;
-
 use axum::extract::{Path, State};
 use axum::Router;
 use axum::http::StatusCode;
@@ -125,10 +123,7 @@ async fn chat(State(state): State<AppState>, Json(body): Json<ChatBody>) -> Resp
         let prompt = chat_prompt(&question, &history, &pack);
         match tokio::time::timeout(LLM_TIMEOUT, llm.complete(&prompt, true)).await {
             Ok(Ok(reply)) => {
-                state.metrics.llm_tokens_spent.fetch_add(
-                    reply.input_tokens + reply.output_tokens,
-                    Ordering::Relaxed,
-                );
+                state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
                 v["degraded"] = json!(false);
                 v["mode"] = json!("llm");
                 v["answer"] = json!(reply.text);

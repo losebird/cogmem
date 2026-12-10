@@ -1,0 +1,96 @@
+# CogMem 全量符合性审计报告（PRD + SPEC ↔ 代码）
+
+| 属性 | 内容 |
+| :--- | :--- |
+| 审计日期 | 2026-12-10 |
+| 审计对象 | `UNIVERSAL-COGNITIVE-MEMORY-PRD.md` v1.0（145 行）、`UNIVERSAL-COGNITIVE-MEMORY-SPEC.md` v1.2（502 行） vs 全仓代码 |
+| 审计方法 | 5 路并行只读审查（DDL/技术栈、八大铁律/引擎模块、REST/MCP/鉴权、UI 六模块/宿主适配、PRD 功能清单/KPI），每项要求以 file:line 或测试名举证 |
+| 基线 | commit `21ee8a7`，`target/release/cogmem.exe` 50,562,560 B（48.22 MiB） |
+
+## 总结论
+
+**不是 100% 实现。** 核心引擎符合度很高——SPEC §2 全部 16 张表逐列一致、八大铁律 7/8 完全符合且关键参数（置信公式、0.88 阈值、probe_hops=2、deny>require>warn、compileChecked、800 字置顶上限、24KB ReadBudget、200 行 fs_cat、8KB 卸载阈值）与条文逐字吻合、SPEC 点名的 19 条 REST 路由与 10 个 MCP 工具零缺失、PRD P2 四项全达标。
+
+但存在 **6 处硬性缺口、3 处报告与代码不符、若干口径偏差**。按 PRD/SPEC 条文，答案是"未完全实现"；按工程实质（功能是否可用、是否违反铁律），主体已达标。
+
+---
+
+## A. 硬性缺口（PRD/SPEC 明确要求、代码无实现）
+
+| # | 缺口 | 出处 | 证据 |
+| :-- | :--- | :--- | :--- |
+| A1 | **Episodic 30 天半衰期衰减**：全库无任何 event_traces 老化/淡化/归档代码 | 铁律 2、PRD P1"记忆生命周期" | grep decay/半衰 零命中；VERIFICATION-REPORT 称"由 cargo 支撑"不实 |
+| A2 | **Embedding 三级降级实际只有 BM25 一级**：`embed/embedder.rs` 是单行 TODO stub；API `/embeddings` 层全库无实现；fastembed 为默认关闭的可选 feature | SPEC §3.1.2、§1.1 | embedder.rs:1；Cargo.toml `local-embed` optional；检索真相仅 FTS5 bm25() |
+| A3 | **PDF 导入被显式拒绝**（需 VLM API 或 Docling，均未接） | PRD P0"文档分级导入"含 .pdf；SPEC §3.1.2 | doc_parser.rs:40-42；VERIFICATION-REPORT P0-5 标"达标"不实 |
+| A4 | **Markdown 导出缺失**：只有 JSON 明文导出与 AES-GCM 加密包 | PRD P0"导出为开放可读格式（JSON/Markdown）" | `/v1/export?plain=true` 为 JSON；全仓无 Markdown 导出 |
+| A5 | **文档级生效期/废止替代关系缺失**：过期屏蔽只落在政策层（effective_from/to）与记忆层（superseded），导入的文档本身无生效期/废止属性 | PRD P0"可设置文档生效期与废止替代关系" | policy_compiler.rs:48、evolves.rs:72-82 均非文档级 |
+| A6 | **fde-x-desktop 宿主适配只有蓝图无代码**（SPEC §5.2 的删 dsh-semantic-os、挂二进制、状态条监听等均未实施；文档自述宿主仓库不在本机） | SPEC §5.2、PRD M4 | adapters/fde-x-desktop/ 仅 BLUEPRINT.md 37 行 |
+
+## B. 报告与代码不符（需修正既有文档）
+
+| # | 文档表述 | 代码事实 |
+| :-- | :--- | :--- |
+| B1 | VERIFICATION-REPORT P0-5 PDF 导入"✓达标" | doc_parser.rs:40-42 显式拒绝 PDF（见 A3） |
+| B2 | VERIFICATION-REPORT P1-7 30 天情景淡化"由 cargo 支撑" | 无任何实现（见 A1） |
+| B3 | VERIFICATION-REPORT/TEST-CASES KPI-4"连续 50 次零冗余 ✓达标（对抗/长程测试）" | 黄金测试 `golden_repeated_known_ops_zero_new_memory` 仅 5 次循环；"恶意跳过确认拦截 100%"的对抗集 TEST-CASES 自记"待补"，无专项测试 |
+
+## C. 口径与字面偏差（功能在、实现与条文不完全一致）
+
+**引擎/存储**
+- C1 单写者 Actor 用 `std::sync::mpsc` + 专用线程，非 SPEC 字面的 `tokio::sync::mpsc` + `spawn_blocking`；粒度为每 Engine 实例一个而非每 workspace 一个（actor.rs:406-449，注释自陈语义等价）。
+- C2 keyring 依赖已声明但全库零调用；凭据走**明文** `0600 credentials.json` + zeroize，SPEC §0.2-8 措辞为"0600 独立**加密**凭据文件"。
+- C3 SIGTERM（unix）未实现，仅 ctrl_c/SIGINT；main.rs:5 注释声称支持 SIGTERM 与实现不符。Windows 无 0600 等价权限处理。
+- C4 skill_match 语义分为 bigram Dice 代理而非向量/TextRerank（arbiter.rs:708-710 自注 Phase 3 换）；0.88 阈值机制本身在。
+- C5 VFS 无 `/entities/` 目录（实际 working/traces/beliefs/world/skills 五个），实体走 onto_inspect（vfs.rs:58-62 vs SPEC §3.1.4）。
+- C6 `ontology_anchor` 边族有迁移注释但无生产者（既往已知）。
+- C7 input_json 超 8KB 走截断而非 artifact 卸载（output 侧卸载正常）（actor.rs:737-745）。
+
+**接口面**
+- C8 路由前缀：context-pack、precheck 实挂在 `/v1/cognition/` 下，比 SPEC 多一层。
+- C9 SSE 事件名为 snake_case（`cognition_mode`）而非 SPEC 点号写法（`cognition.mode`）。
+- C10 `cognition.digest_ready` 仅由手动 `/v1/sleep/run` 发布，后台睡眠 worker 周期巩固不发——夜间自动巩固对 SSE 订阅者静默。
+- C11 `/ui` 静态资产免鉴权（SPEC 只豁免 `/v1/health`）；数据面仍全鉴权。
+- C12 REST `POST /v1/memories/propose` 设为 admin，严于 SPEC 的 agent_standard（MCP 工具面符合）。
+- C13 `daily_token_spent` 实为进程生命周期累计，无按日清零；`search_fast_p95_ms` 窗口混入 deep 检索延迟。
+- C14 opentelemetry 为默认关的可选 feature，/v1/metrics 是内置计数器非 OTel 导出。
+- C15 rusqlite 未写 `fts5` feature flag（bundled 已含 FTS5，功能满足）。
+- C16 adapters 在仓库根 `adapters/`，非 SPEC §1.2 的 `packages/adapters`。
+
+**UI**
+- C17 ActionAdvicesBanner"仅修改 rule_fields_json 类字段才提示记住改法"无 diff 门控，静态注释条呈现、委托宿主触发（ActionAdvicesBanner.tsx:297-300）。
+- C18 实例消歧 UI 只读展示，无合并/裁决动作入口（GraphView.tsx:1462-1533）。
+- C19 降级状态展示只覆盖 LLM，无 Embedding 专属降级指示。
+- C20 fs_cat 浏览器是 200 行窗口而非页码分页（无 offset 翻页）。
+
+**其他**
+- C21 二进制 50,562,560 B：MiB 口径 48.22 达标，十进制口径 50.56 MB 略超（既有裁定为 MiB）；较上次测量增大 ~320KB，余量在收窄。
+- C22 "切换连接账号时自动刷新权限边界"仅见 account_fingerprint 记录，无独立权限刷新证据（PRD P0 L1 同步）。
+- C23 link_proposer 为确定性启发式，LLM 增强提案注明 Phase 3 接入（SPEC §3.2.1 要求 rig-core 驱动生成草稿；rig-core 本身已在用，见下）。
+
+## D. 符合面摘要（达标项，证据详见各审计分册）
+
+- **SPEC §2 DDL**：16 张表与条文逐列一致，db.rs 经 `include_str!` 与 migrations 同源，无双源漂移；新增 8 张表（threads/distill/graph_stats/wiki/chat/tokens/distill_judgments 等）为演进增量。
+- **八大铁律**：1/3/4/5/6/7/8 完全符合（铁律 2 缺 Episodic 衰减，见 A1）。级联 Tombstone、RYOW Outbox 顺序、单调合并拒绝放宽、compileChecked 拒恶意表达式、三档 403 强制执行均有黄金测试+活体双证。
+- **技术栈**：§1.1 锁死选型全部在位；**rig-core 实际在用**（model_router.rs:11-102，此前"被自研替代"的猜测不成立——LlmRouter 是其上的封装）。唯一实质替代是 fastembed（windows-gnu 无 ONNX 产物→LLM rerank，已知偏差）。
+- **接口面**：SPEC 点名路由/工具/事件/指标零缺失，另交付约 40 条 SPEC 未点名的追加路由与 1 个追加 MCP 工具（context_pack）。
+- **PRD 功能**：P0 七项 5✅ 2◐（工作区隔离缺 Markdown 导出、文档导入缺 PDF/文档级生效期）；P1 七项 6✅ 1◐（生命周期缺 30 天淡化）；P2 四项全 ✅（技能自进化、知识结晶、因果血缘、跨区桥接）。
+- **KPI 实测**：冷启动 58ms/50ms（<500ms ✅）；万条压测 client P95 30.2ms、server fast P95 5ms（<100ms ✅）；today.md 降级读 P95 16.4ms（<30ms ✅）；删索引重建恢复 100% ✅；分节互冲 0% ✅；红线全量命中/作废屏蔽黄金集绿 ✅。未测量 2 项：连续 50 次长程、恶意跳过确认对抗集（见 B3）。
+
+## E. 修复建议优先级（供决策，未实施）
+
+1. **高**（条文级缺口，工作量可控）：A1 Episodic 30 天衰减（睡眠 worker 加老化扫描即可）；B1-B3 修正 VERIFICATION-REPORT/TEST-CASES 的失实表述；C13 daily_token_spent 按日清零。
+2. **中**（需设计决策）：A4 Markdown 导出；A5 文档级生效期/废止；C17 rule_fields diff 门控；C18 消歧合并动作入 UI；A3 PDF（接 VLM 或 Docling，或正式把"不做 PDF"写进 SPEC 偏差清单）。
+3. **低**（口径类，记录即可）：C1-C16 字面偏差；A2 embedding 三级降级（fastembed 平台限制+LLM rerank 已覆盖实质需求，建议在 SPEC 中把"三级降级"改注为当前实际架构）。
+4. **依赖外部**：A6 fde-x-desktop 适配（宿主仓库不在本机）；mac/linux 交叉打包验收（本机仅 Windows）。
+
+---
+
+## 修复记录（2026-12-10，高优三件）
+
+| 项 | 处置 | 证据 |
+| :-- | :--- | :--- |
+| A1 Episodic 30 天衰减 | **已实现**：`backup::search` 查询时半衰期衰减——情景命中（trace 与 `unit_type='event'` 语义单元）rank × 0.5^(age_days/30) 向 0 收缩沉底；语义规则/技能不衰减。REST 搜索、桥接搜索、ContextPack 三条路径同走此收口点，自动全覆盖。SQL 侧超采（limit×6，cap 600）+ Rust 重排截断，LIMIT 语义按衰减后口径 | `crates/cogmem-core/src/store/backup.rs` `episodic_decay_factor` + `decay_tests`（半衰期 0/30/90 天断言、旧情景沉底/语义不衰减/limit 截断三测试）；`cargo test -p cogmem-core` 全绿 |
+| B1-B3 文档失实修正 | **已修正**：VERIFICATION-REPORT P0-5（PDF"达标"→◐ 部分，注明代码显式拒绝）、P0 小结（体积复测 48.22 MiB/50.56 MB）、P1-7 与铁律 2（"30 天淡化由 cargo 支撑"→注明当时失实、现已补齐）、KPI-4（"✓达标"→◐ 部分，50 次口径已补/对抗集未建）；TEST-CASES KPI-06 状态同步。另将 `golden_repeated_known_ops_zero_new_memory` 循环 5→50 次，使 KPI"连续 50 次零冗余"从失实变为实测达标 | VERIFICATION-REPORT.md:36,40,52,76,86；TEST-CASES.md KPI-06；golden_eval.rs 0..50 |
+| C13 daily_token_spent | **已实现按日清零**：`Metrics::add_llm_tokens`（packed = epoch_day<<32 \| 当日累计，CAS 无锁，跨 UTC 日历日自动清零）+ `Metrics::daily_tokens`；4 个计量点（critic/rerank/chat/distill）统一走新入口；`/v1/metrics` 输出改读当日值，累计值 `llm_tokens_spent` 保留 | `crates/cogmem-server/src/state.rs` + `routes.rs`/`chat.rs`/`distill.rs` 调用点；`state::tests`（同日累加/跨日清零/fail-open）；活体 `/v1/metrics` daily_token_spent=0（新进程当日无消耗，正确） |
+
+验证：`cargo test -p cogmem-core` 24 golden + 单测全绿；`cargo test -p cogmem-server` 85 项全绿；release 重建后活体 daemon（pid 7164）health=200、真实 home 检索正常（语义命中无衰减、rank 负值口径正确）。

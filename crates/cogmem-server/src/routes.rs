@@ -421,10 +421,7 @@ async fn cognition_precheck(
                     .await;
                     match outcome {
                         Ok(Ok(o)) => {
-                            state.metrics.llm_tokens_spent.fetch_add(
-                                o.total_tokens,
-                                Ordering::Relaxed,
-                            );
+                            state.metrics.add_llm_tokens(o.total_tokens);
                             v["critic"] = o.block;
                         }
                         Ok(Err(e)) => {
@@ -569,10 +566,7 @@ async fn cognition_context_pack(
                             .await;
                             match outcome {
                                 Ok(Ok(o)) => {
-                                    state.metrics.llm_tokens_spent.fetch_add(
-                                        o.total_tokens,
-                                        Ordering::Relaxed,
-                                    );
+                                    state.metrics.add_llm_tokens(o.total_tokens);
                                     let orig = std::mem::take(mems);
                                     *mems = o
                                         .order
@@ -1154,7 +1148,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
             "impasse_rate": if precheck_total > 0 {
                 m.impasse_total.load(Ordering::Relaxed) as f64 / precheck_total as f64
             } else { 0.0 },
-            "daily_token_spent": m.llm_tokens_spent.load(Ordering::Relaxed),
+            "daily_token_spent": m.daily_tokens(),
             "gate_decisions": {
                 "learn_semantic": m.gate_learn.load(Ordering::Relaxed),
                 "duplicate_count": m.gate_duplicate.load(Ordering::Relaxed),

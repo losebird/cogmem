@@ -1383,12 +1383,13 @@ fn golden_toolchain_three_successes_dryrun_promotion() {
 }
 
 /// 门禁 3：重复已知操作零新增记忆；重复内容只递增计数。
+/// 循环 50 次 = PRD §7 KPI「已知熟练操作连续 50 次不产生冗余记忆卡」口径。
 #[test]
 fn golden_repeated_known_ops_zero_new_memory() {
     let (engine, dir) = temp_engine("repeat");
     let ws = "ws-golden";
 
-    for i in 0..5 {
+    for i in 0..50 {
         let mut req = observe_req("stream-routine", "tool_result", serde_json::json!({"i": i}));
         req.tool_chain_sig = "sig-routine".into();
         req.actual_outcome = "导出成功".into();
@@ -1408,7 +1409,7 @@ fn golden_repeated_known_ops_zero_new_memory() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(sc, 5, "只递增计数");
+        assert_eq!(sc, 50, "只递增计数");
     }
 
     // 高价值纠偏学一次；同内容重复 → duplicate_count 只递增 access_count

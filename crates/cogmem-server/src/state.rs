@@ -168,8 +168,8 @@ impl LatencyWindow {
 ///   （learn_semantic + duplicate_count + novelty_trace）/ observe_total；
 /// - `impasse_rate` = precheck 进入 breakdown（Impasse）的占比；
 /// - `precheck_p95_ms` / `search_fast_p95_ms` = 端到端延迟窗口 p95；
-/// - `daily_token_spent` = Zero-LLM 模式恒 0（无任何模型 token 消耗），
-///   接入 LLM Critic 后由调用方累加。
+/// - `daily_token_spent` = 当日（UTC 日历日）token 消耗，跨日自动清零；
+///   Zero-LLM 模式恒 0，接入 LLM 后由 `add_llm_tokens` 累加。
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub observe_total: AtomicU64,
@@ -186,8 +186,87 @@ pub struct Metrics {
     pub gate_novelty: AtomicU64,
     pub gate_skip: AtomicU64,
     pub llm_tokens_spent: AtomicU64,
+    /// `daily_token_spent` 的按日计数：packed = (epoch_day << 32) | 当日累计。
+    /// 跨日 CAS 时清零重计（SPEC §4.2 "daily" 口径 + PRD §6 日用量上限的数据源）。
+    pub llm_tokens_packed: AtomicU64,
     pub precheck_latency_ms: LatencyWindow,
     pub search_latency_ms: LatencyWindow,
+}
+
+impl Metrics {
+    /// token 计量唯一入口：累计计数 + 当日计数（跨 UTC 日历日自动清零）。
+    pub fn add_llm_tokens(&self, n: u64) {
+        self.llm_tokens_spent.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        let day = epoch_day_utc();
+        let mut cur = self.llm_tokens_packed.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = pack_daily(cur, day, n);
+            match self.llm_tokens_packed.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    /// 当日 token 消耗；非当日数据（进程跨日未再有消耗）→ 0。
+    pub fn daily_tokens(&self) -> u64 {
+        let v = self.llm_tokens_packed.load(std::sync::atomic::Ordering::Relaxed);
+        if v >> 32 == epoch_day_utc() {
+            v & 0xFFFF_FFFF
+        } else {
+            0
+        }
+    }
+}
+
+/// UTC epoch 天数（跨日判定用）。
+fn epoch_day_utc() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+/// packed 累加纯函数：同 day 累加当日计数，跨 day 清零重计。
+fn pack_daily(cur: u64, day: u64, n: u64) -> u64 {
+    let base = if cur >> 32 == day { cur & 0xFFFF_FFFF } else { 0 };
+    (day << 32) | (base + n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn pack_daily_accumulates_and_rolls_over() {
+        // 同日累加
+        let v = pack_daily(0, 7, 100);
+        let v = pack_daily(v, 7, 50);
+        assert_eq!(v & 0xFFFF_FFFF, 150);
+        // 跨日清零重计
+        let v2 = pack_daily(v, 8, 30);
+        assert_eq!(v2 & 0xFFFF_FFFF, 30);
+        assert_eq!(v2 >> 32, 8);
+    }
+
+    #[test]
+    fn daily_tokens_zero_before_any_use() {
+        let m = Metrics::default();
+        assert_eq!(m.daily_tokens(), 0);
+        m.add_llm_tokens(123);
+        assert_eq!(m.daily_tokens(), 123, "当日计数即时可见");
+        assert_eq!(m.llm_tokens_spent.load(Ordering::Relaxed), 123);
+        // 伪造跨日：packed 记为昨日 → 今日读 0
+        m.llm_tokens_packed
+            .store(((epoch_day_utc() - 1) << 32) | 999, Ordering::Relaxed);
+        assert_eq!(m.daily_tokens(), 0);
+    }
 }
 
 #[derive(Clone)]

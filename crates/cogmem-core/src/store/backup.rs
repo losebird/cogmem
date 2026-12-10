@@ -243,7 +243,27 @@ pub fn rebuild(conn: &Connection) -> Result<RebuildReport> {
     })
 }
 
+/// Episodic 30 天半衰期衰减因子（SPEC §0.2 铁律 2）：age=0 → 1.0，
+/// 30 天 → 0.5，90 天 → 0.125。解析失败/未来时间 → 1.0（fail-open 不衰减）。
+/// 只作用于情景内容（trace 命中与 `unit_type='event'` 语义单元）；
+/// 语义规则/技能永不因时间衰减（铁律 2 另一半）。
+pub fn episodic_decay_factor(created_at: &str) -> f64 {
+    const HALF_LIFE_DAYS: f64 = 30.0;
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(created_at) else {
+        return 1.0;
+    };
+    let age_days =
+        (chrono::Utc::now() - ts.with_timezone(&chrono::Utc)).num_seconds() as f64 / 86_400.0;
+    if age_days <= 0.0 {
+        return 1.0;
+    }
+    0.5f64.powf(age_days / HALF_LIFE_DAYS)
+}
+
 /// BM25 检索（FTS5 内置排名；无模型降级路径）。
+/// 情景命中（trace / event 型语义单元）按 30 天半衰期衰减参与排序
+/// （负 rank × decay 向 0 收缩，越旧越沉底）；语义规则不衰减。衰减只降不升，
+/// 故 SQL 侧超采后在 Rust 侧重排截断，保证 LIMIT 语义按衰减后口径。
 pub fn search(
     conn: &Connection,
     workspace_id: &str,
@@ -280,14 +300,30 @@ pub fn search(
                                      WHERE s.id = search_fts.ref_id
                                        AND s.workspace_id = search_fts.workspace_id),
                                    'n/a')
-                     ELSE 'n/a' END
+                     ELSE 'n/a' END,
+                -- 铁律 2 衰减输入：语义单元类型 + 情景内容年龄（trace 或 event 单元）
+                CASE WHEN kind = 'semantic'
+                     THEN COALESCE((SELECT s.unit_type FROM semantic_units s
+                                     WHERE s.id = search_fts.ref_id
+                                       AND s.workspace_id = search_fts.workspace_id),
+                                   '')
+                     ELSE '' END,
+                COALESCE((SELECT t.created_at FROM event_traces t
+                           WHERE t.id = search_fts.ref_id
+                             AND t.workspace_id = search_fts.workspace_id),
+                         (SELECT s.created_at FROM semantic_units s
+                           WHERE s.id = search_fts.ref_id
+                             AND s.workspace_id = search_fts.workspace_id),
+                         '')
          FROM search_fts
          WHERE search_fts MATCH ?1 AND workspace_id = ?2
          ORDER BY rank
          LIMIT ?3",
     )?;
-    let hits = stmt
-        .query_map(params![match_expr, workspace_id, limit as i64], |r| {
+    // 超采：衰减只降不升，被沉底的情景命中不占最终名额；Rust 侧重排后截断到 limit
+    let fetch_limit = (limit * 6).min(600) as i64;
+    let mut hits: Vec<SearchHit> = stmt
+        .query_map(params![match_expr, workspace_id, fetch_limit], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -297,20 +333,40 @@ pub fn search(
                 r.get::<_, f64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?
         .filter_map(|r| r.ok())
-        .map(|(kind, ref_id, ws, raw, rank, trust_tier, lifecycle)| SearchHit {
-            kind: if kind == "semantic" { "semantic" } else { "trace" },
-            snippet: make_snippet(raw.as_deref().unwrap_or(""), &tokens),
-            ref_id,
-            workspace_id: ws,
-            rank,
-            trust_tier,
-            lifecycle,
-            via_bridge: None,
+        .map(|(kind, ref_id, ws, raw, rank, trust_tier, lifecycle, unit_type, created_ref)| {
+            let semantic = kind == "semantic";
+            // 情景 = trace 命中或 event 型语义单元。FTS5 bm25 为负值（越低越
+            // 相关），旧情景 rank 乘衰减因子向 0 收缩 → 沉底；语义规则不动。
+            let episodic = !semantic || unit_type == "event";
+            let rank = if episodic {
+                let factor = episodic_decay_factor(&created_ref);
+                if factor > f64::EPSILON {
+                    rank * factor
+                } else {
+                    rank
+                }
+            } else {
+                rank
+            };
+            SearchHit {
+                kind: if semantic { "semantic" } else { "trace" },
+                snippet: make_snippet(raw.as_deref().unwrap_or(""), &tokens),
+                ref_id,
+                workspace_id: ws,
+                rank,
+                trust_tier,
+                lifecycle,
+                via_bridge: None,
+            }
         })
         .collect();
+    hits.sort_by(|a, b| a.rank.partial_cmp(&b.rank).unwrap_or(std::cmp::Ordering::Equal));
+    hits.truncate(limit);
     Ok(hits)
 }
 
@@ -400,5 +456,81 @@ mod cjk_tests {
         let c = fts_content("hello 世界 foo");
         assert!(c.contains("hello") && c.contains("世界") && c.contains("foo"));
         assert!(!c.contains("h e l l o"));
+    }
+}
+
+#[cfg(test)]
+mod decay_tests {
+    use super::*;
+
+    fn rfc3339_days_ago(days: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::days(days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    /// 铁律 2：Episodic 30 天半衰期。
+    #[test]
+    fn episodic_decay_half_life_30_days() {
+        assert!((episodic_decay_factor(&rfc3339_days_ago(0)) - 1.0).abs() < 1e-9);
+        let f30 = episodic_decay_factor(&rfc3339_days_ago(30));
+        assert!((f30 - 0.5).abs() < 1e-6, "30 天 → 0.5，实得 {f30}");
+        let f90 = episodic_decay_factor(&rfc3339_days_ago(90));
+        assert!((f90 - 0.125).abs() < 1e-6, "90 天 → 0.125，实得 {f90}");
+        // fail-open：垃圾时间戳/未来时间不衰减
+        assert_eq!(episodic_decay_factor("t"), 1.0);
+        assert_eq!(episodic_decay_factor(""), 1.0);
+        assert_eq!(episodic_decay_factor(&rfc3339_days_ago(-5)), 1.0);
+    }
+
+    /// 检索排序：旧情景沉底、语义规则不衰减、LIMIT 按衰减后口径截断。
+    #[test]
+    fn search_decays_old_episodic_not_semantic() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(FTS_DDL).unwrap();
+
+        // 同内容三行：90 天前 trace、当下 trace、90 天前 learning 语义单元
+        for (id, created) in [("tr_old", rfc3339_days_ago(90)), ("tr_new", rfc3339_days_ago(0))] {
+            conn.execute(
+                "INSERT INTO event_traces
+                 (id, stream_id, seq, workspace_id, event_type, actor, input_json,
+                  actual_outcome, created_at, origin_uri)
+                 VALUES (?1, ?1, 1, 'ws-decay', 'tool_result', 'test', '{}',
+                         '松果体 导出', ?2, 'test://decay')",
+                params![id, created],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+              lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES ('su_old', 'ws-decay', 'learning', '松果体 导出', 'x',
+                     'test://decay', 'active', ?1, ?1, ?1)",
+            params![rfc3339_days_ago(90)],
+        )
+        .unwrap();
+        rebuild(&conn).unwrap();
+
+        let hits = search(&conn, "ws-decay", "松果体", None).unwrap();
+        assert_eq!(hits.len(), 3);
+        let rank_of = |id: &str| hits.iter().find(|h| h.ref_id == id).unwrap().rank;
+        let fresh = rank_of("tr_new");
+        let semantic = rank_of("su_old");
+        let old = rank_of("tr_old");
+        // 未衰减的两行 rank 相同（同内容 bm25 原值，负值）；旧 trace 被 90 天
+        // 半衰期衰减 ~0.125x 向 0 收缩 → 沉底
+        assert!((fresh - semantic).abs() < 1e-6, "learning 语义单元不应衰减");
+        assert!(
+            old > fresh && old.abs() < fresh.abs() * 0.5,
+            "90 天旧 trace rank 应被衰减向 0 收缩（期望 ~0.125x 量级），实得 fresh={fresh} old={old}"
+        );
+        let pos_old = hits.iter().position(|h| h.ref_id == "tr_old").unwrap();
+        assert_eq!(pos_old, 2, "旧情景必须沉底");
+
+        // LIMIT 截断按衰减后口径：limit=2 时旧 trace 出局
+        let hits2 = search(&conn, "ws-decay", "松果体", Some(2)).unwrap();
+        assert_eq!(hits2.len(), 2);
+        assert!(hits2.iter().all(|h| h.ref_id != "tr_old"));
     }
 }

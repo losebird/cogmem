@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Json;
+use cogmem_core::embed::doc_ingest::DocMeta;
 use cogmem_core::error::CogMemError;
 use cogmem_core::ontology::proposal;
 use cogmem_core::store::actor::ObserveRequest;
@@ -1326,26 +1327,55 @@ struct DocumentsQuery {
 }
 
 /// `GET /v1/ingest/documents` — 已摄取文档聚合列表（read_only）：
-/// 按 metadata.filename 分组（分块数 / 最近入档时间），供「资料」视图。
+/// 按 metadata.filename 分组（分块数 / 最近入档时间 / 文档级治理状态），
+/// 供「资料」视图。状态口径：superseded（被废止替代）/ expired / pending
+/// （未生效）/ active；查询期惰性判定（与检索屏蔽同口径）。
 async fn list_documents(State(state): State<AppState>, Query(q): Query<DocumentsQuery>) -> Response {
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let engine = state.engine.clone();
     let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
         let conn = engine.read_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT json_extract(metadata_json, '$.filename') AS f,
+            "SELECT json_extract(semantic_units.metadata_json, '$.filename') AS f,
                     COUNT(*) AS n,
-                    MAX(created_at) AS last
+                    MAX(semantic_units.created_at) AS last,
+                    MAX(d.status) AS dstatus,
+                    MAX(d.effective_from) AS dfrom,
+                    MAX(d.effective_to) AS dto
                FROM semantic_units
-              WHERE workspace_id = ?1 AND unit_type = 'context'
+               LEFT JOIN ingested_documents d
+                      ON d.workspace_id = semantic_units.workspace_id
+                     AND d.filename = json_extract(semantic_units.metadata_json, '$.filename')
+              WHERE semantic_units.workspace_id = ?1 AND semantic_units.unit_type = 'context'
               GROUP BY f ORDER BY last DESC",
         )?;
+        let now = cogmem_core::store::actor::now_rfc3339();
         let docs = stmt
             .query_map(rusqlite::params![ws], |r| {
+                let status_raw: Option<String> = r.get(3)?;
+                let from: Option<String> = r.get(4)?;
+                let to: Option<String> = r.get(5)?;
+                let status = match status_raw.as_deref() {
+                    Some("superseded") => "superseded",
+                    Some(_) => {
+                        if to.as_deref().is_some_and(|t| t <= now.as_str()) {
+                            "expired"
+                        } else if from.as_deref().is_some_and(|f| f > now.as_str()) {
+                            "pending"
+                        } else {
+                            "active"
+                        }
+                    }
+                    // 注册前旧数据：视为 active（检索不屏蔽）
+                    None => "active",
+                };
                 Ok(json!({
                     "filename": r.get::<_, String>(0)?,
                     "chunks": r.get::<_, i64>(1)?,
                     "last_ingested": r.get::<_, String>(2)?,
+                    "status": status,
+                    "effective_from": from,
+                    "effective_to": to,
                 }))
             })?
             .filter_map(|r| r.ok())
@@ -1366,6 +1396,15 @@ struct IngestBody {
     filename: String,
     /// 原始文件内容的 base64（JSON 传输避免 multipart 依赖）
     content_base64: String,
+    /// 文档生效起点（ISO-8601；缺省 = 立即生效）
+    #[serde(default)]
+    effective_from: Option<String>,
+    /// 文档生效终点（ISO-8601；缺省 = 长期有效；过期检索期自动屏蔽）
+    #[serde(default)]
+    effective_to: Option<String>,
+    /// 废止替代的旧文档（id 或 filename → 旧文档 superseded）
+    #[serde(default)]
+    supersedes: Option<String>,
 }
 
 /// `POST /v1/ingest/document` — 文档摄取（admin；语料强制 untrusted_corpus）。
@@ -1379,6 +1418,9 @@ async fn ingest_document(
         workspace_id,
         filename,
         content_base64,
+        effective_from,
+        effective_to,
+        supersedes,
     } = body;
     let ws = workspace_id.unwrap_or_else(|| state.default_workspace());
     let ext = filename
@@ -1387,18 +1429,49 @@ async fn ingest_document(
         .unwrap_or_default();
     // 图片 → VLM 转录（多模态导入主路径；无凭据 = 清晰拒绝，铁律 8）
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-        return ingest_via_vision(state, filename, content_base64, ws).await;
+        return ingest_via_vision(
+            state,
+            filename,
+            content_base64,
+            ws,
+            DocMeta {
+                effective_from,
+                effective_to,
+                supersedes,
+                origin: Some("vlm".into()),
+            },
+        )
+        .await;
     }
     if let Some(cfg) = crate::parser_service::ParserServiceConfig::load(&state.engine.home()) {
         if cfg.handles(&ext) {
-            return ingest_via_parser_service(state, cfg, filename, content_base64, ws).await;
+            return ingest_via_parser_service(
+                state,
+                cfg,
+                filename,
+                content_base64,
+                ws,
+                DocMeta {
+                    effective_from,
+                    effective_to,
+                    supersedes,
+                    origin: Some("parser-service".into()),
+                },
+            )
+            .await;
         }
     }
+    let doc_meta = DocMeta {
+        effective_from,
+        effective_to,
+        supersedes,
+        origin: Some("local".into()),
+    };
     let engine = state.engine.clone();
     let fut = tokio::task::spawn_blocking(move || {
         engine
             .writer()
-            .ingest_document(&ws, &filename, &content_base64)
+            .ingest_document_with_meta(&ws, &filename, &content_base64, Some(doc_meta))
     });
     match fut.await {
         Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
@@ -1415,6 +1488,7 @@ async fn ingest_via_parser_service(
     filename: String,
     content_base64: String,
     ws: String,
+    doc_meta: DocMeta,
 ) -> Response {
     let bytes = match cogmem_core::store::okf::base64_decode(&content_base64) {
         Ok(b) => b,
@@ -1425,7 +1499,15 @@ async fn ingest_via_parser_service(
         Err(e) => return err(e),
     };
     let stem = file_stem(&filename);
-    finish_markdown_ingest(&state, &ws, &format!("{stem}.parsed.md"), &md, &cfg.provider).await
+    finish_markdown_ingest(
+        &state,
+        &ws,
+        &format!("{stem}.parsed.md"),
+        &md,
+        doc_meta,
+        &cfg.provider,
+    )
+    .await
 }
 
 /// 图片路径（多模态导入）：bytes → VLM 转录 Markdown → 标准管道。
@@ -1436,6 +1518,7 @@ async fn ingest_via_vision(
     filename: String,
     content_base64: String,
     ws: String,
+    doc_meta: DocMeta,
 ) -> Response {
     let Some(llm) = state.llm.clone() else {
         return err(CogMemError::Invalid(
@@ -1464,7 +1547,8 @@ async fn ingest_via_vision(
     };
     state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
     let stem = file_stem(&filename);
-    finish_markdown_ingest(&state, &ws, &format!("{stem}.vlm.md"), &reply.text, "vlm").await
+    finish_markdown_ingest(&state, &ws, &format!("{stem}.vlm.md"), &reply.text, doc_meta, "vlm")
+        .await
 }
 
 fn file_stem(filename: &str) -> String {
@@ -1475,12 +1559,14 @@ fn file_stem(filename: &str) -> String {
 }
 
 /// Markdown 文本回灌标准摄取管道（与本地 .md 完全相同的脱敏/去重/信任档/RYOW 面）；
-/// 文件名标注解析来源（.parsed.md / .vlm.md），响应附 parsed_by。
+/// 文件名标注解析来源（.parsed.md / .vlm.md），响应附 parsed_by；
+/// `doc_meta` 携带文档级生效期/废止替代（PRD P0）。
 async fn finish_markdown_ingest(
     state: &AppState,
     ws: &str,
     md_filename: &str,
     md: &str,
+    doc_meta: DocMeta,
     via: &str,
 ) -> Response {
     let b64 = cogmem_core::store::okf::base64_encode(md.as_bytes());
@@ -1491,7 +1577,7 @@ async fn finish_markdown_ingest(
     let fut = tokio::task::spawn_blocking(move || {
         engine
             .writer()
-            .ingest_document(&ws, &md_filename, &b64)
+            .ingest_document_with_meta(&ws, &md_filename, &b64, Some(doc_meta))
     });
     match fut.await {
         Ok(Ok(report)) => {

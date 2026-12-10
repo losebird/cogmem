@@ -147,10 +147,12 @@ enum WriteCmd {
         resp: Sender<Result<Vec<CycleReport>>>,
     },
     /// 文档摄取（解析 → 脱敏 → 分块落档 untrusted_corpus；RYOW Outbox）。
+    /// `doc_meta`：文档级治理元数据（生效期/废止替代，PRD P0；None = 无治理）。
     IngestDocument {
         workspace_id: String,
         filename: String,
         content_b64: String,
+        doc_meta: Option<crate::embed::doc_ingest::DocMeta>,
         resp: Sender<Result<crate::embed::doc_ingest::IngestReport>>,
     },
     /// 分诊裁决（P4）：蒸馏候选 accept/merge 入库或 reject（RYOW Outbox）。
@@ -286,10 +288,22 @@ impl ActorHandle {
         filename: &str,
         content_b64: &str,
     ) -> Result<crate::embed::doc_ingest::IngestReport> {
+        self.ingest_document_with_meta(workspace_id, filename, content_b64, None)
+    }
+
+    /// 文档摄取（带治理元数据：生效期/废止替代）。
+    pub fn ingest_document_with_meta(
+        &self,
+        workspace_id: &str,
+        filename: &str,
+        content_b64: &str,
+        doc_meta: Option<crate::embed::doc_ingest::DocMeta>,
+    ) -> Result<crate::embed::doc_ingest::IngestReport> {
         self.call(|resp| WriteCmd::IngestDocument {
             workspace_id: workspace_id.to_string(),
             filename: filename.to_string(),
             content_b64: content_b64.to_string(),
+            doc_meta,
             resp,
         })
     }
@@ -541,12 +555,19 @@ fn actor_loop(
                 workspace_id,
                 filename,
                 content_b64,
+                doc_meta,
                 resp,
             } => {
                 let r = (|| -> Result<crate::embed::doc_ingest::IngestReport> {
                     let tx = conn.transaction()?;
-                    let rep = crate::embed::doc_ingest::ingest_document_b64(
-                        &tx, &workspace_id, &filename, &content_b64, &now_rfc3339(), &mut outbox,
+                    let rep = crate::embed::doc_ingest::ingest_document_b64_with_meta(
+                        &tx,
+                        &workspace_id,
+                        &filename,
+                        &content_b64,
+                        &now_rfc3339(),
+                        &mut outbox,
+                        doc_meta.as_ref(),
                     );
                     tx.commit()?;
                     rep

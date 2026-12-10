@@ -502,6 +502,7 @@ mod tests {
     fn mem_conn_with_schema() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
         conn
     }
 

@@ -14,11 +14,12 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Json;
 use cogmem_core::config::credentials::{
     DEFAULT_REFLEX_MODEL, DEFAULT_SYNTHESIS_MODEL, Credentials,
 };
+use crate::parser_service::ParserServiceConfig;
 use cogmem_core::config::labs::{KNOWN_LABS, LabsConfig};
 use cogmem_core::error::{CogMemError, Result};
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,12 @@ pub fn router() -> Router<AppState> {
         .route("/v1/settings/llm/models", post(list_models))
         .route("/v1/labs", get(get_labs).put(put_labs))
         .route("/v1/settings/policy", get(get_policy).put(put_policy))
+        .route(
+            "/v1/settings/parser-service",
+            get(get_parser_service)
+                .put(put_parser_service)
+                .delete(delete_parser_service),
+        )
         .route("/v1/onboarding/status", get(onboarding_status))
         .route("/v1/onboarding/complete", post(onboarding_complete))
         .route("/v1/diagnostics", get(diagnostics))
@@ -463,5 +470,66 @@ async fn diagnostics(State(state): State<AppState>) -> Response {
         Ok(Ok(v)) => ok(v),
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+// ── 文档解析服务（parser-service.json；PRD P0 PDF/多模态导入） ─────────
+
+/// `GET /v1/settings/parser-service` — 解析服务状态（read_only；绝不含 api_key）。
+async fn get_parser_service(State(state): State<AppState>) -> Response {
+    let cfg = ParserServiceConfig::load(state.engine.home());
+    ok(match cfg {
+        Some(c) => json!({
+            "configured": true,
+            "provider": c.provider,
+            "base_url": c.base_url,
+            "api_key_set": c.api_key.as_deref().unwrap_or("").trim().chars().count() > 0,
+            "timeout_secs": c.timeout_secs,
+            "extensions": c.extensions,
+        }),
+        None => json!({ "configured": false }),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ParserServiceBody {
+    #[serde(default)]
+    provider: Option<String>,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    extensions: Option<Vec<String>>,
+}
+
+/// `PUT /v1/settings/parser-service` — 保存（admin）。保存即时生效
+/// （每次摄取时读文件，无缓存），api_key 绝不回显。
+async fn put_parser_service(
+    State(state): State<AppState>,
+    Json(b): Json<ParserServiceBody>,
+) -> Response {
+    if b.base_url.trim().is_empty() {
+        return err(CogMemError::Invalid("base_url required".into()));
+    }
+    let cfg = ParserServiceConfig {
+        provider: b.provider.unwrap_or_else(|| "docling".into()),
+        base_url: b.base_url.trim().to_string(),
+        api_key: b.api_key.filter(|k| !k.trim().is_empty()),
+        timeout_secs: b.timeout_secs.unwrap_or(300),
+        extensions: b.extensions.unwrap_or_else(|| vec!["pdf".into()]),
+    };
+    match cfg.save(state.engine.home()) {
+        Ok(()) => ok(json!({ "saved": true })),
+        Err(e) => err(e),
+    }
+}
+
+/// `DELETE /v1/settings/parser-service` — 移除配置（admin；回到未配置 =
+/// PDF 清晰拒绝的 Zero-LLM 行为）。
+async fn delete_parser_service(State(state): State<AppState>) -> Response {
+    match ParserServiceConfig::remove(state.engine.home()) {
+        Ok(()) => ok(json!({ "removed": true })),
+        Err(e) => err(e),
     }
 }

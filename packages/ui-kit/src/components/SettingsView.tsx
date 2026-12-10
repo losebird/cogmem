@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactElement } from "rea
 import { api, downloadExport, getBase, getToken, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { Btn, Card, NotificationStrip, PageHeader, SectionHeader, TabRow } from "../shell/ui";
+import { ParserServicePanel } from "./ParserServicePanel";
 import { ProviderPanel } from "./ProviderPanel";
 
 /** P9 设置页：服务商 / 实验室 / 诊断 三 tab。诊断只读聚合 + 复用既有恢复端点。 */
@@ -23,7 +24,12 @@ export default function SettingsView(): ReactElement {
           { id: "security", label: t("settings.tab.security") },
         ]}
       />
-      {tab === "provider" && <Card><ProviderPanel /></Card>}
+      {tab === "provider" && (
+        <>
+          <Card><ProviderPanel /></Card>
+          <Card><ParserServicePanel /></Card>
+        </>
+      )}
       {tab === "labs" && <LabsPanel />}
       {tab === "diagnostics" && <DiagnosticsPanel />}
       {tab === "security" && <SecurityPanel />}

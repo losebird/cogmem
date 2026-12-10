@@ -83,6 +83,28 @@ impl ParserServiceConfig {
             .any(|e| e.eq_ignore_ascii_case(ext))
     }
 
+    /// 写入配置文件（unix 0600，与 credentials 同待遇——api_key 可能敏感）。
+    pub fn save(&self, home: &Path) -> Result<()> {
+        let path = Self::path(home);
+        let body = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
+    /// 移除配置（回到未配置 = Zero-LLM 清晰拒绝行为）；不存在视为已移除。
+    pub fn remove(home: &Path) -> Result<()> {
+        match std::fs::remove_file(Self::path(home)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// `POST /v1/convert/file` → Markdown 全文。
     pub async fn convert_to_markdown(&self, filename: &str, bytes: &[u8]) -> Result<String> {
         let client = reqwest::Client::builder()

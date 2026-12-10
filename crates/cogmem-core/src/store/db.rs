@@ -37,6 +37,12 @@ pub const MIGRATIONS_CHAT: &str =
 pub const MIGRATIONS_DISTILL_JUDGE: &str =
     include_str!("../../../../migrations/008_distill_judgments.sql");
 
+/// 文档注册表增量迁移：生效期/废止替代（幂等 DDL；编号 009，PRD P0）。
+/// 注意：`backup::search` 的过期屏蔽子查询依赖本表——内存库单测若走
+/// search 路径需一并执行本常量。
+pub const MIGRATIONS_DOCS: &str =
+    include_str!("../../../../migrations/009_document_registry.sql");
+
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
 pub struct Engine {
@@ -67,6 +73,7 @@ impl Engine {
             conn.execute_batch(MIGRATIONS_ACCESS)?;
             conn.execute_batch(MIGRATIONS_CHAT)?;
             conn.execute_batch(MIGRATIONS_DISTILL_JUDGE)?;
+            conn.execute_batch(MIGRATIONS_DOCS)?;
             super::backup::ensure_search_table(&conn)?;
         }
 

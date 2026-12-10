@@ -286,23 +286,23 @@ pub fn search(
         .join(" AND ");
 
     let mut stmt = conn.prepare(
-        "SELECT kind, ref_id, workspace_id, raw,
+        "SELECT search_fts.kind, search_fts.ref_id, search_fts.workspace_id, search_fts.raw,
                 bm25(search_fts, 0.1, 0.1, 0.1, 1.0, 0.1) AS rank,
-                CASE WHEN kind = 'semantic'
+                CASE WHEN search_fts.kind = 'semantic'
                      THEN COALESCE((SELECT s.trust_tier FROM semantic_units s
                                      WHERE s.id = search_fts.ref_id
                                        AND s.workspace_id = search_fts.workspace_id),
                                    'verified_memory')
                      ELSE 'verified_memory' END,
                 -- 生命周期标记：draft（待审入档）也对检索可见，宿主/控制台据此提示
-                CASE WHEN kind = 'semantic'
+                CASE WHEN search_fts.kind = 'semantic'
                      THEN COALESCE((SELECT s.lifecycle_state FROM semantic_units s
                                      WHERE s.id = search_fts.ref_id
                                        AND s.workspace_id = search_fts.workspace_id),
                                    'n/a')
                      ELSE 'n/a' END,
                 -- 铁律 2 衰减输入：语义单元类型 + 情景内容年龄（trace 或 event 单元）
-                CASE WHEN kind = 'semantic'
+                CASE WHEN search_fts.kind = 'semantic'
                      THEN COALESCE((SELECT s.unit_type FROM semantic_units s
                                      WHERE s.id = search_fts.ref_id
                                        AND s.workspace_id = search_fts.workspace_id),
@@ -316,14 +316,31 @@ pub fn search(
                              AND s.workspace_id = search_fts.workspace_id),
                          '')
          FROM search_fts
-         WHERE search_fts MATCH ?1 AND workspace_id = ?2
+         LEFT JOIN semantic_units sj
+                ON sj.id = search_fts.ref_id
+               AND sj.workspace_id = search_fts.workspace_id
+         WHERE search_fts MATCH ?1 AND search_fts.workspace_id = ?2
+           -- 文档级生效期/废止替代屏蔽（PRD P0「检索时自动屏蔽过期文件」）：
+           -- chunk 关联的文档非生效（superseded / 已过期 / 未生效）则不参与检索；
+           -- 无 document_id 的旧数据不受影响。查询期比较 = 惰性过期，RYOW 安全。
+           AND (
+             search_fts.kind <> 'semantic'
+             OR COALESCE(json_extract(sj.metadata_json, '$.document_id'), '') = ''
+             OR EXISTS (
+                  SELECT 1 FROM ingested_documents d
+                   WHERE d.id = json_extract(sj.metadata_json, '$.document_id')
+                     AND d.status = 'active'
+                     AND (d.effective_from IS NULL OR d.effective_from <= ?3)
+                     AND (d.effective_to IS NULL OR d.effective_to > ?3))
+           )
          ORDER BY rank
-         LIMIT ?3",
+         LIMIT ?4",
     )?;
     // 超采：衰减只降不升，被沉底的情景命中不占最终名额；Rust 侧重排后截断到 limit
     let fetch_limit = (limit * 6).min(600) as i64;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut hits: Vec<SearchHit> = stmt
-        .query_map(params![match_expr, workspace_id, fetch_limit], |r| {
+        .query_map(params![match_expr, workspace_id, now, fetch_limit], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -378,6 +395,7 @@ mod tests {
     fn rebuild_is_idempotent_and_recovers() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
         conn.execute_batch(FTS_DDL).unwrap();
 
         conn.execute(
@@ -411,6 +429,7 @@ mod cjk_tests {
     fn cjk_substring_search_via_bigrams() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
         conn.execute_batch(FTS_DDL).unwrap();
         conn.execute(
             "INSERT INTO semantic_units
@@ -487,6 +506,7 @@ mod decay_tests {
     fn search_decays_old_episodic_not_semantic() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
         conn.execute_batch(FTS_DDL).unwrap();
 
         // 同内容三行：90 天前 trace、当下 trace、90 天前 learning 语义单元

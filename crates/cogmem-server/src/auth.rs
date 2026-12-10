@@ -108,6 +108,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     }
     if path == "/v1/settings/llm"
         || path.starts_with("/v1/settings/llm/")
+        || path == "/v1/settings/parser-service"
         || path == "/v1/labs"
         || path.starts_with("/v1/onboarding/")
         || path == "/v1/diagnostics"

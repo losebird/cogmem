@@ -4,6 +4,7 @@
 //! 写操作一律经 Writer Actor（RYOW / 单写者铁律）。
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -17,7 +18,7 @@ use cogmem_core::ontology::proposal;
 use cogmem_core::store::actor::ObserveRequest;
 use cogmem_core::store::{backup, vfs, working_memory};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::auth::require_auth;
 use crate::events::CogEvent;
@@ -72,6 +73,7 @@ pub fn router(state: AppState) -> Router {
         // 文档摄取（issue #5）
         .route("/v1/ingest/document", post(ingest_document))
         .route("/v1/ingest/documents", get(list_documents))
+        .route("/v1/ingest/tasks/{id}", get(ingest_task_status))
         // SSE 事件流（issue #2）：实时流 + 游标轮询
         .route("/v1/events", get(events_sse))
         .route("/v1/events/poll", get(events_poll))
@@ -1589,9 +1591,11 @@ async fn ingest_via_parser_service(
     .await
 }
 
-/// 薄文本层 PDF 视觉 OCR：wrapper 渲染的页图逐页 VLM 转录 → 拼接 Markdown
-/// 回灌标准管道（与图片通道同 doctrine：无凭据 = 清晰拒绝；逐页 120s 超时；
-/// token 计入当日计量）。提示词要求忽略重复灰色水印/横幅装饰文本。
+/// 薄文本层 PDF 视觉 OCR（**异步任务模型**）：wrapper 渲染页图后立即返回
+/// 任务回执（202 + task_id），逐页 VLM 转录在后台任务跑；客户端轮询
+/// `GET /v1/ingest/tasks/{id}` 取逐页进度/结果。与图片通道同 doctrine：
+/// 无凭据 = 清晰拒绝；逐页 120s 超时；token 计入当日计量。提示词要求
+/// 忽略重复灰色水印/横幅装饰文本。
 async fn ingest_via_vision_pages(
     state: AppState,
     filename: String,
@@ -1605,45 +1609,89 @@ async fn ingest_via_vision_pages(
                 .into(),
         ));
     };
+    let pages_total = pages.len();
+    let task_id = state.tasks.create(&ws, &filename, pages_total as u32);
+    let poll_url = format!("/v1/ingest/tasks/{task_id}");
+    let resp_filename = filename.clone();
+    let st = state.clone();
+    let tid = task_id.clone();
+    tokio::spawn(async move {
+        run_vision_ocr(st, tid, filename, ws, pages, doc_meta, llm).await;
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "task_id": task_id,
+            "status": "transcribing",
+            "filename": resp_filename,
+            "pages_total": pages_total,
+            "poll_url": poll_url,
+        })),
+    )
+        .into_response()
+}
+
+/// 后台执行：逐页 VLM 转录 → 增量更新任务进度 → 拼接 Markdown 回灌标准管道。
+/// 任一页失败/超时即如实标记任务 failed（铁律 8，不静默降级）；完成时把
+/// 摄取报告存入任务 result。任务态仅内存（v1）；落库仍经写者 Actor。
+async fn run_vision_ocr(
+    state: AppState,
+    task_id: String,
+    filename: String,
+    ws: String,
+    pages: Vec<String>,
+    doc_meta: DocMeta,
+    llm: Arc<cogmem_core::config::model_router::LlmRouter>,
+) {
     const PAGE_PROMPT: &str = "把这一页文档内容转录为 Markdown，供认知记忆语料使用：忠实转录正文/标题/表格内容；忽略重复的灰色水印/横幅装饰文本；若本页无正文内容，只输出 [EMPTY]。只输出 Markdown。";
     const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let mut sections = Vec::new();
     for (i, b64) in pages.iter().enumerate() {
         let bytes = match cogmem_core::store::okf::base64_decode(b64) {
             Ok(b) => b,
-            Err(e) => return err(e),
+            Err(e) => {
+                state.tasks.fail(&task_id, e.to_string());
+                return;
+            }
         };
         let outcome =
             tokio::time::timeout(PAGE_TIMEOUT, llm.transcribe_image(PAGE_PROMPT, &bytes, "png"))
                 .await;
         let reply = match outcome {
             Ok(Ok(r)) => r,
-            Ok(Err(e)) => return err(e),
+            Ok(Err(e)) => {
+                state.tasks.fail(&task_id, e.to_string());
+                return;
+            }
             Err(_) => {
-                return err(CogMemError::Invalid(format!(
-                    "vision transcription timed out (120s) at page {}",
-                    i + 1
-                )))
+                state.tasks.fail(
+                    &task_id,
+                    format!("vision transcription timed out (120s) at page {}", i + 1),
+                );
+                return;
             }
         };
         state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
         let text = reply.text.trim().to_string();
+        state.tasks.update_progress(&task_id, (i + 1) as u32);
         if text.is_empty() || text == "[EMPTY]" {
             continue; // 无正文页如实跳过
         }
         sections.push(format!("## page:{}\n\n{}", i + 1, text));
     }
     if sections.is_empty() {
-        return err(CogMemError::Invalid(
+        state.tasks.fail(
+            &task_id,
             "vision OCR produced no body content for any page".into(),
-        ));
+        );
+        return;
     }
     let stem = file_stem(&filename);
     let meta = DocMeta {
         origin: Some("vision-ocr".into()),
         ..doc_meta
     };
-    finish_markdown_ingest(
+    match run_markdown_ingest(
         &state,
         &ws,
         &format!("{stem}.vision.md"),
@@ -1652,6 +1700,20 @@ async fn ingest_via_vision_pages(
         "vision-ocr",
     )
     .await
+    {
+        Ok(v) => state.tasks.succeed(&task_id, v),
+        Err(e) => state.tasks.fail(&task_id, e.to_string()),
+    }
+}
+
+/// `GET /v1/ingest/tasks/{id}` — 视觉 OCR 任务进度/结果轮询（admin；与 ingest
+/// 同鉴权）。status: transcribing（pages_done/total 递增）| done（result 携带
+/// 摄取报告）| failed（error 携带原因）。未知/已驱逐 id → 清晰 400。
+async fn ingest_task_status(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.tasks.get(&id) {
+        Some(task) => (StatusCode::OK, Json(task.to_json())).into_response(),
+        None => err(CogMemError::Invalid(format!("unknown or expired ingest task: {id}"))),
+    }
 }
 
 /// 图片路径（多模态导入）：bytes → VLM 转录 Markdown → 标准管道。
@@ -1713,6 +1775,22 @@ async fn finish_markdown_ingest(
     doc_meta: DocMeta,
     via: &str,
 ) -> Response {
+    match run_markdown_ingest(state, ws, md_filename, md, doc_meta, via).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+/// Markdown 回灌核心：经写者 Actor 落库，返回摄取报告（含 parsed_by）。
+/// 同步响应（`finish_markdown_ingest`）与视觉 OCR 后台任务共用同一落库面。
+async fn run_markdown_ingest(
+    state: &AppState,
+    ws: &str,
+    md_filename: &str,
+    md: &str,
+    doc_meta: DocMeta,
+    via: &str,
+) -> Result<Value, CogMemError> {
     let b64 = cogmem_core::store::okf::base64_encode(md.as_bytes());
     let engine = state.engine.clone();
     let ws = ws.to_string();
@@ -1727,10 +1805,10 @@ async fn finish_markdown_ingest(
         Ok(Ok(report)) => {
             let mut v = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             v["parsed_by"] = json!(via);
-            (StatusCode::OK, Json(v)).into_response()
+            Ok(v)
         }
-        Ok(Err(e)) => err(e),
-        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+        Ok(Err(e)) => Err(e),
+        Err(join) => Err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }
 }
 

@@ -284,6 +284,9 @@ pub struct AppState {
     pub llm: Option<Arc<cogmem_core::config::model_router::LlmRouter>>,
     /// 会话 watcher 生命周期（P3）：手动启停 + 增量扫描。
     pub threads_watcher: Arc<crate::threads::WatcherCtl>,
+    /// 摄取任务注册表（视觉 OCR 异步任务模型）：内存态任务进度/结果，
+    /// 客户端轮询 GET /v1/ingest/tasks/{id}。v1 内存态、重启即丢（续跑延 v2）。
+    pub tasks: crate::ingest_tasks::TaskRegistry,
 }
 
 impl AppState {
@@ -326,6 +329,7 @@ impl AppState {
             events: Arc::new(crate::events::EventBus::default()),
             llm,
             threads_watcher,
+            tasks: crate::ingest_tasks::TaskRegistry::new(),
         }
     }
 

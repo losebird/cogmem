@@ -177,10 +177,44 @@ async fn image_based_pdf_via_vision_pages() {
     assert!(state.llm.is_some(), "credentials must build router");
     let app = router(state.clone());
 
-    let resp = app.oneshot(pdf_request(&state)).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    // 异步任务模型：POST 立即回 202 + 任务回执（不阻塞逐页转录）
+    let resp = app.clone().oneshot(pdf_request(&state)).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::ACCEPTED,
+        "vision ingest must be accepted as an async task"
+    );
     let v = body_json(resp).await;
-    assert_eq!(v["parsed_by"], "vision-ocr", "{v}");
+    let task_id = v["task_id"].as_str().expect("task_id receipt").to_string();
+    assert_eq!(v["status"], "transcribing");
+    assert_eq!(v["pages_total"], 2);
+
+    // 轮询任务至终态（后台转录 + 落库），带上限防挂死
+    let admin = state.tokens.admin_token().to_string();
+    let mut task = Value::Null;
+    for _ in 0..200 {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/ingest/tasks/{task_id}"))
+                    .header("authorization", format!("Bearer {admin}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        task = body_json(r).await;
+        let st = task["status"].as_str().unwrap_or("");
+        if st == "done" || st == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(task["status"], "done", "task must complete: {task}");
+    assert_eq!(task["pages_done"], 2);
+    assert_eq!(task["result"]["parsed_by"], "vision-ocr", "{task}");
 
     // 落档面：逐页一节（page:N 标题）→ 2 个 context 单元，转录全文入 delta
     let conn = state.engine.read_conn().unwrap();
@@ -209,6 +243,28 @@ async fn image_based_pdf_via_vision_pages() {
         assert_eq!(tier, "untrusted_corpus");
         assert!(delta.contains("权限审批"), "transcription must persist: {delta}");
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn unknown_task_id_is_clear_rejection() {
+    let (state, dir) = test_env(1, false, None); // parser port 1 (unused), no creds
+    let app = router(state.clone());
+    let admin = state.tokens.admin_token().to_string();
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/ingest/tasks/does-not-exist")
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let v = body_json(r).await;
+    assert!(v.to_string().contains("unknown"), "must name the cause: {v}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

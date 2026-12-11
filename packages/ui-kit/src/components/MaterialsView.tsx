@@ -3,6 +3,7 @@ import { useI18n, type MsgKey } from "../i18n";
 import { api, getWs } from "../api";
 import { EmptyState } from "../shell/EmptyState";
 import { PageHeader, Spinner } from "../shell/ui";
+import { useIngestTask } from "../useIngestTask";
 
 interface DocRow {
   filename: string;
@@ -41,6 +42,8 @@ export default function MaterialsView(): ReactElement {
   const [effFrom, setEffFrom] = useState("");
   const [effTo, setEffTo] = useState("");
   const [supersedes, setSupersedes] = useState("");
+  // 视觉 OCR 异步任务：逐页转录进度（progress 非空时进度行显示「第 i/N 页」）
+  const { progress, track } = useIngestTask();
 
   const load = useCallback(() => {
     api
@@ -54,6 +57,23 @@ export default function MaterialsView(): ReactElement {
 
   useEffect(load, [load]);
 
+  const finishOk = (name: string, v: { inserted?: number; skipped?: number }) => {
+    setNotice({
+      tone: "neutral",
+      text: t("materials.ingest.ok", { name, inserted: v.inserted ?? 0, skipped: v.skipped ?? 0 }),
+    });
+    setEffFrom("");
+    setEffTo("");
+    setSupersedes("");
+    load();
+    setBusy(false);
+    setIngesting(null);
+  };
+  const finishFail = (msg: string) => {
+    setNotice({ tone: "danger", text: `${t("materials.ingest.fail")}: ${msg}` });
+    setBusy(false);
+    setIngesting(null);
+  };
   const onFile = (f: File) => {
     setBusy(true);
     setIngesting(f.name);
@@ -70,27 +90,15 @@ export default function MaterialsView(): ReactElement {
           ...(effTo ? { effective_to: effTo } : {}),
           ...(supersedes ? { supersedes } : {}),
         })
-        .then((v: { inserted?: number; skipped?: number }) => {
-          setNotice({
-            tone: "neutral",
-            text: t("materials.ingest.ok", {
-              name: f.name,
-              inserted: v.inserted ?? 0,
-              skipped: v.skipped ?? 0,
-            }),
+        .then((v: any) => {
+          // 视觉 OCR 异步任务：接管轮询（busy 由终态回调清）；同步回执：原样入档
+          const isAsync = track(v, f.name, {
+            onDone: (r: any) => finishOk(f.name, r),
+            onFail: finishFail,
           });
-          setEffFrom("");
-          setEffTo("");
-          setSupersedes("");
-          load();
+          if (!isAsync) finishOk(f.name, v);
         })
-        .catch((e: Error) =>
-          setNotice({ tone: "danger", text: `${t("materials.ingest.fail")}: ${String(e.message ?? e)}` }),
-        )
-        .finally(() => {
-          setBusy(false);
-          setIngesting(null);
-        });
+        .catch((e: Error) => finishFail(String(e.message ?? e)));
     };
     reader.readAsDataURL(f);
   };
@@ -154,7 +162,15 @@ export default function MaterialsView(): ReactElement {
       {ingesting && (
         <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--hover)] px-3 py-2 text-xs text-[var(--fg)]/85">
           <Spinner />
-          <span>{t("materials.ingest.parsing", { name: ingesting })}</span>
+          <span>
+            {progress
+              ? t("materials.ingest.transcribing", {
+                  name: progress.filename,
+                  done: progress.done,
+                  total: progress.total,
+                })
+              : t("materials.ingest.parsing", { name: ingesting })}
+          </span>
         </div>
       )}
       <label

@@ -219,3 +219,18 @@
 - **隔体活体验证**（scratch home + 新二进制 daemon + 真 wrapper + 真网关，不动运行中的真实 CogMem/桌面端）：2 页图像型 PDF → ingest 200、`parsed_by=vision-ocr`、落 2 个 context 单元（`page:1`/`page:2`）、delta = 转录正文原文、`untrusted_corpus`、无 thinking 残渣。
 - **测试**：server +2（`tests/pdf_vision_ingest.rs`：mock parser 回页图 + mock VLM 转录 → 逐页 context 单元 / 无凭据清晰拒绝）；e2e 扩至**十证**（+4：图像型走视觉通道 / 视觉响应 md_content 空 / 页图是合法 PNG / vision 统计在位）。e2e 夹具修正：`insert_text` 单行溢出页右缘被裁切致正文过稀误触薄判 → 改 `insert_textbox` 折行（否则干净发文也被误判视觉）。
 - **边界**：成本 = 每页一次 VLM 调用（逐页 120s 超时、token 计入当日计量）；无凭据 = 清晰拒绝（铁律 8，zero-LLM 无视觉路径、不静默降级）；依赖网关 image 模态（实证可用）；水印排除依赖提示词 + 模型自觉（真页 0 实证剔除）。
+
+---
+
+## 异步摄取任务模型（视觉 OCR 波后续，2026-12-11 用户拍板）
+
+- **动机**：视觉 OCR 逐页转录是分钟级后台工作（26 页实测 ~67s，密集大文档可达 5min+，最坏 26×120s）。原同步 HTTP 请求从头hold到尾：连接断/超时整篇失败、无续跑；UI 只能转「解析中」spinner、无真实进度。用户拍板异步任务模型（**混合范围**：仅视觉循环异步，快路径不动；**断点续跑延 v2**）。
+- **机制**：
+  - `ingest_tasks.rs`：内存任务注册表（`AppState.tasks`，`Arc<Mutex<HashMap>>`，短临界区不跨 await）。状态机 `transcribing → done | failed`（终态）；载 `pages_done/total` 进度、`result`（done 时摄取报告）、`error`（failed 原因）。终态任务按 TTL（30min）驱逐，仅在 `create` 时发生（轮询热路径不加锁清理）；毒锁恢复（任务态非真相源）。
+  - `routes.rs::ingest_via_vision_pages` 转异步：convert 出页图后即建任务、回 **202 + 任务回执**（task_id/status/pages_total/poll_url），`tokio::spawn` 后台 `run_vision_ocr` 逐页转录 → `update_progress` 增量 → `run_markdown_ingest`（自 `finish_markdown_ingest` 抽出、与同步路径共用落库面，仍经写者 Actor）→ `succeed/fail`。任一页失败/超时 = 任务标 failed 如实带原因（铁律 8，不静默降级）。
+  - 新 `GET /v1/ingest/tasks/{id}`（与 ingest 同鉴权，全局 `require_auth`）：轮询 status / pages_done·total / result / error；未知/已驱逐 id → 清晰 400。
+  - **快路径不变**：md/图片/docling 文本 PDF 仍同步（200 + 报告）；仅薄文本层视觉 PDF 走 202 + 任务。
+- **前端**（`useIngestTask.ts` hook + MaterialsView/Home 双入口）：`track(receipt)` 识别任务回执（含 task_id）→ 每 800ms 轮询任务端点 → 进度态驱动导入行「正在转录《name》第 {done}/{total} 页」；终态回调清 busy；组件卸载自动停轮询（useEffect cleanup，杜绝卸载后 setState）。同步回执走原路径。i18n +1 键（`materials.ingest.transcribing`，zh/en 729 键完整）。
+- **测试**：server lib +4（`ingest_tasks` 单测：生命周期/进度、fail 带因、未知 id、JSON 面形状）；`pdf_vision_ingest.rs` 改写为异步契约并 +1（未知 task id → 400）：POST → 202 + task_id → 轮询至 done → `result.parsed_by=vision-ocr` → 落 2 context 单元；无凭据 → 400（建任务前拒绝）保留。cargo core+server 全绿、ui-kit tsc + i18n + vite build 全绿。
+- **v1 边界（如实记录）**：任务态内存、daemon 重启即丢——在途任务不可恢复需重导；断点续跑 / 持久任务表 / 重启存活延 v2。
+- **活体验证**（隔体 scratch home + 新二进制 daemon + 真 wrapper + 真网关，不动运行中的真实 CogMem/桌面端）：2 页图像型 PDF → POST **0.5s 回 202 + 任务回执**（task_id/status=transcribing/pages_total=2/poll_url，非阻塞）→ 轮询实测逐页进度 `transcribing(0/2) → (1/2) → done(2/2)` → result.parsed_by=vision-ocr、inserted=2、落 2 单元；未知 task id → 400。

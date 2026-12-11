@@ -5,6 +5,7 @@ import { eventTypeLabel, unitTypeLabel } from "../i18n/tokens";
 import type { ViewId } from "./nav";
 import { Icon } from "./icons";
 import { Btn, Card, NotificationStrip, Spinner, StatTile, TabRow } from "./ui";
+import { useIngestTask } from "../useIngestTask";
 
 interface Stats {
   memories: number;
@@ -129,6 +130,8 @@ export function Home({
   const [busy, setBusy] = useState(false);
   // 在途反馈：导入文档解析期可见的进度行（含文件名），防无感知等待与重复提交
   const [ingesting, setIngesting] = useState<string | null>(null);
+  // 视觉 OCR 异步任务：逐页转录进度（progress 非空时进度行显示「第 i/N 页」）
+  const { progress, track } = useIngestTask();
   // 三 tab 数据接线：all → /v1/timeline；memories → /v1/memories（既有治理面
   // 同口径 active）；activity → /v1/traces。游标分页（memories 走 offset+total）。
   const [items, setItems] = useState<any[]>([]);
@@ -212,6 +215,14 @@ export function Home({
       .finally(() => setBusy(false));
   };
 
+  const ingestOk = (v: { inserted?: number; skipped?: number }) => {
+    setStrip({
+      tone: "neutral",
+      text: t("home.omni.ingest.ok", { inserted: v.inserted ?? 0, skipped: v.skipped ?? 0 }),
+    });
+    setBusy(false);
+    setIngesting(null);
+  };
   const submitIngest = (f: File) => {
     setBusy(true);
     setIngesting(f.name);
@@ -225,16 +236,20 @@ export function Home({
           filename: f.name,
           content_base64: b64,
         })
-        .then((v: any) =>
-          setStrip({
-            tone: "neutral",
-            text: t("home.omni.ingest.ok", { inserted: v.inserted ?? 0, skipped: v.skipped ?? 0 }),
-          }),
-        )
-        .catch((e: any) =>
-          setStrip({ tone: "danger", text: `${t("home.omni.fail")}: ${String(e.message ?? e)}` }),
-        )
-        .finally(() => {
+        .then((v: any) => {
+          // 视觉 OCR 异步任务：接管轮询（busy 由终态回调清）；同步回执：原样完成
+          const isAsync = track(v, f.name, {
+            onDone: ingestOk,
+            onFail: (e: string) => {
+              setStrip({ tone: "danger", text: `${t("home.omni.fail")}: ${e}` });
+              setBusy(false);
+              setIngesting(null);
+            },
+          });
+          if (!isAsync) ingestOk(v);
+        })
+        .catch((e: any) => {
+          setStrip({ tone: "danger", text: `${t("home.omni.fail")}: ${String(e.message ?? e)}` });
           setBusy(false);
           setIngesting(null);
         });
@@ -392,7 +407,15 @@ export function Home({
         {ingesting && (
           <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--hover)] px-3 py-2 text-xs text-[var(--fg)]/85">
             <Spinner />
-            <span>{t("materials.ingest.parsing", { name: ingesting })}</span>
+            <span>
+              {progress
+                ? t("materials.ingest.transcribing", {
+                    name: progress.filename,
+                    done: progress.done,
+                    total: progress.total,
+                  })
+                : t("materials.ingest.parsing", { name: ingesting })}
+            </span>
           </div>
         )}
         {strip && <NotificationStrip tone={strip.tone}>{strip.text}</NotificationStrip>}

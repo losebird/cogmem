@@ -249,4 +249,18 @@
 - **daemon `GET /v1/settings/parser-service/health`**（`settings.rs`，read_only、绝不含 api_key）：实探 wrapper `/health` → 报 `{configured, provider, base_url, wrapper_up, docling_up}`；未配置 → `configured=false`；探测失败 = false 如实（铁律 8，不抛错拖垮状态端点，仍 200）；4s 超时。
 - **UI ParserServicePanel**：新增「解析链」健康行（健康 ✓ / docling 未达 / wrapper 未达 + 指引 `cogmem-cli parse-chain up`）；探 daemon health 端点。i18n +4 键（zh/en 733 完整）。
 - **活体验证**：`parse-chain status/doctor` 对真实链全绿（wrapper+docling 均健康、wrapper 脚本 exe 相对自动命中）；`up` **冷启动**（停双服务 → up → 双服务健康 ✓、**CLI 退出后仍存活**）；wrapper `/health` 回 `docling_up:true`。测试：server +4（health 端点：健康链 / docling 挂 / wrapper 挂 / 未配置）；cargo server+cli 全绿；ui-kit tsc+i18n+build 全绿。
+
+---
+
+## 文档摄取图谱边（同文档链式关联，2026-12-11 用户发现、拍板修复）
+
+- **动机**（用户真案发现）：导入的资料在图谱里是孤立点、无任何边连接。根因诊断：**文档摄取路径只建 `semantic_units`、从不写 `cognitive_edges`**——建边只挂在记忆蒸馏路径（`surprise_gate`/`distill_queue` 调 `link_unit`）与管理端 `recompute`，`doc_ingest` 零图调用（写者 Actor 对 `cognitive_edges` 只有 SELECT/DELETE、从不 INSERT）；图 overview 节点来自 `semantic_units`（资料故显示为点）、边只来自 `cognitive_edges`（资料单元 0 条）。实证 193 active context 单元 0 边触及、现存 166 边全连记忆单元。用户拍板：**同文档链式边 + 接入摄取路径**，存量经 recompute 回填。
+- **为何现有判据不够**（诊断补记）：`related()` 双信号对文档单元均不生效——信号一「同会话」要求 `thread://` origin（资料 origin 是 `ingest://文件名#节号`，永不命中）；信号二「gist bigram Dice ≥ 0.35」实测 10,801 同文档对仅 0.7% 过阈（多为重复段/样板）。单纯接 `link_unit` 也不成簇，需文档感知信号。
+- **机制**：
+  - `graph.rs` 新增 `link_document_chains`：扫存活 `ingest://` 单位、按文档前缀（最后一个 `#` 切分）分组、`#chunk_index` 数字排序（乱序插入也能正确成链），链相邻对——每文档 n-1 条边、方向=前块→后块、置信度 0.8、原因「同文档链式关联」；幂等（已连相邻对任意方向已有 associate 边即跳过）。分组在 Rust 做精确前缀匹配而非 `LIKE`——文件名常含 `_`（LIKE 单字符通配）会误配（真案 `卷屋科技_0531.vision.md`）。
+  - **摄取钩子**（`actor.rs` IngestDocument 写者处理器）：落档成功后**同一事务内**调 `link_document_chains`（原子提交；确定性 SQL 失败整批回滚如实报错——铁律 8，不静默半落档）。同步（.md/本地）与视觉 OCR 异步两路都经此处理器 → 全覆盖，新导入零手动。
+  - **回填路径**：接入 `recompute`（`link_associations` 后链同文档边、计数并入 `linked`）——存量资料经图谱视图「重算社区聚类」按钮一键点亮，无新 UI/端点。
+- **测试**：`graph.rs` +2 单测（链式排序/方向/置信度/幂等；recompute 成簇、gist 互不相关纯链贡献）；`doc_chain_edges.rs` +2 端到端（多节 Markdown 摄取 → n-1 链边方向·原因·置信度正确、反向不建；重复摄取全去重不重复建链边）。cargo core 183 + server 全绿、零回归。
+- **活体验证**（真实 ~/.cogmem、新 daemon + recompute 回填）：触及资料单元的边 **0 → 240**（其中「同文档链式关联」166）；有边资料单元 **0/193 → 192/193**（唯一无边者为单块 fulltest.md，符合预期）。逐文档独立 BFS 连通：Claude-Code 完整指南 137 单元 → **137/137 连通**（184 内部边）、卷屋科技_0531 55 单元 → **55/55 连通**（56 内部边）。图谱 overview（UI 读取面）228 节点 / 383 associate 边。166 链边 < 理论 190：recompute 先跑 link_associations，gist 相似的相邻块先建了 gist 边、链式幂等跳过不重复——正确行为非漏连。
+- **边界（如实记录）**：链边是「同文档相邻」确定性信号（Zero-LLM），不承载跨文档语义关联判定（跨文档仍靠 gist 相似边）；实体/对象级图谱边未做（v2 候选）。
 - **边界（如实记录）**：自动重启/常驻监控延 v2；docling 重依赖（torch、数百 MB 模型）无法随二进制打包——`up` 前置是「docling-venv 已装」，缺失由 doctor 明示；wrapper 脚本定位依赖仓库布局或 `--scripts`/`$COGMEM_SCRIPTS`。

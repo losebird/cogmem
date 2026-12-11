@@ -156,6 +156,7 @@
 - **encoding_rs + reqwest-multipart**：SPEC §1.1 锁死选型未列的增补（用户 2026-12-10 批"依赖批"）；仅用于文档解析/解析服务适配层，不触核心真相源路径。
 - **parser-service.json 权限**：unix 0600；Windows 无等价权限面（文件仅 base_url/可选 api_key/timeout/extensions；api_key 可空、默认姿态为无 key 回环服务）。
 - **A2 fastembed**：windows-gnu 无预编译包 → 本地档维持平台阻塞。**API 档已实现（2026-12-10 用户拍板，见 A2 处置记录）**：配 embedding_model 后检索 = BM25 ∪ 向量 RRF 融合；未配置恒纯 BM25（铁律 8 fail-soft）。本机 strata 网关无 `/embeddings` 端点（2026-12-10 探测）→ 向量档需独立 embeddings 服务：本地 Ollama embeddinggemma-2:740m 部署中，经 `embedding_base_url` 接入（选项 B 增量，见下）。
+- **pymupdf + 水印预过滤服务**：docling-venv 新增 pymupdf 依赖（2026-12-11，仅预过滤服务使用，不触 Docling 与核心真相源路径）；`scripts/pdf_filter_service.py` 为解析链可选一跳（不跑 = PDF 摄取清晰失败；parser-service 未配置 = 整链不存在）。详见「解析链水印预过滤（路径 B）」节。
 - **目录结构**：adapters 在仓库根 `adapters/`，非 SPEC §1.2 的 `packages/adapters`（C16，已登记）。
 
 ### 本轮验证与结论
@@ -195,3 +196,14 @@
 - **度量留痕**：逐块/逐行重复密度指标实测后否决——宽列重复行合法表格 0.41 高于汤最低 0.23、短行必然膨胀比值，通用汤检测器对单样本必过拟合；文档级标题塌缩信号是稳定可分量。
 - **配套**：`list_documents` 补 `lifecycle_state != 'removed'` 过滤（否则清理后资料视图仍计数被清块）。测试：core +3（水印拒绝/标题各异对照/两块边界）、server +1（软删后资料视图整篇退出）。
 - **数据治理与活体**：22 条水印块经 `/v1/digest/cleanup/apply` 软删（幂等键 `purge-watermarked-soup-20261211`，ok=22）；隔离 home 活体：水印发文 → 400 `repetitive corpus`、正常文档 → 200 落 3 块；真实库 active 58→36、资料视图仅余 fulltest.md。
+
+---
+
+## 解析链水印预过滤（路径 B，2026-12-11 用户拍板）
+
+- **背景**：摄取闸门是单文档安全网（整篇拒绝）；语料级场景（企业保密水印成库）下整个文档类不可用。调研 Nowledge Mem 0.10.130：**无水印处理**（二进制 91 处 watermark 全为存储水位标记、i18n 零条目）；其 PDF 栈 = 随包 pdfium 进程内提取 + 扫描页视觉 LLM OCR（视觉转录顺带忽略水印；文本层 PDF 的水印污染在其产品同样存在、未修）。路径 B 无 parity 先例，属差异化项。
+- **机制**（`scripts/pdf_filter_service.py`，127.0.0.1:18600 → 转发 docling-serve 5001）：CogMem 适配器契约不变（multipart `files` / `document.md_content` / X-Api-Key 透传）。干净文档原字节转发 Docling（版面/表格全保）；水印文档旁路 Docling，PyMuPDF **span 级过滤提取**直接成 md。水印判定确定性：长 4–40 的 span 文本出现于 ≥ max(2, 60% 页数) 的页面。
+- **redaction 方案否决留痕**：PyMuPDF redaction 为 blackout 语义（rect 相交即删），水印与正文天然重叠——合成夹具实证 redaction 连带啃掉正文字符；PDF 改写路线因此否决。text-filter 路线代价如实记录：水印文档不保 Docling 版面/表格结构。
+- **e2e 六证 PASS**（`scripts/watermark-filter-e2e.py`）：水印零残留 / 正文逐页在位 / watermark_filter 统计键在位（phrases×pages×mode）/ 干净直通无统计键 / 干净正文在位。**全链路活体**：隔离 home + 水印发文 → ingest 200 落 1 块、gist 零水印、四条正文特征全在、闸门放行。
+- **配置与依赖**：parser-service.json base_url 5001→18600（真实链已切）；docling-venv 新增 pymupdf 依赖（偏差登记见下）；`scripts/run-filter-serve.sh` 启动（与 docling-serve 同可选姿态：不跑 = PDF 摄取清晰失败，未配 parser-service = 整链不存在）。
+- **边界**：单页水印不覆盖；重复页眉/页脚同规则移除（样板低信息）；同一短文本作表格单元值跨 ≥60% 页出现会被误移；检测漏 = Docling 原文进摄取（闸门兜底）；检测误 = 该词组内容静默丢失（/health 计数与日志缓解）。

@@ -98,6 +98,7 @@ const TYPE_COLORS: Record<string, string> = {
   event: "#f43f5e",
   context: "#94a3b8",
   crystal: "#eab308",
+  entity: "#f97316",
 };
 const TYPE_FALLBACK = "#94a3b8";
 const COMMUNITY_COLORS = [

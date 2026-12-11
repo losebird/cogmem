@@ -95,6 +95,36 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
         let nodes = nodes?;
         let truncated = (nodes.len() as i64) >= limit;
 
+        // 知识图谱实体层：被 ontology_anchor 边指向的 canonical_entities 作为
+        // 节点（unit_type="entity"、label=canonical_name）。实体端点不在 unit
+        // 节点集，单独查询合并（degree=锚定边数；community=-1 暂不聚类）。
+        let mut all_nodes = nodes;
+        let mut ens = conn.prepare(
+            "SELECT c.id, c.canonical_name,
+                    (SELECT COUNT(*) FROM cognitive_edges e
+                      WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
+                        AND e.to_id = c.id)
+             FROM canonical_entities c
+             WHERE c.workspace_id = ?1
+               AND EXISTS (
+                 SELECT 1 FROM cognitive_edges e JOIN semantic_units u ON u.id = e.from_id
+                  WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
+                    AND e.to_id = c.id AND u.lifecycle_state IN ('active','draft') AND u.muted = 0)
+             ORDER BY c.canonical_name LIMIT 500",
+        )?;
+        for row in ens.query_map(params![ws], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "unit_type": "entity",
+                "gist": r.get::<_, String>(1)?,
+                "community": -1,
+                "importance": 0.5,
+                "degree": r.get::<_, i64>(2)?,
+            }))
+        })? {
+            all_nodes.push(row?);
+        }
+
         let mut es = conn.prepare(&format!(
             "SELECT e.from_id, e.to_id, e.edge_family, e.edge_kind, e.confidence
              FROM cognitive_edges e
@@ -106,7 +136,7 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
                AND b.lifecycle_state IN ('active','draft') AND b.muted = 0",
             cogmem_core::store::graph::GRAPH_EDGE_FAMILIES,
         ))?;
-        let edges: std::result::Result<Vec<Value>, _> = es
+        let mut all_edges: Vec<Value> = es
             .query_map(params![ws], |r| {
                 Ok(json!({
                     "source": r.get::<_, String>(0)?,
@@ -116,7 +146,31 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
                     "confidence": r.get::<_, f64>(4)?,
                 }))
             })?
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // 锚定边（unit→entity，ontology_anchor）：query 1 的 unit JOIN 接不住
+        // 实体端点，单独查询合并（from=存活 unit、to=canonical_entity；与
+        // query 1 互斥——后者 to 端是 unit，不会重复计数）。
+        let mut aes = conn.prepare(
+            "SELECT e.from_id, e.to_id, e.edge_family, e.edge_kind, e.confidence
+             FROM cognitive_edges e
+             JOIN semantic_units u ON u.id = e.from_id AND u.workspace_id = e.workspace_id
+             JOIN canonical_entities c ON c.id = e.to_id AND c.workspace_id = e.workspace_id
+             WHERE e.workspace_id = ?1 AND e.edge_family = 'ontology_anchor'
+               AND u.lifecycle_state IN ('active','draft') AND u.muted = 0
+             ORDER BY e.id",
+        )?;
+        for row in aes.query_map(params![ws], |r| {
+            Ok(json!({
+                "source": r.get::<_, String>(0)?,
+                "target": r.get::<_, String>(1)?,
+                "family": r.get::<_, String>(2)?,
+                "kind": r.get::<_, String>(3)?,
+                "confidence": r.get::<_, f64>(4)?,
+            }))
+        })? {
+            all_edges.push(row?);
+        }
 
         let community_count: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT community_id) FROM graph_node_stats
@@ -126,8 +180,8 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
         )?;
 
         Ok(json!({
-            "nodes": nodes,
-            "edges": edges?,
+            "nodes": all_nodes,
+            "edges": all_edges,
             "communities": community_count,
             "truncated": truncated,
         }))
@@ -169,37 +223,63 @@ async fn node_detail(
 ) -> Response {
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     read_task!(state, ws, |conn: &Connection, ws: &str| -> Result<Value> {
-        let node = conn
-            .query_row(
-                "SELECT s.id, s.unit_type, s.gist, s.lifecycle_state, s.muted,
-                        s.importance, s.confidence, s.created_at, s.updated_at,
-                        COALESCE(g.community_id, -1), COALESCE(g.degree, 0)
-                 FROM semantic_units s
-                 LEFT JOIN graph_node_stats g ON g.node_id = s.id AND g.workspace_id = s.workspace_id
-                 WHERE s.workspace_id = ?1 AND s.id = ?2",
-                params![ws, id],
-                |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "unit_type": r.get::<_, String>(1)?,
-                        "gist": r.get::<_, String>(2)?,
-                        "lifecycle_state": r.get::<_, String>(3)?,
-                        "muted": r.get::<_, i64>(4)? != 0,
-                        "importance": r.get::<_, f64>(5)?,
-                        "confidence": r.get::<_, f64>(6)?,
-                        "created_at": r.get::<_, String>(7)?,
-                        "updated_at": r.get::<_, String>(8)?,
-                        "community": r.get::<_, i64>(9)?,
-                        "degree": r.get::<_, i64>(10)?,
-                    }))
-                },
-            )
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => {
-                    CogMemError::Invalid(format!("node not found: {id}"))
-                }
-                other => other.into(),
-            })?;
+        let node = match conn.query_row(
+            "SELECT s.id, s.unit_type, s.gist, s.lifecycle_state, s.muted,
+                    s.importance, s.confidence, s.created_at, s.updated_at,
+                    COALESCE(g.community_id, -1), COALESCE(g.degree, 0)
+             FROM semantic_units s
+             LEFT JOIN graph_node_stats g ON g.node_id = s.id AND g.workspace_id = s.workspace_id
+             WHERE s.workspace_id = ?1 AND s.id = ?2",
+            params![ws, id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "unit_type": r.get::<_, String>(1)?,
+                    "gist": r.get::<_, String>(2)?,
+                    "lifecycle_state": r.get::<_, String>(3)?,
+                    "muted": r.get::<_, i64>(4)? != 0,
+                    "importance": r.get::<_, f64>(5)?,
+                    "confidence": r.get::<_, f64>(6)?,
+                    "created_at": r.get::<_, String>(7)?,
+                    "updated_at": r.get::<_, String>(8)?,
+                    "community": r.get::<_, i64>(9)?,
+                    "degree": r.get::<_, i64>(10)?,
+                }))
+            },
+        ) {
+            Ok(v) => v,
+            // 实体节点兜底：canonical_entities（知识图谱实体层 unit↔entity 锚定）。
+            // 入边（锚定边，对端=unit）由下方 edges 查询正常接住（白名单含
+            // ontology_anchor、对端 unit JOIN 命中）→ 实体详情可见相连文档单元。
+            Err(rusqlite::Error::QueryReturnedNoRows) => conn
+                .query_row(
+                    "SELECT id, object_type, canonical_name, updated_at
+                     FROM canonical_entities WHERE workspace_id = ?1 AND id = ?2",
+                    params![ws, id],
+                    |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "unit_type": "entity",
+                            "gist": r.get::<_, String>(2)?,
+                            "lifecycle_state": "active",
+                            "muted": false,
+                            "importance": 0.5,
+                            "confidence": 1.0,
+                            "created_at": r.get::<_, String>(3)?,
+                            "updated_at": r.get::<_, String>(3)?,
+                            "community": -1,
+                            "degree": 0,
+                        }))
+                    },
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        CogMemError::Invalid(format!("node not found: {id}"))
+                    }
+                    other => other.into(),
+                })?,
+            Err(other) => return Err(other.into()),
+        };
 
         // filter_col = 本节点所在边端（from = 出边，to = 入边）；peer = 对端。
         // 与总览同口径：边家族白名单 + 对端 active/draft 非静音，保证本节点

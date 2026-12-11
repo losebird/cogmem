@@ -7,6 +7,7 @@ export function unitTypeLabel(t: T, ty: string): string {
   if (ty === "learning") return t("type.learning");
   if (ty === "crystal") return t("type.crystal");
   if (ty === "context") return t("type.context");
+  if (ty === "entity") return t("type.entity");
   if (ty === "fact") return t("type.fact");
   if (ty === "preference") return t("type.preference");
   if (ty === "decision") return t("type.decision");

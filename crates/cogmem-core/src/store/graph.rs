@@ -21,14 +21,18 @@ use crate::ontology::entity_resolver::{bigram_dice, normalize_name};
 
 /// 图视图边口径：`cognitive_edges.edge_family` 白名单（SQL 片段）。
 ///
-/// 图视图 = HawDB 投影的 Phase-1 lineage/evolves + crystal + associate。
-/// lineage 的 from 端是 trace 事件（非 semantic_unit）、evolves 的旧单位端
-/// 会变为 SemanticRemoved，两端点都会离开 active/draft 节点集；crystal
-/// （源单位 → 结晶单位）与 associate（unit↔unit 关联，见
-/// [`ASSOCIATE_SIMILARITY`]）两端点始终存活，是点亮图视图的两个家族。
-/// 总览、重算（本文件）与节点详情三处查询共用此常量，防止口径漂移；
+/// 图视图 = HawDB 投影的 Phase-1 lineage/evolves + crystal + associate
+/// + ontology_anchor（知识图谱实体层：unit↔canonical_entity 锚定边，见
+/// [`crate::ontology::entity_extract`]）。crystal/associate 两端点都是存活
+/// semantic_unit；lineage 的 from 端是 trace 事件、evolves 的旧单位端会变为
+/// SemanticRemoved（两端点可离开 active/draft 节点集）；ontology_anchor 的
+/// to 端是 canonical_entity（非 semantic_unit）——overview/node-detail 据此
+/// 把「被锚定实体」纳入节点集、端点解析扩到 unit∪entity。recompute 的社区
+/// 聚类仍只以 semantic_unit 为节点（entity 端点不在 unit 索引 → 锚定边自然
+/// 跳过，实体暂不聚类）。总览、重算与节点详情三处查询共用此常量防口径漂移；
 /// 投影本身不受影响（仍为 Phase-1 口径）。
-pub const GRAPH_EDGE_FAMILIES: &str = "'lineage','evolves','crystal','associate'";
+pub const GRAPH_EDGE_FAMILIES: &str =
+    "'lineage','evolves','crystal','associate','ontology_anchor'";
 
 /// 关联边相似度阈值：gist 的 bigram Dice（数字抹除 + 归一化后，与
 /// [`evolves::EVOLVES_SIMILARITY`] 同口径）≥ 此值视为语义相关。

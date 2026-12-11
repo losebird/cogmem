@@ -239,13 +239,13 @@ async fn graph_caliber_unified_across_overview_and_detail() {
     edge("ce_c1", "u_src", "u_crys", "crystal"); // 可见：两端 active
     edge("ce_l1", "u_l1", "u_l2", "lineage"); // 可见
     edge("ce_e1", "u_l1", "u_old", "evolves"); // 隐藏：对端 removed
-    edge("ce_o1", "u_crys", "u_l1", "ontology_anchor"); // 隐藏：白名单外
+    edge("ce_o1", "u_crys", "u_l1", "ontology_anchor"); // 可见：ontology_anchor 已入图视图白名单（实体锚定）
     drop(conn);
 
     let app = router(env.state.clone());
     let admin = env.state.tokens.admin_token();
 
-    // 重算：只计可见的 2 条
+    // 重算：只计可见的 3 条（crystal + lineage + ontology_anchor；evolves 对端 removed 不计）
     let r = app
         .clone()
         .oneshot(post_json("/v1/graph/communities/recompute", Some(admin)))
@@ -253,16 +253,16 @@ async fn graph_caliber_unified_across_overview_and_detail() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let v = body_json(r).await;
-    assert_eq!(v["edges"], 2, "crystal 边应计入重算");
+    assert_eq!(v["edges"], 3, "crystal/lineage/ontology_anchor 应计入重算");
 
-    // 总览：2 条边，家族 = {lineage, crystal}
+    // 总览：3 条边，家族 = {crystal, lineage, ontology_anchor}
     let r = app.clone().oneshot(req("GET", "/v1/graph/overview", Some(admin))).await.unwrap();
     let v = body_json(r).await;
     let ov_edges = v["edges"].as_array().unwrap();
-    assert_eq!(ov_edges.len(), 2);
+    assert_eq!(ov_edges.len(), 3);
     let mut families: Vec<&str> = ov_edges.iter().map(|e| e["family"].as_str().unwrap()).collect();
     families.sort_unstable();
-    assert_eq!(families, vec!["crystal", "lineage"]);
+    assert_eq!(families, vec!["crystal", "lineage", "ontology_anchor"]);
 
     // 节点详情与总览同节点家族集相等（口径不漂移）
     let overview_families = |id: &str| -> Vec<String> {
@@ -326,14 +326,15 @@ async fn graph_caliber_unified_across_overview_and_detail() {
         .collect();
     assert_eq!(fams, vec!["lineage"], "removed 对端的 evolves 边应被口径排除");
 
-    // u_crys 详情：ontology_anchor 白名单外不可见
+    // u_crys 详情：ontology_anchor 现已入白名单 → 出边 u_crys→u_l1 可见
     let r = app
         .clone()
         .oneshot(req("GET", "/v1/graph/node/u_crys", Some(admin)))
         .await
         .unwrap();
     let v = body_json(r).await;
-    assert_eq!(v["outgoing"].as_array().unwrap().len(), 0);
+    assert_eq!(v["outgoing"].as_array().unwrap().len(), 1);
+    assert_eq!(v["outgoing"][0]["family"], "ontology_anchor");
     assert_eq!(v["incoming"].as_array().unwrap().len(), 1);
     assert_eq!(v["incoming"][0]["family"], "crystal");
 
@@ -395,6 +396,75 @@ async fn graph_recompute_backfills_associate_edges() {
     let v = body_json(r).await;
     assert_eq!(v["outgoing"].as_array().unwrap().len(), 1);
     assert_eq!(v["outgoing"][0]["family"], "associate");
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// 知识图谱实体层：unit↔entity 锚定（ontology_anchor）后，overview 应显示
+/// 实体节点（unit_type="entity"、label=canonical_name）+ 锚定边；实体节点详情
+/// 可查（入边锚定指向相连文档单元）。验证「文档→实体」在图视图可见。
+#[tokio::test]
+async fn graph_entity_nodes_and_anchor_edges() {
+    let env = test_env();
+    {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.execute(
+            "INSERT INTO semantic_units (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES ('u1', 'default', 'context', '伍培境演讲', 'x', 'ingest://talk.md#0', 'active', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_wupeijing', 'default', '人', '伍培境', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+             VALUES ('ce_a1', 'default', 'u1', 'ent_wupeijing', 'ontology_anchor', 'mentions', 't')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token();
+
+    // 总览：实体节点（unit_type=entity、label=canonical_name）+ 锚定边（unit→entity）
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/overview", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let nodes = v["nodes"].as_array().unwrap();
+    let ent_node = nodes
+        .iter()
+        .find(|n| n["id"] == "ent_wupeijing")
+        .expect("实体节点应入总览");
+    assert_eq!(ent_node["unit_type"], "entity");
+    assert_eq!(ent_node["gist"], "伍培境");
+    let edges = v["edges"].as_array().unwrap();
+    let anchor = edges
+        .iter()
+        .find(|e| e["family"] == "ontology_anchor")
+        .expect("锚定边应入总览");
+    assert_eq!(anchor["source"], "u1");
+    assert_eq!(anchor["target"], "ent_wupeijing");
+
+    // 实体节点详情：入边锚定指向相连文档单元
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/node/ent_wupeijing", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["node"]["unit_type"], "entity");
+    assert_eq!(v["node"]["gist"], "伍培境");
+    let incoming = v["incoming"].as_array().unwrap();
+    assert_eq!(incoming.len(), 1, "实体详情应显示相连文档单元");
+    assert_eq!(incoming[0]["peer_id"], "u1");
 
     std::fs::remove_dir_all(&env.dir).ok();
 }

@@ -36,6 +36,11 @@ pub const GRAPH_EDGE_FAMILIES: &str = "'lineage','evolves','crystal','associate'
 pub const ASSOCIATE_SIMILARITY: f64 = 0.35;
 /// 同会话关联的边置信度（文本无关，来源相同即相关）。
 const ASSOCIATE_THREAD_CONFIDENCE: f64 = 0.9;
+/// 同文档链式关联边的置信度（同文档来源的确定性信号；略低于同会话
+/// 0.9——同会话是更强的「同源」证据，同文档次之）。
+const DOCUMENT_CHAIN_CONFIDENCE: f64 = 0.8;
+/// 同文档链式关联边的原因标签（区别于「同会话蒸馏关联」/「gist 相似度」）。
+const DOCUMENT_CHAIN_REASON: &str = "同文档链式关联";
 
 /// 社区检测：同步标签传播（确定性； clique 类结构一轮收敛）。
 ///
@@ -235,6 +240,90 @@ pub fn link_associations(conn: &Connection, workspace_id: &str, now: &str) -> Re
     Ok(linked)
 }
 
+/// 同文档链式关联：把同一文档的存活单位按 chunk 顺序串成链（每文档
+/// n-1 条边，方向 = 前块 → 后块）。文档单位 origin_uri =
+/// `ingest://{filename}#{chunk_index}`（doc_ingest），按最后一个 `#` 切出
+/// 文档前缀分组、`#` 后数字排序（乱序插入也能正确成链）。幂等：已连的
+/// 相邻对（任意方向已有 associate 边）跳过。返回新增边数。
+///
+/// Zero-LLM：确定性信号（文档来源），无模型依赖。成本 = 一次扫全部
+/// ingest:// 单位 + 一次既有 associate 边对集合；摄取写路径与重算共用。
+/// 分组在 Rust 做（不用 `LIKE 'ingest://{filename}%'`）：文件名常含 `_`
+/// （LIKE 单字符通配）会误配，前缀扫描 + Rust 精确过滤规避转义坑。
+pub fn link_document_chains(
+    conn: &Connection,
+    workspace_id: &str,
+    now: &str,
+) -> Result<usize> {
+    // 1. 扫存活文档单位，按文档前缀分组 → (chunk_index, id)
+    let mut stmt = conn.prepare(
+        "SELECT id, origin_uri FROM semantic_units
+         WHERE workspace_id = ?1
+           AND lifecycle_state IN ('active','draft') AND muted = 0
+           AND origin_uri LIKE 'ingest://%'",
+    )?;
+    let mut docs: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for row in stmt.query_map(params![workspace_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (id, origin) = row?;
+        if let Some((prefix, suffix)) = origin.rsplit_once('#') {
+            if let Ok(idx) = suffix.parse::<i64>() {
+                docs.entry(prefix.to_string()).or_default().push((idx, id));
+            }
+        }
+    }
+
+    // 2. 既有 associate 边对（无序）→ 幂等跳过
+    let mut existing: HashSet<(String, String)> = HashSet::new();
+    let mut es = conn.prepare(
+        "SELECT from_id, to_id FROM cognitive_edges
+         WHERE workspace_id = ?1 AND edge_family = 'associate'",
+    )?;
+    for row in es.query_map(params![workspace_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        if let Ok((f, t)) = row {
+            let mut pair = (f, t);
+            if pair.0 > pair.1 {
+                std::mem::swap(&mut pair.0, &mut pair.1);
+            }
+            existing.insert(pair);
+        }
+    }
+
+    // 3. 每文档按 chunk_index 排序，链相邻对
+    let mut linked = 0usize;
+    for (_, mut units) in docs {
+        if units.len() < 2 {
+            continue;
+        }
+        units.sort_by_key(|(idx, _)| *idx);
+        for w in units.windows(2) {
+            let (from_id, to_id) = (&w[0].1, &w[1].1);
+            let mut pair = (from_id.clone(), to_id.clone());
+            if pair.0 > pair.1 {
+                std::mem::swap(&mut pair.0, &mut pair.1);
+            }
+            if existing.contains(&pair) {
+                continue;
+            }
+            insert_associate_edge(
+                conn,
+                workspace_id,
+                from_id,
+                to_id,
+                DOCUMENT_CHAIN_CONFIDENCE,
+                DOCUMENT_CHAIN_REASON,
+                now,
+            )?;
+            existing.insert(pair);
+            linked += 1;
+        }
+    }
+    Ok(linked)
+}
+
 fn insert_associate_edge(
     conn: &Connection,
     workspace_id: &str,
@@ -273,10 +362,12 @@ pub struct GraphRecomputeReport {
 }
 
 /// 关联边链接 + 社区聚类 + 重要度重算（写路径：经写者 Actor 调用）。
-/// 先 [`link_associations`] 回填再聚类（幂等）；聚类全量 DELETE+INSERT。
+/// 先 [`link_associations`]（gist/会话回填）+ [`link_document_chains`]
+/// （同文档链式）再聚类（幂等）；聚类全量 DELETE+INSERT。
 pub fn recompute(conn: &mut Connection, workspace_id: &str) -> Result<GraphRecomputeReport> {
     let now = crate::store::actor::now_rfc3339();
-    let linked = link_associations(conn, workspace_id, &now)?;
+    let linked = link_associations(conn, workspace_id, &now)?
+        + link_document_chains(conn, workspace_id, &now)?;
 
     let nodes: Vec<String> = {
         let mut s = conn.prepare(
@@ -626,5 +717,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!((deg, comm), (0, -1));
+    }
+
+    /// 同文档链式边：按文档前缀分组、`#chunk_index` 数字排序（非插入序/ID 序）
+    /// 链相邻对，方向 = 前块 → 后块；幂等（二次零新增）。单块文档与
+    /// 非 ingest:// 单位不成链、不跨文档串。
+    #[test]
+    fn link_document_chains_orders_by_chunk_and_is_idempotent() {
+        let conn = conn_with_schema();
+        // 乱序插入 + chunk_index 与 id 不对应：验证排序按 #chunk_index
+        insert_unit_full(&conn, "u_b", "第二章节", "ingest://doc.md#1");
+        insert_unit_full(&conn, "u_a", "第一章节", "ingest://doc.md#0");
+        insert_unit_full(&conn, "u_c", "第三章节", "ingest://doc.md#2");
+        // 另一文档（单块）+ 会话记忆：都不应被链式牵连
+        insert_unit_full(&conn, "o_0", "别的文档唯一块", "ingest://other.md#0");
+        insert_unit_full(&conn, "m_0", "会话记忆单元", "thread://t1");
+
+        let linked = link_document_chains(&conn, "ws", "t").unwrap();
+        assert_eq!(linked, 2, "doc.md 3 块 → 2 条链边；单块文档/会话单位不成链");
+
+        let edge = |f: &str, t: &str| -> Option<(f64, String)> {
+            conn.query_row(
+                "SELECT confidence, reason FROM cognitive_edges
+                  WHERE workspace_id='ws' AND edge_family='associate'
+                    AND from_id=?1 AND to_id=?2",
+                params![f, t],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+        };
+        // 方向 = 前块 → 后块（按 chunk_index 排序，非 id/插入序）
+        assert!(edge("u_a", "u_b").is_some(), "u_a(#0) → u_b(#1)");
+        assert!(edge("u_b", "u_c").is_some(), "u_b(#1) → u_c(#2)");
+        assert!(edge("u_b", "u_a").is_none(), "反向不建边");
+        let (conf, reason) = edge("u_a", "u_b").unwrap();
+        assert!((conf - 0.8).abs() < 1e-9, "confidence = {conf}");
+        assert_eq!(reason, "同文档链式关联");
+
+        // 幂等：二次运行零新增、无重复边
+        assert_eq!(link_document_chains(&conn, "ws", "t").unwrap(), 0);
+        assert_eq!(edge_count(&conn, "associate"), 2);
+    }
+
+    /// 重算回填同文档链式边：此前孤立的文档单位经 recompute 成连通簇
+    /// （gist 互不相关，linked 纯由链式贡献）。
+    #[test]
+    fn recompute_chains_same_document_units() {
+        let mut conn = conn_with_schema();
+        insert_unit_full(&conn, "p0", "采购红线制度", "ingest://guide.md#0");
+        insert_unit_full(&conn, "p1", "物流跟踪流程", "ingest://guide.md#1");
+        insert_unit_full(&conn, "p2", "发票税率规则", "ingest://guide.md#2");
+
+        let rep = recompute(&mut conn, "ws").unwrap();
+        assert_eq!(rep.linked, 2, "recompute 回填 2 条链边（gist 无关，纯链式）");
+        assert_eq!(rep.edges, 2, "链边计入图视图口径");
+        assert_eq!(rep.communities, 1, "3 相连单位聚成一个社区");
     }
 }

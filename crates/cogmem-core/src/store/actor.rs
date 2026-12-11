@@ -559,16 +559,23 @@ fn actor_loop(
                 resp,
             } => {
                 let r = (|| -> Result<crate::embed::doc_ingest::IngestReport> {
+                    let now = now_rfc3339();
                     let tx = conn.transaction()?;
                     let rep = crate::embed::doc_ingest::ingest_document_b64_with_meta(
                         &tx,
                         &workspace_id,
                         &filename,
                         &content_b64,
-                        &now_rfc3339(),
+                        &now,
                         &mut outbox,
                         doc_meta.as_ref(),
                     );
+                    // 同文档链式关联：落档成功后按 chunk 顺序建链边（与落档
+                    // 原子提交——确定性 SQL，失败则整批回滚如实报错，不静默
+                    // 半落档；铁律 8）。文档单元此前在图谱中是孤立点。
+                    if rep.is_ok() {
+                        crate::store::graph::link_document_chains(&tx, &workspace_id, &now)?;
+                    }
                     tx.commit()?;
                     rep
                 })();

@@ -321,3 +321,23 @@
 - **测试**：core +4 单测（match 排序/封顶/过短；anchored 屏蔽/排序/封顶；search 扩展归因/无命中不扩展；assembler doc_entities 关系+单元/无查询空）；server +2 端到端（entity_search.rs：词面零命中经扩展召回、context-pack doc_entities 关系/单元/无命中不序列化）。cargo core 221、server 130 全绿。
 - **活体验证**（真实 ~/.cogmem）：search「Claude Code 的公司」→ 10 命中其中 **9 条 via_entity=Claude Code**（词面零重叠单元补召回）；context-pack「Claude Code」→ **doc_entities=2**：Claude Code[产品]（所属→Anthropic、开发→Anthropic、安装方式→Homebrew、扩展协议→MCP… + top 3 锚定单元）、Claude Code Desktop App[产品]（所属→Anthropic、推出→Anthropic）。
 - **边界（如实记录）**：match_entities 全表扫描 canonical_entities（当前百级无虞，千级需索引化 v2 候选）；扩展命中 rank=0 沉底（归因见 via_entity，不扰动 BM25 序）；关系视图 ≤8、锚定单元 top 3（上下文预算友好）；词面与实体双命中时去重（seen 集）。
+
+---
+
+## v2 欠账盘点（2026-12-11 盘点，未实施项）
+
+清理波顺带盘点未实施欠账（痛点/体量/建议排序）：
+
+| # | 欠账 | 痛点 | 体量 | 建议 |
+|---|------|------|------|------|
+| 1 | 视觉任务断点续跑 | 中高：daemon 重启丢在途 OCR 任务（26 页 ~67s、密集 5min+），须重导整篇 | 中：ingest_tasks 内存注册表 → 持久任务表 + 已转录页续跑 | 下一波首选 |
+| 2 | parse-chain 常驻监控/自愈 | 中：docling/wrapper 挂了不自愈，靠手动 `parse-chain up` | 中：进程监管 OS 特定 | 次选 |
+| 3 | 关系词开放集收敛 | 中：同向同义词不并（所属/属于）、非反义双向边并存 | 小-中：同义等价表 + 治理扩展 | 顺势做 |
+| 4 | 回填节流 | 低：3 文档规模无虞；文档量大需限流 | 小 | 文档量增长时 |
+| 5 | match_entities 索引化 | 低：百级全表扫描无虞；千级需索引 | 小 | 实体量增长时 |
+| 6 | overview 实体 LIMIT 500 截断 | 低：当前 76 实体 | 小 | 观察 |
+| 7 | 实体别名/合并提案审查 | 中低：entity_merge 提案无审查 UI | 中 | 实体重复显著时 |
+| 8 | mac/linux CI 打包 | 外部依赖 | — | 非代码债 |
+
+清理波本身：target/release 旧备份 exe 删除 10 个（≈510MB，仅余运行中 cogmem.exe）；
+MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true）；`__pycache__/` 入 gitignore。

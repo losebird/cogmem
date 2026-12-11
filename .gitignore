@@ -26,3 +26,6 @@
 .tmp-bitable-schema.json
 # playwright-cli 工具 scratch（快照/控制台日志/截图；关键截图已拷贝到 .verify-evidence/）
 .playwright-cli/
+
+# Python 字节码缓存（scripts/ 等运行时产物）
+__pycache__/

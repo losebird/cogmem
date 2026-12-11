@@ -147,7 +147,12 @@ async def convert(request: Request):
                 cands = detect_watermarks(doc)
                 if cands:
                     md, removed = filtered_markdown(doc, cands)
-                    if md:
+                    # 薄文本层守护（2026-12-11 真案实证）：截图导出的 PPT 正文
+                    # 在图像里、文本层只有水印——过滤后剩余密度过低说明文本层
+                    # 本无正文，text-filter 只会产出残渣；回落 Docling（其 OCR
+                    # 至少有机会读到图像正文），不产残渣 md。
+                    thin = len(md) < 50 * doc.page_count
+                    if md and not thin:
                         stats = {
                             "phrases": removed,
                             "pages": doc.page_count,
@@ -162,6 +167,12 @@ async def convert(request: Request):
                                 "watermark_filter": stats,
                             }
                         ).encode("utf-8")
+                    elif md:
+                        print(
+                            f"[filter] {name}: text-layer thin "
+                            f"({len(md)} chars / {doc.page_count} pages) -> docling fallback",
+                            flush=True,
+                        )
             finally:
                 doc.close()
 

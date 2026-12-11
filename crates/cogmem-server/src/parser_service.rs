@@ -105,8 +105,9 @@ impl ParserServiceConfig {
         }
     }
 
-    /// `POST /v1/convert/file` → Markdown 全文。
-    pub async fn convert_to_markdown(&self, filename: &str, bytes: &[u8]) -> Result<String> {
+    /// `POST /v1/convert/file` → 解析结果（Markdown 全文，或薄文本层 PDF 的
+    /// 页图——视觉 OCR 通道，适配器侧逐页 VLM 转录）。
+    pub async fn convert(&self, filename: &str, bytes: &[u8]) -> Result<ParsedDoc> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(self.timeout_secs.max(1)))
             .build()
@@ -135,8 +136,30 @@ impl ParserServiceConfig {
         }
         let json: Value = serde_json::from_slice(&body)
             .map_err(|e| CogMemError::Invalid(format!("docling response not JSON: {e}")))?;
-        extract_markdown(&json)
+        // 视觉 OCR 通道优先：薄文本层 PDF 的响应 md_content 恒为空，页图在
+        // vision_pages——有页图即走视觉转录，不触发 extract_markdown 的空缺失报错。
+        let vision_pages: Vec<String> = json
+            .get("vision_pages")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if !vision_pages.is_empty() {
+            return Ok(ParsedDoc {
+                md: String::new(),
+                vision_pages,
+            });
+        }
+        let md = extract_markdown(&json)?;
+        Ok(ParsedDoc { md, vision_pages })
     }
+}
+
+/// 解析结果：Markdown 正文，或薄文本层 PDF 的页图（视觉 OCR 通道）。
+#[derive(Debug, Clone, Default)]
+pub struct ParsedDoc {
+    pub md: String,
+    /// 页图（base64 PNG，按页序）；非空 = 适配器侧逐页 VLM 转录。
+    pub vision_pages: Vec<String>,
 }
 
 /// 响应契约抽取：`document.md_content`（现行）/ `content.md_content`（旧别名）。

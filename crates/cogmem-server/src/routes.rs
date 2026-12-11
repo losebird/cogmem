@@ -1569,18 +1569,87 @@ async fn ingest_via_parser_service(
         Ok(b) => b,
         Err(e) => return err(e),
     };
-    let md = match cfg.convert_to_markdown(&filename, &bytes).await {
-        Ok(m) => m,
+    let parsed = match cfg.convert(&filename, &bytes).await {
+        Ok(p) => p,
         Err(e) => return err(e),
     };
+    // 薄文本层 PDF（正文在图像里）：wrapper 渲染页图 → 逐页 VLM 转录
+    if !parsed.vision_pages.is_empty() {
+        return ingest_via_vision_pages(state, filename, ws, parsed.vision_pages, doc_meta).await;
+    }
     let stem = file_stem(&filename);
     finish_markdown_ingest(
         &state,
         &ws,
         &format!("{stem}.parsed.md"),
-        &md,
+        &parsed.md,
         doc_meta,
         &cfg.provider,
+    )
+    .await
+}
+
+/// 薄文本层 PDF 视觉 OCR：wrapper 渲染的页图逐页 VLM 转录 → 拼接 Markdown
+/// 回灌标准管道（与图片通道同 doctrine：无凭据 = 清晰拒绝；逐页 120s 超时；
+/// token 计入当日计量）。提示词要求忽略重复灰色水印/横幅装饰文本。
+async fn ingest_via_vision_pages(
+    state: AppState,
+    filename: String,
+    ws: String,
+    pages: Vec<String>,
+    doc_meta: DocMeta,
+) -> Response {
+    let Some(llm) = state.llm.clone() else {
+        return err(CogMemError::Invalid(
+            "image-based PDF requires configured LLM credentials (VLM) for page OCR; zero-LLM mode has no vision path"
+                .into(),
+        ));
+    };
+    const PAGE_PROMPT: &str = "把这一页文档内容转录为 Markdown，供认知记忆语料使用：忠实转录正文/标题/表格内容；忽略重复的灰色水印/横幅装饰文本；若本页无正文内容，只输出 [EMPTY]。只输出 Markdown。";
+    const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+    let mut sections = Vec::new();
+    for (i, b64) in pages.iter().enumerate() {
+        let bytes = match cogmem_core::store::okf::base64_decode(b64) {
+            Ok(b) => b,
+            Err(e) => return err(e),
+        };
+        let outcome =
+            tokio::time::timeout(PAGE_TIMEOUT, llm.transcribe_image(PAGE_PROMPT, &bytes, "png"))
+                .await;
+        let reply = match outcome {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return err(e),
+            Err(_) => {
+                return err(CogMemError::Invalid(format!(
+                    "vision transcription timed out (120s) at page {}",
+                    i + 1
+                )))
+            }
+        };
+        state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
+        let text = reply.text.trim().to_string();
+        if text.is_empty() || text == "[EMPTY]" {
+            continue; // 无正文页如实跳过
+        }
+        sections.push(format!("## page:{}\n\n{}", i + 1, text));
+    }
+    if sections.is_empty() {
+        return err(CogMemError::Invalid(
+            "vision OCR produced no body content for any page".into(),
+        ));
+    }
+    let stem = file_stem(&filename);
+    let meta = DocMeta {
+        origin: Some("vision-ocr".into()),
+        ..doc_meta
+    };
+    finish_markdown_ingest(
+        &state,
+        &ws,
+        &format!("{stem}.vision.md"),
+        &sections.join("\n\n"),
+        meta,
+        "vision-ocr",
     )
     .await
 }

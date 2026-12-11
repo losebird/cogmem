@@ -207,3 +207,15 @@
 - **e2e 六证 PASS**（`scripts/watermark-filter-e2e.py`）：水印零残留 / 正文逐页在位 / watermark_filter 统计键在位（phrases×pages×mode）/ 干净直通无统计键 / 干净正文在位。**全链路活体**：隔离 home + 水印发文 → ingest 200 落 1 块、gist 零水印、四条正文特征全在、闸门放行。
 - **配置与依赖**：parser-service.json base_url 5001→18600（真实链已切）；docling-venv 新增 pymupdf 依赖（偏差登记见下）；`scripts/run-filter-serve.sh` 启动（与 docling-serve 同可选姿态：不跑 = PDF 摄取清晰失败，未配 parser-service = 整链不存在）。
 - **边界**：单页水印不覆盖；重复页眉/页脚同规则移除（样板低信息）；同一短文本作表格单元值跨 ≥60% 页出现会被误移；检测漏 = Docling 原文进摄取（闸门兜底）；检测误 = 该词组内容静默丢失（/health 计数与日志缓解）。
+
+---
+
+## 解析链视觉 OCR（路径 B 延伸 + 薄文本层判定修正，2026-12-11）
+
+- **触发与真根因**：操作者重导「卷屋科技_0531」PDF 仍只看到水印碎片「十倍」、正文缺失。第一性排查：该 PDF 是演示导出型——正文以页内图像存在、文本层只有平铺水印碎片。路径 B 的 text-filter 只能滤文本层、无法凭空造出不在文本层的正文：过滤后仍剩 310 字残渣「十倍/五十倍/卷屋科」并过闸门，正文归零。**薄文本层判定原按原始文本层字数（<50 字/页），而原始字数被水印重复填充抬高**——真案文本层 2392 字（92 字/页）全是水印碎片，判「不薄」→ 走 text-filter 回残渣。修正：改按**去水印后正文密度**判定（真案过滤后 310 字 = 12 字/页 < 50 → 判薄 → 走视觉）；无水印候选时回退原始字数。
+- **机制（视觉 OCR 通道）**：wrapper 薄文本层判定 → 渲染页图（PyMuPDF，长边封顶）→ 回 `vision_pages`（base64 PNG 数组）→ CogMem 适配器 `routes.rs::ingest_via_vision_pages` 经现有 `transcribe_image` VLM 通道**逐页转录**（提示词：忠实转录正文/标题/表格、忽略重复灰色水印、无正文输出 `[EMPTY]`、只输出 Markdown）→ 逐页 Markdown（`## page:N` 节）回灌标准管道（`untrusted_corpus`/RYOW/去重全复用），`parsed_by=vision-ocr`。`parser_service::convert` 返 `ParsedDoc{md, vision_pages}`，vision_pages 优先（空 md 不触发 `extract_markdown` 缺失报错）。
+- **载荷封顶**：演示导出大页（1918×1080pt）150dpi 出 3997px、单页 b64 3.7MB、26 页 ~96MB；VLM 内部本就把大图降到 ~1568px。`MAX_VISION_DIM=1600` 长边封顶（Matrix zoom 收 float 免精度损失）→ 真案 26 页 33MB、单页 1.3MB、1600×901px，OCR 可读性无损。`MAX_VISION_PAGES=100` 上限，超出 400。
+- **网关视觉能力实证**：strata 网关（anthropic 方言、`qwen4-35b-a3b-ud-q4_k_xl`）对 image 请求回 200 并正确转录卷屋科技真页 0 正文（标题/副标题/演讲者伍培境/组织/活动/日期），且**自主排除水印**（提示词只要求转录正文，模型在 thinking 里识别并剔除「卷屋科技 五十倍」）。rig `resp.text()` 只拼 Text 块——thinking 块经解码为 `AssistantContent::Reasoning`、被 `concat_text`（`as_text` 仅取 Text）排除 → 推理不污染语料（源码核实 rig-core 0.47.2）。
+- **隔体活体验证**（scratch home + 新二进制 daemon + 真 wrapper + 真网关，不动运行中的真实 CogMem/桌面端）：2 页图像型 PDF → ingest 200、`parsed_by=vision-ocr`、落 2 个 context 单元（`page:1`/`page:2`）、delta = 转录正文原文、`untrusted_corpus`、无 thinking 残渣。
+- **测试**：server +2（`tests/pdf_vision_ingest.rs`：mock parser 回页图 + mock VLM 转录 → 逐页 context 单元 / 无凭据清晰拒绝）；e2e 扩至**十证**（+4：图像型走视觉通道 / 视觉响应 md_content 空 / 页图是合法 PNG / vision 统计在位）。e2e 夹具修正：`insert_text` 单行溢出页右缘被裁切致正文过稀误触薄判 → 改 `insert_textbox` 折行（否则干净发文也被误判视觉）。
+- **边界**：成本 = 每页一次 VLM 调用（逐页 120s 超时、token 计入当日计量）；无凭据 = 清晰拒绝（铁律 8，zero-LLM 无视觉路径、不静默降级）；依赖网关 image 模态（实证可用）；水印排除依赖提示词 + 模型自觉（真页 0 实证剔除）。

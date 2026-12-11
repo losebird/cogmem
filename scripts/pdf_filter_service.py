@@ -27,6 +27,7 @@ httpx 既有，pymupdf 为 2026-12-11 新增（偏差登记见审计报告）。
 """
 
 import asyncio
+import base64
 import json
 import math
 import os
@@ -46,6 +47,18 @@ TIMEOUT = float(os.environ.get("FILTER_TIMEOUT", "600"))
 MIN_LEN, MAX_LEN = 4, 40
 MIN_PAGES = 2
 MIN_PAGE_FRAC = 0.6
+# 薄文本层阈值：去水印后正文 < 50 字符/页 = 正文不在文本层（截图导出的
+# PPT 类，文本层只剩水印碎片），转视觉 OCR 通道（渲染页图交 CogMem 适配器
+# 逐页 VLM 转录）。按「过滤后」密度而非原始字数判定——原始字数被水印重复
+# 填充抬高会漏判（2026-12-11 卷屋科技真案，见 convert 内注）。
+THIN_CHARS_PER_PAGE = 50
+VISION_DPI = 150
+# 页图长边像素上限：VLM 内部本就把大图降到 ~1568px 再推理，渲染超大图只是
+# 白占带宽、还可能撞尺寸/字节上限被拒。按长边封顶既保 OCR 可读（演示页文字
+# 比例大，1600px 足够），又把 26 页响应从 ~96MB 压到 ~15MB（2026-12-11 卷屋
+# 科技真案：1918×1080pt 大页 150dpi 出 3997px、单页 b64 3.7MB）。小页不受影响。
+MAX_VISION_DIM = 1600
+MAX_VISION_PAGES = 100
 
 app = FastAPI(title="cogmem-pdf-watermark-filter")
 STATE = {"filters_applied": 0, "last": None}
@@ -108,6 +121,36 @@ def filtered_markdown(doc: pymupdf.Document, cands: list[str]) -> tuple[str, dic
     return "\n\n".join(pages), dict(removed)
 
 
+def extracted_char_count(doc: pymupdf.Document) -> int:
+    """文本层提取字符总量（薄文本层判定的分母分子）。"""
+    total = 0
+    for pno in range(doc.page_count):
+        for block in doc[pno].get_text("dict").get("blocks", []):
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    total += len(span.get("text", ""))
+    return total
+
+
+def render_pages_b64(doc: pymupdf.Document, dpi: int = VISION_DPI) -> list[str]:
+    """逐页渲染 PNG（视觉 OCR 通道的页图来源）。
+
+    长边封顶 MAX_VISION_DIM：大页（演示导出尺度）按目标 dpi 会出数千像素的
+    超大图，VLM 侧本就会降采样——封顶避免带宽浪费与尺寸上限拒绝，且不损可读性。
+    """
+    out = []
+    target_zoom = dpi / 72.0
+    for p in range(doc.page_count):
+        page = doc[p]
+        max_pt = max(page.rect.width, page.rect.height) or 1.0
+        # 长边封顶：zoom 取目标与封顶两者的较小值（get_pixmap(dpi=) 收 int，
+        # 这里用 Matrix 收 float 免精度损失）
+        zoom = min(target_zoom, MAX_VISION_DIM / max_pt)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
+        out.append(base64.b64encode(pix.tobytes("png")).decode("ascii"))
+    return out
+
+
 @app.get("/health")
 async def health():
     return {
@@ -144,35 +187,61 @@ async def convert(request: Request):
             doc = None  # 打不开 = 直通（Docling 如实报错，不在此吞）
         if doc is not None:
             try:
+                pages_n = doc.page_count
                 cands = detect_watermarks(doc)
+                # 薄文本层判定按「去水印后正文密度」，而非原始文本层字数：原始
+                # 字数被水印重复填充抬高（2026-12-11 卷屋科技真案——文本层 2392
+                # 字全是水印碎片，过滤后仅 310 字残渣「十倍/五十倍/卷屋科」，正文
+                # 实为页内图像）。按原始字数测 → 不薄 → 回残渣 md → 正文再度丢失；
+                # 按过滤后密度测 → 12 字/页 < 50 → 走视觉 OCR（渲染页图、逐页 VLM
+                # 转录读真实正文）。无水印候选时 filtered_md 为 None，回退原始字数。
                 if cands:
-                    md, removed = filtered_markdown(doc, cands)
-                    # 薄文本层守护（2026-12-11 真案实证）：截图导出的 PPT 正文
-                    # 在图像里、文本层只有水印——过滤后剩余密度过低说明文本层
-                    # 本无正文，text-filter 只会产出残渣；回落 Docling（其 OCR
-                    # 至少有机会读到图像正文），不产残渣 md。
-                    thin = len(md) < 50 * doc.page_count
-                    if md and not thin:
-                        stats = {
-                            "phrases": removed,
-                            "pages": doc.page_count,
-                            "mode": "text-filter",
-                        }
-                        STATE["filters_applied"] += 1
-                        STATE["last"] = stats
-                        print(f"[filter] {name}: {stats}", flush=True)
-                        direct = _dumps(
-                            {
-                                "document": {"filename": name, "md_content": md},
-                                "watermark_filter": stats,
-                            }
-                        ).encode("utf-8")
-                    elif md:
-                        print(
-                            f"[filter] {name}: text-layer thin "
-                            f"({len(md)} chars / {doc.page_count} pages) -> docling fallback",
-                            flush=True,
+                    filtered_md, removed = filtered_markdown(doc, cands)
+                    body_chars = len(filtered_md)
+                else:
+                    filtered_md, removed = None, {}
+                    body_chars = extracted_char_count(doc)
+                thin = body_chars < THIN_CHARS_PER_PAGE * pages_n
+                if thin:
+                    if pages_n > MAX_VISION_PAGES:
+                        return Response(
+                            content=_dumps(
+                                {
+                                    "detail": f"image-based PDF exceeds vision OCR cap ({MAX_VISION_PAGES} pages)"
+                                }
+                            ).encode("utf-8"),
+                            status_code=400,
+                            media_type="application/json",
                         )
+                    page_imgs = render_pages_b64(doc)
+                    print(
+                        f"[filter] {name}: thin text layer (body {body_chars} chars/"
+                        f"{pages_n}p) -> vision pages {len(page_imgs)} @ {VISION_DPI}dpi",
+                        flush=True,
+                    )
+                    direct = _dumps(
+                        {
+                            "document": {"filename": name, "md_content": ""},
+                            "vision_pages": page_imgs,
+                            "vision": {"pages": len(page_imgs), "dpi": VISION_DPI},
+                        }
+                    ).encode("utf-8")
+                elif filtered_md:
+                    stats = {
+                        "phrases": removed,
+                        "pages": pages_n,
+                        "mode": "text-filter",
+                    }
+                    STATE["filters_applied"] += 1
+                    STATE["last"] = stats
+                    print(f"[filter] {name}: {stats}", flush=True)
+                    direct = _dumps(
+                        {
+                            "document": {"filename": name, "md_content": filtered_md},
+                            "watermark_filter": stats,
+                        }
+                    ).encode("utf-8")
+                # else: 干净文档（无水印候选）→ 落 Docling 直通（版面/表格结构全保）
             finally:
                 doc.close()
 

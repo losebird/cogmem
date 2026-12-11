@@ -4,6 +4,19 @@ import { Icon, type IconName } from "./icons";
 /** 内容区设计原语（P1b）：卡片 / 分区头 / tab 行 / 按钮 / 通知条 / 统计磁贴。
    首页与存量模块共用，后续 PR 的内容页沿用同一语言。 */
 
+/** 在途原语：边框旋转环（Tailwind animate-spin，零依赖）。 */
+export function Spinner({ className = "" }: { className?: string }): ReactElement {
+  return (
+    <span
+      aria-hidden
+      className={
+        "inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[var(--muted)] border-t-transparent " +
+        className
+      }
+    />
+  );
+}
+
 export function Card({
   children,
   className = "",

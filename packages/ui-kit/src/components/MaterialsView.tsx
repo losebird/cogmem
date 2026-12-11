@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type ReactElement } from "react";
 import { useI18n, type MsgKey } from "../i18n";
 import { api, getWs } from "../api";
 import { EmptyState } from "../shell/EmptyState";
-import { PageHeader } from "../shell/ui";
+import { PageHeader, Spinner } from "../shell/ui";
 
 interface DocRow {
   filename: string;
@@ -36,6 +36,8 @@ export default function MaterialsView(): ReactElement {
   const [docs, setDocs] = useState<DocRow[] | null>(null);
   const [notice, setNotice] = useState<{ tone: "neutral" | "danger"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  // 在途反馈：解析期（Docling 转换秒级到分钟级）可见的进度行，含文件名
+  const [ingesting, setIngesting] = useState<string | null>(null);
   const [effFrom, setEffFrom] = useState("");
   const [effTo, setEffTo] = useState("");
   const [supersedes, setSupersedes] = useState("");
@@ -54,6 +56,7 @@ export default function MaterialsView(): ReactElement {
 
   const onFile = (f: File) => {
     setBusy(true);
+    setIngesting(f.name);
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = String(reader.result ?? "");
@@ -84,7 +87,10 @@ export default function MaterialsView(): ReactElement {
         .catch((e: Error) =>
           setNotice({ tone: "danger", text: `${t("materials.ingest.fail")}: ${String(e.message ?? e)}` }),
         )
-        .finally(() => setBusy(false));
+        .finally(() => {
+          setBusy(false);
+          setIngesting(null);
+        });
     };
     reader.readAsDataURL(f);
   };
@@ -145,6 +151,12 @@ export default function MaterialsView(): ReactElement {
         </label>
       </div>
 
+      {ingesting && (
+        <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--hover)] px-3 py-2 text-xs text-[var(--fg)]/85">
+          <Spinner />
+          <span>{t("materials.ingest.parsing", { name: ingesting })}</span>
+        </div>
+      )}
       <label
         className={
           "flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-[var(--border)] px-4 py-3 text-sm text-[var(--fg)]/85 hover:border-[var(--accent)] " +

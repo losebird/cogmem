@@ -4,7 +4,7 @@ import { useI18n } from "../i18n";
 import { eventTypeLabel, unitTypeLabel } from "../i18n/tokens";
 import type { ViewId } from "./nav";
 import { Icon } from "./icons";
-import { Btn, Card, NotificationStrip, StatTile, TabRow } from "./ui";
+import { Btn, Card, NotificationStrip, Spinner, StatTile, TabRow } from "./ui";
 
 interface Stats {
   memories: number;
@@ -127,6 +127,8 @@ export function Home({
   const [noteText, setNoteText] = useState("");
   const [strip, setStrip] = useState<{ tone: "neutral" | "danger"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  // 在途反馈：导入文档解析期可见的进度行（含文件名），防无感知等待与重复提交
+  const [ingesting, setIngesting] = useState<string | null>(null);
   // 三 tab 数据接线：all → /v1/timeline；memories → /v1/memories（既有治理面
   // 同口径 active）；activity → /v1/traces。游标分页（memories 走 offset+total）。
   const [items, setItems] = useState<any[]>([]);
@@ -212,6 +214,7 @@ export function Home({
 
   const submitIngest = (f: File) => {
     setBusy(true);
+    setIngesting(f.name);
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = String(reader.result ?? "");
@@ -231,7 +234,10 @@ export function Home({
         .catch((e: any) =>
           setStrip({ tone: "danger", text: `${t("home.omni.fail")}: ${String(e.message ?? e)}` }),
         )
-        .finally(() => setBusy(false));
+        .finally(() => {
+          setBusy(false);
+          setIngesting(null);
+        });
     };
     reader.readAsDataURL(f);
   };
@@ -364,7 +370,12 @@ export function Home({
           </div>
         )}
         {omniMode === "ingest" && (
-          <label className="flex cursor-pointer items-center gap-2 rounded-md border border-dashed border-[var(--border)] px-3 py-2 text-sm hover:border-[var(--accent)]">
+          <label
+            className={
+              "flex cursor-pointer items-center gap-2 rounded-md border border-dashed border-[var(--border)] px-3 py-2 text-sm hover:border-[var(--accent)] " +
+              (busy ? "pointer-events-none opacity-60" : "")
+            }
+          >
             <input
               type="file"
               className="hidden"
@@ -377,6 +388,12 @@ export function Home({
             <span className="font-medium">{t("home.omni.ingest")}</span>
             <span className="text-xs text-[var(--muted)]">{t("materials.ingest.hint")}</span>
           </label>
+        )}
+        {ingesting && (
+          <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--hover)] px-3 py-2 text-xs text-[var(--fg)]/85">
+            <Spinner />
+            <span>{t("materials.ingest.parsing", { name: ingesting })}</span>
+          </div>
         )}
         {strip && <NotificationStrip tone={strip.tone}>{strip.text}</NotificationStrip>}
       </Card>

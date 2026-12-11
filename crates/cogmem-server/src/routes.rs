@@ -1828,7 +1828,8 @@ async fn run_markdown_ingest(
 /// 文档摄取后的 fire-and-forget 后台实体抽取：无 LLM → 跳过（fail-soft，铁律
 /// 8——抽取是增强、不阻断摄取）；有 LLM → spawn 后台任务从文档单元抽实体并
 /// 锚定（ontology_anchor 边）。失败仅日志、不影响摄取结果（摄取已提交）。
-fn spawn_entity_extraction(state: &AppState, ws: &str, filename: &str) {
+/// 也被 graph 的实体回填端点复用（`crate::graph::backfill_entities`）。
+pub(crate) fn spawn_entity_extraction(state: &AppState, ws: &str, filename: &str) {
     if state.llm.is_none() {
         return;
     }

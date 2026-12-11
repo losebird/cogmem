@@ -74,10 +74,11 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path == "/v1/bridges" && m != "GET" {
         return Some(Scope::Admin);
     }
-    // 知识图谱（P5）：读路径 read_only 档；重算社区聚类为治理动作仅 admin；
-    // 同步连接器结构为只读聚合（同 context-pack 先例，POST + read_only）
+    // 知识图谱（P5）：读路径 read_only 档；重算社区聚类/实体抽取回填为治理
+    // 动作仅 admin（回填触发 LLM + 写库）；同步连接器结构为只读聚合
+    // （同 context-pack 先例，POST + read_only）
     if path.starts_with("/v1/graph/") {
-        if path == "/v1/graph/communities/recompute" {
+        if path == "/v1/graph/communities/recompute" || path == "/v1/graph/entities/backfill" {
             return Some(Scope::Admin);
         }
         return Some(Scope::ReadOnly);
@@ -366,6 +367,10 @@ mod tests {
         assert_eq!(
             min_scope_for(&Method::POST, "/v1/graph/sync-connectors"),
             Some(Scope::ReadOnly)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/graph/entities/backfill"),
+            Some(Scope::Admin)
         );
         // P7 对话助手：只读检索聚合，read_only 档
         assert_eq!(min_scope_for(&Method::POST, "/v1/chat"), Some(Scope::ReadOnly));

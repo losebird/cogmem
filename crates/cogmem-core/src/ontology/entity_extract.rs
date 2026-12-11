@@ -269,6 +269,34 @@ pub fn document_extraction_text(
     Ok(parts.join("\n"))
 }
 
+/// 枚举全部已落档文档的文件名（origin `ingest://{filename}#…` 去重；Rust 侧
+/// 解析规避 `_` LIKE 通配误配，口径与抽取/锚定扫描一致：active/draft 未静音）。
+/// 供实体抽取回填（graph 管理端点）：实体特性上线前落档的文档没有实体，
+/// 逐一列举后交给后台抽取（锚定幂等，可重复跑）。
+pub fn distinct_documents(conn: &Connection, workspace_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT origin_uri FROM semantic_units
+         WHERE workspace_id = ?1 AND lifecycle_state IN ('active','draft') AND muted = 0
+           AND origin_uri LIKE 'ingest://%'",
+    )?;
+    let mut docs: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for row in stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))? {
+        let origin = row?;
+        // origin = "ingest://{filename}#{chunk}"：取最后一个 '#' 之前、剥掉 scheme
+        let Some((file, _)) = origin.rsplit_once('#') else {
+            continue;
+        };
+        let Some(name) = file.strip_prefix("ingest://").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if seen.insert(name.to_string()) {
+            docs.push(name.to_string());
+        }
+    }
+    Ok(docs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +429,17 @@ mod tests {
         assert!(!text.contains("别的文档"), "只拼本文档单元");
         let capped = document_extraction_text(&c, "ws", "doc.md", 5).unwrap();
         assert!(capped.contains("甲实体开头") && !capped.contains("乙实体接续"), "封顶截断");
+    }
+
+    #[test]
+    fn distinct_documents_lists_each_ingested_doc_once() {
+        let c = conn();
+        unit(&c, "u0", "ingest://doc-a.md#0", "甲", "甲。");
+        unit(&c, "u1", "ingest://doc-a.md#1", "甲2", "甲。");
+        unit(&c, "u2", "ingest://doc_b_c.md#0", "乙", "乙。"); // 名含下划线
+        unit(&c, "u3", "chat://session#1", "非文档", "无关。"); // 非 ingest origin
+        let mut docs = distinct_documents(&c, "ws").unwrap();
+        docs.sort();
+        assert_eq!(docs, vec!["doc-a.md".to_string(), "doc_b_c.md".to_string()]);
     }
 }

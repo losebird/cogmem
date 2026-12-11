@@ -264,3 +264,18 @@
 - **活体验证**（真实 ~/.cogmem、新 daemon + recompute 回填）：触及资料单元的边 **0 → 240**（其中「同文档链式关联」166）；有边资料单元 **0/193 → 192/193**（唯一无边者为单块 fulltest.md，符合预期）。逐文档独立 BFS 连通：Claude-Code 完整指南 137 单元 → **137/137 连通**（184 内部边）、卷屋科技_0531 55 单元 → **55/55 连通**（56 内部边）。图谱 overview（UI 读取面）228 节点 / 383 associate 边。166 链边 < 理论 190：recompute 先跑 link_associations，gist 相似的相邻块先建了 gist 边、链式幂等跳过不重复——正确行为非漏连。
 - **边界（如实记录）**：链边是「同文档相邻」确定性信号（Zero-LLM），不承载跨文档语义关联判定（跨文档仍靠 gist 相似边）；实体/对象级图谱边未做（v2 候选）。
 - **边界（如实记录）**：自动重启/常驻监控延 v2；docling 重依赖（torch、数百 MB 模型）无法随二进制打包——`up` 前置是「docling-venv 已装」，缺失由 doctor 明示；wrapper 脚本定位依赖仓库布局或 `--scripts`/`$COGMEM_SCRIPTS`。
+
+---
+
+## 知识图谱实体层（LLM 抽取 + 确定性锚定，2026-12-11 用户拍板）
+
+- **动机**：图谱深化，用户选实体级边。盘点发现：现有实体子系统（`canonical_entities`/`world_objects`/`entity_xref`）服务连接器业务对象（`/v1/ontology/sync` 推送），与文档资料完全脱节；确定性锚定 dry-run 实测 **0/228** 命中——既有实体全是测试夹具、资料文本不提及。用户拍板：**LLM 抽取 + 确定性锚定**（实体「发现」依赖模型，去重/锚定/匹配全确定性 Zero-LLM，图谱可见）。
+- **机制**：
+  - **抽取管道**（core `entity_extract.rs` + routes 层异步编排）：文档摄取成功后 fire-and-forget 后台任务——拼本文档单元 gist（`document_extraction_text`，封顶 20k 字符）→ `llm.complete`（synthesis 模型、90s 超时、token 计入当日计量）→ `parse_entities`（容忍 markdown 围栏/前后噪声、无名丢弃、type 兜底「概念」）→ 写者 Actor 锚定。同步（.md/本地）与视觉 OCR 异步两路摄取均覆盖。
+  - **确定性锚定**（`anchor_document_entities`，Zero-LLM）：实体按 `normalize_name` 去重写 `canonical_entities`（命中即复用）；扫本文档单元（`ingest://{file}#` 前缀、Rust 侧精确过滤规避文件名 `_` 的 LIKE 通配误配）、gist+delta 归一化子串包含匹配 → 写 `ontology_anchor`/`mentions` 边（unit↔entity，conf 0.8）。幂等：既有边跳过、实体复用，可重复跑。**共享实体的单元经 unit—entity—unit 路径连通**，实体层自然涌现、无需显式关系抽取。
+  - **图谱可见**（C6 修复）：`GRAPH_EDGE_FAMILIES` 白名单纳入 `ontology_anchor`；overview 节点面并入被锚实体节点（`unit_type="entity"`、度=锚边数）、边面并入 unit↔entity 边（与 unit-unit 边互斥、不重复计数）；`node_detail` 实体回退。UI：GraphView 实体型橙色 `#f97316`、i18n `type.entity`（实体/Entity，734 键完整）。
+  - **Zero-LLM 边界**：摄取钩子 fail-soft 跳过（抽取是增强、不阻断摄取，摄取仍同步 200）；**回填是显式管理动作，无 LLM → 明确 400 拒绝**（铁律 8，不静默）。
+  - **存量回填**（`POST /v1/graph/entities/backfill`，admin 档）：`distinct_documents` 枚举全部已落档文档 → 逐文档复用摄取钩子的后台抽取 + 锚定（幂等可重复跑），回 `{queued, documents}`。
+- **测试**：core `entity_extract` 7 单测（解析容错/锚定创建/幂等复用/后缀归一+最小字符守卫/单文档边界/gist 拼接封顶/文档枚举）；server `entity_extract_ingest` 4 端到端（mock 网关：摄取抽取锚定、零 LLM fail-soft、回填幂等、回填零 LLM 拒绝）；`graph_api` 口径修正 + 实体节点/边/详情（5 测）；auth 档位断言 +1。cargo core 190+24、server 128 全绿零回归；ui-kit tsc + i18n + vite build 全绿。
+- **活体验证**（隔离 temp home + 新 daemon + 真网关 qwen4，真实库/MCP 不动）：摄取测试报道 → **8 实体类型正确抽取**（陈远山/人、星澜科技/组织、澜芯X1/产品、深圳/地点、边缘计算等/概念）、**9 条锚定边** conf 0.80；overview 实体节点呈现、**星澜科技 degree=2 连通两文档单元**（unit—entity—unit 连通实证）。清理验证：隔离实例已杀、temp home 已删、真实 daemon/MCP 进程无损、真实图未污染。
+- **边界（如实记录）**：逐文档抽取（≤30 实体/文档），实体↔实体关系抽取未做（v2 候选；跨文档实体连通已由共享实体节点自然桥接）；单元侧 `node_detail` 暂不列锚定边（v2）；抽取输入为 gist 拼接封顶 20k 字符（长文档截断，锚定仍扫全文）；回填逐文档并发触发 LLM 调用、无限流（3 文档规模无虞，文档量大需加节流的 v2 候选）。真实库回填结果待补记。

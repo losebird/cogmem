@@ -1,6 +1,6 @@
 //! 知识图谱 REST（P5）：总览节点/边、社区列表、节点详情、
-//! 业务对象词表与跨系统实体消歧读取，以及两个动作触发器
-//! （重算社区聚类 / 同步连接器结构）。
+//! 业务对象词表与跨系统实体消歧读取，以及三个动作触发器
+//! （重算社区聚类 / 同步连接器结构 / 实体抽取回填）。
 //!
 //! 图视图口径 = HawDB 投影的 Phase-1 lineage/evolves + crystal + associate，
 //! 唯一定义在 [`cogmem_core::store::graph::GRAPH_EDGE_FAMILIES`]（总览/重算/
@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use cogmem_core::error::{CogMemError, Result};
+use cogmem_core::ontology::entity_extract;
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -433,6 +434,43 @@ async fn recompute_communities(
     }
 }
 
+/// `POST /v1/graph/entities/backfill` — 存量文档实体抽取回填（admin）。
+///
+/// 实体特性上线前落档的文档没有实体：枚举全部已落档文档（[`entity_extract::distinct_documents`]），
+/// 逐文档 fire-and-forget 后台抽取 + 锚定（复用摄取钩子的
+/// [`crate::routes::spawn_entity_extraction`]；实体名去重 + 边幂等，可重复跑）。
+/// 无 LLM → 明确 400 拒绝（铁律 8：抽取依赖 LLM、零 LLM 模式无法回填；与摄取
+/// 钩子的 fail-soft 静默跳过不同——回填是显式管理动作，必须如实告知做不了）。
+async fn backfill_entities(
+    State(state): State<AppState>,
+    Json(body): Json<Option<OverviewQuery>>,
+) -> Response {
+    let body = body.unwrap_or(OverviewQuery { workspace_id: None });
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    if state.llm.is_none() {
+        return err(CogMemError::Invalid(
+            "entity backfill requires configured LLM credentials; zero-LLM mode cannot extract entities"
+                .into(),
+        ));
+    }
+    let engine = state.engine.clone();
+    let ws_r = ws.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let conn = engine.read_conn()?;
+        entity_extract::distinct_documents(&conn, &ws_r)
+    });
+    let docs = match fut.await {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => return err(e),
+        Err(join) => return err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    };
+    let queued = docs.len();
+    for doc in &docs {
+        crate::routes::spawn_entity_extraction(&state, &ws, doc);
+    }
+    ok(json!({ "queued": queued, "documents": docs }))
+}
+
 /// `POST /v1/graph/sync-connectors` — 连接器结构同步触发器（read_only 档）。
 ///
 /// CogMem 连接器为推送式（`/v1/ontology/sync` 由宿主推送 schema，无拉取通道），
@@ -478,5 +516,6 @@ pub fn router() -> Router<AppState> {
         .route("/v1/graph/objects", get(objects))
         .route("/v1/graph/entities", get(entities))
         .route("/v1/graph/communities/recompute", post(recompute_communities))
+        .route("/v1/graph/entities/backfill", post(backfill_entities))
         .route("/v1/graph/sync-connectors", post(sync_connectors))
 }

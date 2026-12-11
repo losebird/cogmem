@@ -86,8 +86,9 @@ pub struct ApproveReport {
 ///   在批准时刻再次执行**（提案阶段的校验不豁免批准路径）；落档即
 ///   `lifecycle_state='active'`，ContextPack/precheck 直读真相源 →
 ///   批准返回即检索生效（RYOW，SPEC §6 Phase 3 验收）。
-/// - 其余 kind（alias/link/entity_merge/…）：批审中心属 Phase 4 UI，
-///   当前明确拒绝（不留"看似批准实际未生效"的假状态）。
+/// - 其余 kind 按 kind 分派各自 approve_* 实现批准（entity_merge：xref
+///   重锚定 + 别名并集 + 候选实体删除，详见各函数）；未知 kind 明确拒绝
+///   （不留"看似批准实际未生效"的假状态）。
 pub fn approve_proposal(
     conn: &mut Connection,
     workspace_id: &str,

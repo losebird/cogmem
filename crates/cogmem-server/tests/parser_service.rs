@@ -229,3 +229,129 @@ async fn service_error_and_unreachable_report_honestly() {
     assert!(v.to_string().contains("unreachable"), "{v}");
     std::fs::remove_dir_all(&env2.dir).ok();
 }
+
+// ── 解析链健康探测端点（GET /v1/settings/parser-service/health） ──────────
+// daemon 实探 wrapper /health（wrapper 自活探 docling 回 docling_up），一次报
+// 全链存活；供 UI/运维可见「配置在不在」之外的「链活不活」。
+
+/// mock wrapper：GET /health 回 {ok, docling_up}（GET 无体，读到头尾即回）。
+fn spawn_health_mock(docling_up: bool) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while stream.read(&mut byte).map(|n| n > 0).unwrap_or(false) {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let payload = json!({"ok": true, "docling": "http://mock", "docling_up": docling_up})
+                .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// 已配置 + 链健康：报 configured/wrapper_up/docling_up 全 true。
+#[tokio::test]
+async fn health_endpoint_reports_healthy_chain() {
+    let mock = spawn_health_mock(true);
+    let env = test_env();
+    write_cfg(&env.dir, &mock, None);
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+    let resp = app
+        .oneshot(req(
+            "GET",
+            "/v1/settings/parser-service/health",
+            Some(admin),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["configured"], true, "{v}");
+    assert_eq!(v["wrapper_up"], true, "{v}");
+    assert_eq!(v["docling_up"], true, "{v}");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// docling 挂（wrapper 活）：wrapper_up=true 但 docling_up=false（如实分报）。
+#[tokio::test]
+async fn health_endpoint_reports_docling_down() {
+    let mock = spawn_health_mock(false);
+    let env = test_env();
+    write_cfg(&env.dir, &mock, None);
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+    let resp = app
+        .oneshot(req(
+            "GET",
+            "/v1/settings/parser-service/health",
+            Some(admin),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["wrapper_up"], true, "{v}");
+    assert_eq!(v["docling_up"], false, "{v}");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// wrapper 不可达：wrapper_up=false（如实，不抛错拖垮状态端点 → 仍 200）。
+#[tokio::test]
+async fn health_endpoint_reports_wrapper_down() {
+    let env = test_env();
+    write_cfg(&env.dir, "http://127.0.0.1:9", None); // discard 端口，连接拒绝
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+    let resp = app
+        .oneshot(req(
+            "GET",
+            "/v1/settings/parser-service/health",
+            Some(admin),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["configured"], true, "{v}");
+    assert_eq!(v["wrapper_up"], false, "{v}");
+    assert_eq!(v["docling_up"], false, "{v}");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// 未配置：configured=false（不探测）。
+#[tokio::test]
+async fn health_endpoint_unconfigured() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+    let resp = app
+        .oneshot(req(
+            "GET",
+            "/v1/settings/parser-service/health",
+            Some(admin),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["configured"], false, "{v}");
+    std::fs::remove_dir_all(&env.dir).ok();
+}

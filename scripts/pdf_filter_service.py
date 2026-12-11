@@ -31,6 +31,7 @@ import base64
 import json
 import math
 import os
+import time
 from collections import defaultdict
 
 import httpx
@@ -151,11 +152,34 @@ def render_pages_b64(doc: pymupdf.Document, dpi: int = VISION_DPI) -> list[str]:
     return out
 
 
+# docling 活体探测缓存（5s TTL）：/health 被 UI/CLI 频繁轮询时不每次打 docling；
+# docling 挂时探测超时（2.5s）也不拖垮 /health 主体（wrapper 自身视觉/文本过滤
+# 能力不依赖 docling 在线）。
+_DOC_LIVE = {"ts": 0.0, "up": False}
+
+
+async def _docling_up() -> bool:
+    now = time.time()
+    if now - _DOC_LIVE["ts"] < 5.0:
+        return _DOC_LIVE["up"]
+    up = False
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as c:
+            r = await c.get(f"{DOCLING}/health")
+            up = r.status_code == 200
+    except Exception:
+        up = False
+    _DOC_LIVE["ts"] = now
+    _DOC_LIVE["up"] = up
+    return up
+
+
 @app.get("/health")
 async def health():
     return {
         "ok": True,
         "docling": DOCLING,
+        "docling_up": await _docling_up(),
         "filters_applied": STATE["filters_applied"],
         "last": STATE["last"],
     }

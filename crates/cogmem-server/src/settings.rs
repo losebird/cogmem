@@ -111,6 +111,10 @@ pub fn router() -> Router<AppState> {
                 .put(put_parser_service)
                 .delete(delete_parser_service),
         )
+        .route(
+            "/v1/settings/parser-service/health",
+            get(get_parser_service_health),
+        )
         .route("/v1/onboarding/status", get(onboarding_status))
         .route("/v1/onboarding/complete", post(onboarding_complete))
         .route("/v1/diagnostics", get(diagnostics))
@@ -526,6 +530,48 @@ async fn get_parser_service(State(state): State<AppState>) -> Response {
         }),
         None => json!({ "configured": false }),
     })
+}
+
+/// `GET /v1/settings/parser-service/health` — 解析链活体探测（read_only；绝不含
+/// api_key）。实探 wrapper `/health`（wrapper 自活探 docling 回 docling_up），
+/// 一次报全链：wrapper_up（wrapper 可达否）/ docling_up（Docling 可达否）。
+/// 不可达/超时 = false（如实，铁律 8）；未配置 parser-service → configured=false。
+async fn get_parser_service_health(State(state): State<AppState>) -> Response {
+    let Some(c) = ParserServiceConfig::load(state.engine.home()) else {
+        return ok(json!({ "configured": false }));
+    };
+    let url = format!("{}/health", c.base_url.trim_end_matches('/'));
+    let (wrapper_up, docling_up) = probe_parse_chain(&url).await;
+    ok(json!({
+        "configured": true,
+        "provider": c.provider,
+        "base_url": c.base_url,
+        "wrapper_up": wrapper_up,
+        "docling_up": docling_up,
+    }))
+}
+
+/// 实探 wrapper `/health` → (wrapper 可达, docling 可达)。短超时（4s）；任何
+/// 失败/非 2xx = (false, false)——健康探测绝不抛错拖垮状态端点。
+async fn probe_parse_chain(url: &str) -> (bool, bool) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return (false, false);
+    };
+    match client.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let docling_up = resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("docling_up").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            (true, docling_up)
+        }
+        _ => (false, false),
+    }
 }
 
 #[derive(Debug, Deserialize)]

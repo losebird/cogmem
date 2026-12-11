@@ -15,6 +15,8 @@ export function ParserServicePanel(): ReactElement {
   const [timeoutSecs, setTimeoutSecs] = useState("300");
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  // 解析链活体（daemon 实探 wrapper + docling）：配置在不在是一回事，链活不活是另一回事
+  const [health, setHealth] = useState<any>(null);
 
   const load = useCallback(() => {
     api
@@ -30,7 +32,15 @@ export function ParserServicePanel(): ReactElement {
       .catch(() => setSt({ configured: false }));
   }, []);
 
+  const loadHealth = useCallback(() => {
+    api
+      .get("/v1/settings/parser-service/health")
+      .then((v: any) => setHealth(v))
+      .catch(() => setHealth(null));
+  }, []);
+
   useEffect(load, [load]);
+  useEffect(loadHealth, [loadHealth]);
 
   const save = async () => {
     setBusy(true);
@@ -93,6 +103,26 @@ export function ParserServicePanel(): ReactElement {
             </>
           ) : (
             t("settings.parser.not_configured")
+          )}
+        </p>
+      )}
+      {health?.configured && (
+        <p className="text-xs">
+          {t("settings.parser.chain")}:{" "}
+          {health.wrapper_up ? (
+            health.docling_up ? (
+              <span className="text-[var(--success-fg)]">
+                {t("settings.parser.chain.healthy")}
+              </span>
+            ) : (
+              <span className="text-[var(--warn-fg)]">
+                {t("settings.parser.chain.docling_down")}
+              </span>
+            )
+          ) : (
+            <span className="text-[var(--danger-fg)]">
+              {t("settings.parser.chain.wrapper_down")}
+            </span>
           )}
         </p>
       )}

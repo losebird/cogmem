@@ -66,6 +66,28 @@ enum Cmd {
         #[arg(long)]
         bearer: bool,
     },
+    /// 解析链（docling-serve + 水印过滤 wrapper）一键部署 / 健康探测 / 诊断
+    ParseChain {
+        #[command(subcommand)]
+        action: ParseChainCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ParseChainCmd {
+    /// 一键拉起：幂等启动 docling-serve + wrapper，健康检查，写 parser-service.json
+    Up {
+        /// docling venv 目录（默认 $DOCLING_VENV 或 ~/docling-venv）
+        #[arg(long)]
+        venv: Option<String>,
+        /// 含 pdf_filter_service.py 的目录或脚本全路径（默认自动探测仓库布局）
+        #[arg(long)]
+        scripts: Option<String>,
+    },
+    /// 健康探测：实探 wrapper + docling 存活，报解析链状态
+    Status,
+    /// 诊断：检查前置（venv/docling-serve/wrapper 脚本/端口/配置）与链存活，给修复建议
+    Doctor,
 }
 
 fn resolve_home(override_home: Option<PathBuf>) -> Result<PathBuf> {
@@ -328,6 +350,389 @@ fn main() -> Result<()> {
             println!("重启 cogmem 守护进程后生效；key 不进日志、不进 /v1/export。");
             Ok(())
         }
+        Cmd::ParseChain { action } => match action {
+            ParseChainCmd::Up { venv, scripts } => {
+                parse_chain_up(&home, venv.as_deref(), scripts.as_deref())
+            }
+            ParseChainCmd::Status => parse_chain_status(&home),
+            ParseChainCmd::Doctor => parse_chain_doctor(&home),
+        },
+    }
+}
+
+// ── parse-chain：解析链（docling-serve + 水印过滤 wrapper）一键部署/健康/诊断 ──
+//
+// 解析链是可选外部服务（不随主二进制打包，铁律 8：不跑 = PDF 摄取清晰失败）。
+// 这组命令把「部署 + 健康可见」带到终端：`up` 幂等拉起两服务 + 写 parser-service
+// .json；`status` 实探存活；`doctor` 诊断前置。自动重启/常驻监控延 v2（进程监管
+// OS 特定、较重）。HTTP 探活复用上面的手写最小 GET（保持 CLI 轻依赖）。
+
+use std::process::{Command, Stdio};
+
+/// 解析 docling venv：--venv > $DOCLING_VENV > ~/docling-venv
+fn pc_venv(override_: Option<&str>) -> PathBuf {
+    if let Some(v) = override_.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(v);
+    }
+    if let Ok(v) = std::env::var("DOCLING_VENV") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v.trim());
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join("docling-venv")
+}
+
+/// venv 可执行文件路径（Windows: Scripts/x.exe；unix: bin/x）
+fn pc_exe(venv: &std::path::Path, name: &str) -> PathBuf {
+    if cfg!(windows) {
+        venv.join("Scripts").join(format!("{name}.exe"))
+    } else {
+        venv.join("bin").join(name)
+    }
+}
+
+/// 定位 pdf_filter_service.py：--scripts（目录或脚本全路径）> $COGMEM_SCRIPTS > exe 相对仓库布局
+fn pc_wrapper_script(override_: Option<&str>) -> Option<PathBuf> {
+    const NAME: &str = "pdf_filter_service.py";
+    let from_dir = |dir: &std::path::Path| -> Option<PathBuf> {
+        let p = dir.join(NAME);
+        p.exists().then_some(p)
+    };
+    if let Some(s) = override_.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::Path::new(s);
+        if p.is_file() && p.file_name().and_then(|f| f.to_str()) == Some(NAME) {
+            return Some(p.to_path_buf());
+        }
+        return from_dir(p);
+    }
+    if let Ok(s) = std::env::var("COGMEM_SCRIPTS") {
+        if let Some(p) = from_dir(std::path::Path::new(s.trim())) {
+            return Some(p);
+        }
+    }
+    // exe 相对：target/{debug,release} 的仓库布局 → ../../scripts
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [dir.join("../../scripts"), dir.join("../scripts"), dir.join("scripts")] {
+                if let Some(p) = from_dir(&cand) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pc_env_port(key: &str, default: u16) -> u16 {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(default)
+}
+fn pc_docling_port() -> u16 {
+    pc_env_port("DOCLING_PORT", 5001)
+}
+fn pc_filter_port() -> u16 {
+    pc_env_port("FILTER_PORT", 18600)
+}
+
+/// 从 base_url（http://host:port）提取端口；无端口/非数字 → None
+fn pc_base_url_port(base: &str) -> Option<u16> {
+    let (_, rest) = base.rsplit_once(':')?;
+    rest.trim_end_matches('/').trim().parse().ok()
+}
+
+/// 端口是否在监听（短超时探活）
+fn pc_port_up(port: u16) -> bool {
+    ("127.0.0.1", port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok())
+}
+
+/// 实探 wrapper /health → (wrapper 可达, docling 可达)；任何失败 = (false, false)
+fn pc_wrapper_health(port: u16) -> (bool, bool) {
+    match http_get(port, "", "/health", Duration::from_secs(6)) {
+        Ok(body) => {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            (true, v.get("docling_up").and_then(|b| b.as_bool()).unwrap_or(false))
+        }
+        Err(_) => (false, false),
+    }
+}
+
+fn pc_log_file(name: &str) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join(format!("cogmem-{name}.log")))
+        .ok()
+}
+
+/// 拉起后台服务：stdout/stderr 重定向到 temp 日志（服务存活于 CLI 之外、不写已死控制台）
+fn pc_spawn(mut cmd: Command, name: &str) -> Result<u32> {
+    let out = pc_log_file(name).context("无法打开服务日志文件")?;
+    let err = pc_log_file(name).context("无法打开服务日志文件")?;
+    let child = cmd
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .spawn()
+        .with_context(|| format!("启动 {name} 失败"))?;
+    Ok(child.id())
+}
+
+/// 等服务 /health 通（轮询；docling 首次模型预下载可达数分钟）
+fn pc_wait_health(port: u16, name: &str, timeout_secs: u64) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if pc_port_up(port) && http_get(port, "", "/health", Duration::from_secs(2)).is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "{name} 在 {timeout_secs}s 内未健康（127.0.0.1:{port}）；查 temp 下 cogmem-*.log"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+}
+
+/// 读 parser-service.json → base_url（缺失/损坏 → None）
+fn pc_read_config(home: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(home.join("parser-service.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("base_url")
+        .and_then(|b| b.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+}
+
+/// 写 parser-service.json（base_url 指向本地 wrapper）；unix 0600（与 credentials 同待遇）
+fn pc_write_config(home: &std::path::Path, filter_port: u16) -> Result<()> {
+    let doc = serde_json::json!({
+        "provider": "docling",
+        "base_url": format!("http://127.0.0.1:{filter_port}"),
+        "timeout_secs": 600,
+        "extensions": ["pdf"],
+    });
+    let path = home.join("parser-service.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// `up`：幂等拉起 docling-serve + wrapper → 健康检查 → 写 parser-service.json
+fn parse_chain_up(
+    home: &std::path::Path,
+    venv_override: Option<&str>,
+    scripts_override: Option<&str>,
+) -> Result<()> {
+    let venv = pc_venv(venv_override);
+    let serve = pc_exe(&venv, "docling-serve");
+    let python = pc_exe(&venv, "python");
+    let script = pc_wrapper_script(scripts_override);
+    let dport = pc_docling_port();
+    let fport = pc_filter_port();
+
+    if !serve.exists() {
+        anyhow::bail!(
+            "未找到 docling-serve：{}——先在该 venv 安装（pip install docling-serve），或 --venv / $DOCLING_VENV 指定",
+            serve.display()
+        );
+    }
+    let Some(script) = script else {
+        anyhow::bail!(
+            "未找到 pdf_filter_service.py——用 --scripts 或 $COGMEM_SCRIPTS 指定 CogMem 仓库 scripts/ 目录"
+        );
+    };
+
+    // docling-serve：在跑则跳过，否则拉起 + 等健康（首次模型预下载 ~3-4 分钟）
+    if pc_port_up(dport) {
+        println!("· docling-serve 已在运行（127.0.0.1:{dport}），跳过拉起");
+    } else {
+        println!("· 拉起 docling-serve（127.0.0.1:{dport}）…首次启动预下载版面/表格模型（~3-4 分钟），请稍候");
+        let mut cmd = Command::new(&serve);
+        cmd.args(["run", "--host", "127.0.0.1", "--port", &dport.to_string()])
+            .env(
+                "HF_ENDPOINT",
+                std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://hf-mirror.com".to_string()),
+            )
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8");
+        let pid = pc_spawn(cmd, "docling-serve")?;
+        println!("  已启动（pid {pid}），轮询健康…");
+        pc_wait_health(dport, "docling-serve", 360)?;
+        println!("  docling-serve 健康 ✓");
+    }
+
+    // wrapper：在跑则跳过，否则拉起 + 等健康
+    if pc_port_up(fport) {
+        println!("· 过滤 wrapper 已在运行（127.0.0.1:{fport}），跳过拉起");
+    } else {
+        if !python.exists() {
+            anyhow::bail!("venv 内未找到 python：{}", python.display());
+        }
+        println!("· 拉起过滤 wrapper（127.0.0.1:{fport}）…");
+        let mut cmd = Command::new(&python);
+        cmd.arg(&script)
+            .env("FILTER_HOST", "127.0.0.1")
+            .env("FILTER_PORT", fport.to_string())
+            .env("DOCLING_URL", format!("http://127.0.0.1:{dport}"))
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8");
+        let pid = pc_spawn(cmd, "pdf-filter")?;
+        println!("  已启动（pid {pid}），轮询健康…");
+        pc_wait_health(fport, "filter wrapper", 30)?;
+        println!("  filter wrapper 健康 ✓");
+    }
+
+    pc_write_config(home, fport)?;
+    println!("· parser-service.json 已写入：base_url → http://127.0.0.1:{fport}");
+
+    let (wup, dup) = pc_wrapper_health(fport);
+    println!();
+    println!(
+        "解析链部署完成：wrapper={} docling={}",
+        if wup { "健康 ✓" } else { "DOWN ✗" },
+        if dup { "健康 ✓" } else { "DOWN ✗" }
+    );
+    if !wup || !dup {
+        anyhow::bail!("链未全绿，运行 `cogmem-cli parse-chain doctor` 诊断");
+    }
+    println!("PDF/视觉摄取可用（daemon 侧即时生效——parser 配置每次摄取读文件，无需重启）");
+    Ok(())
+}
+
+/// `status`：实探解析链并报告（配置 + wrapper + docling）
+fn parse_chain_status(home: &std::path::Path) -> Result<()> {
+    let fport = pc_filter_port();
+    let cfg_base = pc_read_config(home);
+    let probe_port = cfg_base
+        .as_deref()
+        .and_then(pc_base_url_port)
+        .unwrap_or(fport);
+    let (wup, dup) = pc_wrapper_health(probe_port);
+    println!("解析链健康：");
+    println!(
+        "  parser-service.json: {}",
+        cfg_base
+            .as_deref()
+            .map(|b| format!("已配置 → {b}"))
+            .unwrap_or("未配置".into())
+    );
+    println!(
+        "  wrapper (127.0.0.1:{probe_port}): {}",
+        if wup { "健康 ✓" } else { "未达 ✗" }
+    );
+    println!(
+        "  docling: {}",
+        if dup {
+            "健康 ✓"
+        } else {
+            "未达 ✗（或 wrapper 未上报）"
+        }
+    );
+    println!();
+    if wup && dup {
+        println!("解析链就绪，PDF/视觉摄取可用");
+        Ok(())
+    } else {
+        println!("解析链未就绪：`cogmem-cli parse-chain up` 一键拉起，`doctor` 诊断");
+        std::process::exit(2);
+    }
+}
+
+/// `doctor`：前置清单 + 链存活 + 修复建议
+fn parse_chain_doctor(home: &std::path::Path) -> Result<()> {
+    let venv = pc_venv(None);
+    let serve = pc_exe(&venv, "docling-serve");
+    let python = pc_exe(&venv, "python");
+    let script = pc_wrapper_script(None);
+    let dport = pc_docling_port();
+    let fport = pc_filter_port();
+    let cfg_base = pc_read_config(home);
+
+    let script_label = script
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "未找到".to_string());
+    let checks: Vec<(String, bool, &str)> = vec![
+        (
+            format!("docling venv：{}", venv.display()),
+            venv.exists(),
+            "创建 venv 或 --venv / $DOCLING_VENV 指定",
+        ),
+        (
+            format!("docling-serve 入口：{}", serve.display()),
+            serve.exists(),
+            "venv 内 `pip install docling-serve`（含 torch，体积大）",
+        ),
+        (
+            format!("venv python：{}", python.display()),
+            python.exists(),
+            "venv 不完整，重建",
+        ),
+        (
+            format!("wrapper 脚本：{script_label}"),
+            script.is_some(),
+            "--scripts / $COGMEM_SCRIPTS 指定 CogMem 仓库 scripts/",
+        ),
+        (
+            format!("docling-serve 存活（127.0.0.1:{dport}）"),
+            pc_port_up(dport),
+            "`cogmem-cli parse-chain up` 一键拉起",
+        ),
+        (
+            format!("过滤 wrapper 存活（127.0.0.1:{fport}）"),
+            pc_port_up(fport),
+            "`cogmem-cli parse-chain up` 一键拉起",
+        ),
+        (
+            format!(
+                "parser-service.json：{}",
+                cfg_base.as_deref().unwrap_or("未配置")
+            ),
+            cfg_base.is_some(),
+            "`cogmem-cli parse-chain up` 会自动写入",
+        ),
+    ];
+    println!("解析链诊断：");
+    let mut issues = Vec::new();
+    for (label, ok, fix) in &checks {
+        println!("  [{}] {label}", if *ok { "OK" } else { "XX" });
+        if !*ok {
+            issues.push(format!("{label} → {fix}"));
+        }
+    }
+    let (wup, dup) = pc_wrapper_health(fport);
+    println!(
+        "  [{}] 链存活：wrapper={} docling={}",
+        if wup && dup { "OK" } else { "XX" },
+        if wup { "up" } else { "down" },
+        if dup { "up" } else { "down" }
+    );
+    if !(wup && dup) {
+        issues.push("链存活 → 查服务与日志（temp 下 cogmem-*.log）".to_string());
+    }
+    println!();
+    if issues.is_empty() {
+        println!("诊断：前置齐备，解析链健康 ✓");
+        Ok(())
+    } else {
+        println!("诊断：{} 项待修：", issues.len());
+        for i in &issues {
+            println!("  - {i}");
+        }
+        std::process::exit(2);
     }
 }
 

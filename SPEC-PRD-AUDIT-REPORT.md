@@ -234,3 +234,19 @@
 - **测试**：server lib +4（`ingest_tasks` 单测：生命周期/进度、fail 带因、未知 id、JSON 面形状）；`pdf_vision_ingest.rs` 改写为异步契约并 +1（未知 task id → 400）：POST → 202 + task_id → 轮询至 done → `result.parsed_by=vision-ocr` → 落 2 context 单元；无凭据 → 400（建任务前拒绝）保留。cargo core+server 全绿、ui-kit tsc + i18n + vite build 全绿。
 - **v1 边界（如实记录）**：任务态内存、daemon 重启即丢——在途任务不可恢复需重导；断点续跑 / 持久任务表 / 重启存活延 v2。
 - **活体验证**（隔体 scratch home + 新二进制 daemon + 真 wrapper + 真网关，不动运行中的真实 CogMem/桌面端）：2 页图像型 PDF → POST **0.5s 回 202 + 任务回执**（task_id/status=transcribing/pages_total=2/poll_url，非阻塞）→ 轮询实测逐页进度 `transcribing(0/2) → (1/2) → done(2/2)` → result.parsed_by=vision-ocr、inserted=2、落 2 单元；未知 task id → 400。
+
+---
+
+## 解析链一键部署（cogmem-cli parse-chain，2026-12-11 用户拍板）
+
+- **动机**：解析链（docling-serve 5001 + 水印过滤 wrapper 18600）是可选外部服务，此前两个 nohup 脚本手动起——挂了不自愈、健康不可见、最终用户无一条命令部署。用户拍板：**载体 = cogmem-cli 子命令**；自动重启/常驻监控**延 v2**（进程监管 OS 特定、较重）。
+- **CLI `parse-chain up/status/doctor`**（`crates/cogmem-cli`，HTTP 探活复用手写最小 GET，保持轻依赖不引 reqwest）：
+  - `up`：幂等拉起 docling-serve + wrapper（在跑则跳过）→ 等 `/health`（docling 首次模型预下载 ~3-4min，上限 360s；wrapper 30s）→ 写 parser-service.json（base_url → wrapper）。服务 stdout/stderr 重定向 temp 日志（`cogmem-{docling-serve,pdf-filter}.log`），**CLI 退出后服务存活**（同 `Start` 拉起 daemon 姿态，实测验证）。
+  - `status`：实探 wrapper `/health`（wrapper 自活探 docling 回 `docling_up`）→ 报全链；未就绪 exit 2。
+  - `doctor`：前置清单（venv / docling-serve 入口 / venv python / wrapper 脚本 / 双端口存活 / 配置）+ 链存活 + 逐项修复建议；待修 exit 2。
+  - 路径解析：venv（`--venv` > `$DOCLING_VENV` > `~/docling-venv`）；wrapper 脚本（`--scripts`（目录或全路径）> `$COGMEM_SCRIPTS` > exe 相对仓库布局 `target/*/../../scripts`，实测自动命中）；端口（`$DOCLING_PORT`/`$FILTER_PORT`，默认 5001/18600）。
+- **wrapper `/health` 活探 docling**：新增 `docling_up` 字段（5s 缓存 TTL + 2.5s 探测超时——docling 挂不拖垮 wrapper 主 `/health`，视觉/文本过滤不依赖 docling 在线）；daemon 与 CLI 一次探 wrapper 即得全链态。
+- **daemon `GET /v1/settings/parser-service/health`**（`settings.rs`，read_only、绝不含 api_key）：实探 wrapper `/health` → 报 `{configured, provider, base_url, wrapper_up, docling_up}`；未配置 → `configured=false`；探测失败 = false 如实（铁律 8，不抛错拖垮状态端点，仍 200）；4s 超时。
+- **UI ParserServicePanel**：新增「解析链」健康行（健康 ✓ / docling 未达 / wrapper 未达 + 指引 `cogmem-cli parse-chain up`）；探 daemon health 端点。i18n +4 键（zh/en 733 完整）。
+- **活体验证**：`parse-chain status/doctor` 对真实链全绿（wrapper+docling 均健康、wrapper 脚本 exe 相对自动命中）；`up` **冷启动**（停双服务 → up → 双服务健康 ✓、**CLI 退出后仍存活**）；wrapper `/health` 回 `docling_up:true`。测试：server +4（health 端点：健康链 / docling 挂 / wrapper 挂 / 未配置）；cargo server+cli 全绿；ui-kit tsc+i18n+build 全绿。
+- **边界（如实记录）**：自动重启/常驻监控延 v2；docling 重依赖（torch、数百 MB 模型）无法随二进制打包——`up` 前置是「docling-venv 已装」，缺失由 doctor 明示；wrapper 脚本定位依赖仓库布局或 `--scripts`/`$COGMEM_SCRIPTS`。

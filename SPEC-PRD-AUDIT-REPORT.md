@@ -568,3 +568,28 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   路径靠手动回填（幂等可重跑）；名匹配为确定性词面口径（与文档锚定匹配同
   基线，无 LLM 语义扩展）；记忆 gist 为锚定文本（delta 来源说明不参与）；
   回填为手动触发（治理动作有意人控，同 merge-scan 先例）。
+
+---
+
+## 实体层闭环验收（3 提案批准结果核验 + 全景扫，2026-12-12）
+
+用户在批审中心批准了 merge-scan 入队的 3 条 entity_merge 提案（16:29:37），
+本次验收核验合并结果与实体层全景（只读：REST + 只读 SQL 双口径）。
+
+- **合并结果核验（SQL 真相源）**：3 提案全批——候选实体已删、幸存实体别名
+  并集正确（「Agent编排」别名 = [Agent编排能力, Agent编排器]；标题变体幸存方
+  持空格版别名）；**悬空边扫描全零**（关系边/mentions 实体端/mentions 单元端）；
+  实体 78→75；关系边 32→31（合并去重消 1 条同键重复边，重锚定语义如实生效）。
+- **跨面计数一致**：mentions 319 / relations 31 在 SQL、relation-stats、
+  inspect doc_entities 三面一致；inspect top 锚定度 = CLAUDE.md 38 / Anthropic 35
+  / MCP 27 / Claude Code 19 / TypeScript 16。
+- **桥接真实库生效**：2 条 learning 记忆（llm wiki 对话）经回填锚定到实体
+  「LLM」；`search q=LLM` 两记忆均召回，**via_entity 归因命中 2 条**（实体扩展
+  补召回在真实库活跃）——记忆↔文档实体检索跨层实证。
+- **agent 面**：context-pack q=Agent编排 → doc_entities 幸存实体（关系
+  编排→AI Agent / 包含→AI Native Organization + 锚定单元 top3）——合并后实体
+  经别名路由对 agent 正常可见。
+- **如实观察**：桥接为确定性词面口径——泛化实体名（「LLM」）会吸收宽泛提及
+  （llm wiki 对话 → LLM 实体），图谱中可见可审；与文档锚定匹配同基线，非缺陷。
+  search 命中中 via_entity 仅兜底补召回（锚定单元多已词面命中，扩展去重跳过），
+  与 entity_search 测试的零词面场景互补。

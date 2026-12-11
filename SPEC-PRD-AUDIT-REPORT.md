@@ -341,3 +341,16 @@
 
 清理波本身：target/release 旧备份 exe 删除 10 个（≈510MB，仅余运行中 cogmem.exe）；
 MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true）；`__pycache__/` 入 gitignore。
+
+---
+
+## 视觉任务断点续跑（任务持久化 + 轮询懒续跑，2026-12-11 用户拍板）
+
+- **动机**：v2 欠账首选——视觉 OCR 逐页 VLM 转录是分钟级后台工作（26 页 ~67s、密集 5min+），daemon 重启丢在途任务须重导整篇。用户拍板开工。
+- **机制**：
+  - **迁移 011**：`vision_tasks`（状态机/进度/终态结果/源文档 base64/DocMeta 快照）+ `vision_pages`（逐页转录文本，续跑跳过依据）；终态清 source 与逐页文本（续跑窗口结束），任务行保留供轮询历史（重启后终态仍可读，不再 400）。
+  - **ingest_tasks**：db_create/db_page/db_finish/db_load/db_done_pages（经写者 Actor 调用，单写者铁律不变）+ `attach_resume`（并发轮询防重复挂载续跑 runner）；DocMeta 补 serde derive（meta_json 快照还原）。
+  - **routes**：摄取建任务时持久行落库；`run_vision_ocr` 增 done 参数（Some 跳过 VLM 复用持久文本）+ 逐页文本/终态经写者持久化（fail_task/mirror_task_finish）；轮询 miss → 读持久行：终态如实返回、transcribing 且无活 runner → **懒续跑**（重渲染页图 → 跳过已转录页 → 续跑剩余页）；无 LLM/无配置/重渲染失败 → 终态 failed 持久化如实（铁律 8，不静默挂起）。
+- **测试**：server 134（lib +2：db 生命周期/挂载防重；集成 +2：续跑跳过已转录页（VLM 调用计数证明）+ 终态重启存活）。mock VLM 计数只认转录调用（embeddings 404、实体抽取回空数组不计数——同端口 fire-and-forget 计数污染曾致 flaky）。cargo core 221、server 134 全绿。
+- **活体验证**（隔离 temp home + 新 daemon + mock parser/VLM，**真进程级杀进程**）：ingest 2 页 → page1 持久化（PREKILL-PAGE1）→ 真杀 daemon → 重启 → 轮询懒续跑至 done（2/2、parsed_by=vision-ocr）；持久页文本复用入档（PREKILL-PAGE1 在）、续跑页 = 第 3 次调用（PAGE3-TEXT 在）；中止的在途应答（PAGE2-TEXT）与多余调用（PAGE4-TEXT）皆零；终态 source_b64 与 vision_pages 按设计清空；VLM 调用日志 = 杀前 2 次（page1 + 中止 page2）+ 续跑 1 次 + 摄取后实体抽取 1 次。隔离实例已清理（进程删、temp home 删、真实 daemon/MCP 无损）。
+- **边界（如实记录）**：续跑仅覆盖 transcribing 中断（failed 终态不续跑，重导）；源文档 base64 随任务行存（终态即清，存储有界于在途任务）；续跑重渲染页图依赖 parser-service 在线（失败如实 failed）；任务行保留无 TTL（小行集，观察）；在途窗口内 vision_pages 文本与 semantic_units delta 并存（终态清）。

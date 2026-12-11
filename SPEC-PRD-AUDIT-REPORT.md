@@ -394,3 +394,33 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
 - **活体验证**（真实 daemon REST）：inspect doc_entities = {anchored_entities: 68, mentions: 318, relations: 32, top: CLAUDE.md 38 / Anthropic 35 / MCP 27…}，与图谱实况一致。
 - **运维发现（如实记录）**：**MCP 进程（--mcp）以进程内 Engine 跑启动时的二进制**——代码冻结于进程启动时刻（本次 = 11:26 旧二进制，故 MCP 侧 onto_inspect 暂不见 doc_entities）。刷新 MCP 侧代码需重启 MCP 进程（客户端重开会重拉）。daemon REST 面不受影响。
 - **边界（如实记录）**：doc_entities.top 仅 top5（调色板提示用非全量）；relation_count 对旧 daemon 缺省 undefined → UI 显 0；断连横幅去抖 2 次（~10s）；调色板 policies 组移除后策略检索入口仅红线页。
+
+---
+
+## 关系治理深化（同向同义归并 + 反义类规范化 + 词表统计，2026-12-11 用户拍板）
+
+欠账盘点表第 3 项「关系词开放集收敛」实施。
+
+- **动机**：关系词开放集持续膨胀（真实库 23 词/32 边），观测到同向同义词并存（所属/属于）
+  与反义双向说法；词表膨胀会增多重复语义边。用户拍板沿反义治理先例（normalize_relations 波）
+  深化：同向同义归并 + 反义表覆盖扩展 + 关系词统计端点可见。
+- **机制**：
+  - **同向同义归并**：`normalize_relations` 对同 (from,to) 实体对、关系词不同但规范形相同
+    的边只留一条（保留 id 较小者，确定性、幂等）。
+  - **同义组 + 反义类规范化**：`SYNONYM_RELATION_GROUPS`（组头为规范形，首表 [所属, 属于]）
+    + `rel_class()`——反义比对与同向归并都先规范化，反义表经类覆盖组内全部成员
+    （属于↔包含 亦归并）。curated 小表教条不变：无 LLM、确定性归并、按实观测扩展。
+  - **词表统计端点**：`GET /v1/graph/relation-stats`（read_only 档，/v1/graph/ 前缀规则自动
+    覆盖 + auth 断言）——各关系词计数（除 mentions）+ 不同实体对数；图谱实体 tab 增词表
+    统计卡片（词频 chips + 对数），开放集收敛可观察。
+- **测试**：core +1 单测（同向同义归并 + 类规范化反义归并 + 非反义双向不动 + 幂等）；
+  graph_api + relation-stats 端点断言（创立×1/所属×1/pairs=2）；auth + scope 断言（read_only）。
+  ui-kit tsc + i18n（743 键）+ vite build 全绿。cargo core 199+24、server 22 目标全绿。
+- **活体验证**（真实 daemon 重启 33600:56871 + 隔离实例，证据 .verify-evidence/2026-12-11-relation-stats.md）：
+  真实库 vocab=23 词/32 对/边总数 32=pairs → **当前无同向同对重复边**（归并为预防性，
+  与波前观测一致：所属/属于分布在不同实体对）；隔离实例 read_only 令牌 → 200 + 空图空表；
+  /ui 服务本波新资源（新二进制焊入证明）；词表较上波观测显著扩张（开放集膨胀如实可见）。
+- **边界（如实记录）**：当前真实库无同对同义重复——本波归并对未来 LLM 输出是预防而非
+  修复存量可见重复；同义组/反义表为代码常量（扩表需发版，无运行时配置）；治理仅在
+  锚定 pass 末尾 + backfill 受理时触发（无周期清扫）；词表统计显示关系词原始形
+  （规范形只用于治理决策，不在统计面呈现）。

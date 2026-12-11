@@ -308,3 +308,16 @@
 - **测试**：core +2 单测（反义归并保留小 id/非反义不动/幂等；锚定 pass 自归并）；server graph_api 单元出边含实体对端断言、backfill `merged` 字段断言；ui-kit tsc + i18n + vite build 全绿。cargo core 217、server 128 全绿。
 - **活体验证**（真实 ~/.cogmem、回填重跑）：治理 `merged=5`（存量反向边 19→14）；重抽新增关系边 14→32（模型非确定性，预期内）；残留双向边均非反义（含「发布/发布」同词对称——归并会误删真对称事实，不并为正确）；单元详情 outgoing 见 2 个实体对端（mentions conf 0.8）；overview 303 节点（75 实体）/ 733 边（32 关系边）。
 - **边界（如实记录）**：反义表为 curated 小表（按实观测扩展，未覆盖的同义变体不合并）；同向不同词双边不视为重复（不同断言）；**同词双向边不并**（可能是真对称关系，如 合作/合作——归并会误删）；过滤开关为客户端态（刷新复位）；回填重跑会新增新发现关系边（模型非确定性）。
+
+---
+
+## 实体辅助检索（search 实体扩展 + context_pack doc_entities，2026-12-11 用户拍板）
+
+- **动机**：实体层此前只服务图谱可视化；agent 检索面（memory_search / context_pack）完全感知不到实体。用户拍板实体辅助检索——让实体层直接服务 agent 检索。
+- **机制**（确定性、零 LLM）：
+  - core `match_entities`（查询↔canonical_name/aliases 归一化双向包含：精确 > 查询提及 > 前缀；至多 3）+ `anchored_units`（mentions 锚定单元、文档屏蔽口径与 deep 扩展一致、importance 降序）。
+  - `backup::search` 尾部扩展：查询命中实体 → 锚定单元补召回（`via_entity` 归因、rank 0 尾部补入不扰动 BM25 排序、封顶 10）。**单点插入**：REST /v1/search、MCP memory_search、bridges 跨区同源同享。
+  - `SearchHit.via_entity`（skip_if_none，向后兼容）；`ContextPack.doc_entities`（skip_if_empty）：查询命中文档实体 + 关系边视图（双向 ≤8）+ top 3 锚定单元——MCP context_pack 原样透出；既有 EntityAnchor（连接器 xref 口径）不动。
+- **测试**：core +4 单测（match 排序/封顶/过短；anchored 屏蔽/排序/封顶；search 扩展归因/无命中不扩展；assembler doc_entities 关系+单元/无查询空）；server +2 端到端（entity_search.rs：词面零命中经扩展召回、context-pack doc_entities 关系/单元/无命中不序列化）。cargo core 221、server 130 全绿。
+- **活体验证**（真实 ~/.cogmem）：search「Claude Code 的公司」→ 10 命中其中 **9 条 via_entity=Claude Code**（词面零重叠单元补召回）；context-pack「Claude Code」→ **doc_entities=2**：Claude Code[产品]（所属→Anthropic、开发→Anthropic、安装方式→Homebrew、扩展协议→MCP… + top 3 锚定单元）、Claude Code Desktop App[产品]（所属→Anthropic、推出→Anthropic）。
+- **边界（如实记录）**：match_entities 全表扫描 canonical_entities（当前百级无虞，千级需索引化 v2 候选）；扩展命中 rank=0 沉底（归因见 via_entity，不扰动 BM25 序）；关系视图 ≤8、锚定单元 top 3（上下文预算友好）；词面与实体双命中时去重（seen 集）。

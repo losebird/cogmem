@@ -323,8 +323,9 @@ async fn node_detail(
         let edges = |filter_col: &str| -> Result<Vec<Value>> {
             let peer = if filter_col == "from" { "to" } else { "from" };
             // UNION ALL 第二分支：实体↔entity 关系边（对端 = 实体、无生命周期
-            // 过滤）；第一分支的 unit JOIN 接不住实体端点。两分支按 kind 互斥
-            // （mentions vs 关系词），不重复计数。
+            // 过滤）；第三分支：mentions 边（对端 = 实体——单元侧详情可见它
+            // 提及的实体）。第一分支的 unit JOIN 接不住实体端点；后两分支按
+            // kind 互斥（关系词 vs mentions），不重复计数。
             let sql = format!(
                 "SELECT * FROM (
                      SELECT e.{peer}_id, s.unit_type, substr(s.gist, 1, ?3),
@@ -341,6 +342,13 @@ async fn node_detail(
                      JOIN canonical_entities c ON c.id = e.{peer}_id AND c.workspace_id = e.workspace_id
                      WHERE e.workspace_id = ?1 AND e.{filter_col}_id = ?2
                        AND e.edge_family = 'ontology_anchor' AND e.edge_kind <> 'mentions'
+                     UNION ALL
+                     SELECT e.{peer}_id, 'entity', substr(c.canonical_name, 1, ?3),
+                            e.edge_family, e.edge_kind, e.confidence
+                     FROM cognitive_edges e
+                     JOIN canonical_entities c ON c.id = e.{peer}_id AND c.workspace_id = e.workspace_id
+                     WHERE e.workspace_id = ?1 AND e.{filter_col}_id = ?2
+                       AND e.edge_family = 'ontology_anchor' AND e.edge_kind = 'mentions'
                  ) ORDER BY edge_family, edge_kind, 1",
                 cogmem_core::store::graph::GRAPH_EDGE_FAMILIES
             );
@@ -484,8 +492,10 @@ async fn recompute_communities(
 /// 实体特性上线前落档的文档没有实体：枚举全部已落档文档（[`entity_extract::distinct_documents`]），
 /// 逐文档 fire-and-forget 后台抽取 + 锚定（复用摄取钩子的
 /// [`crate::routes::spawn_entity_extraction`]；实体名去重 + 边幂等，可重复跑）。
-/// 无 LLM → 明确 400 拒绝（铁律 8：抽取依赖 LLM、零 LLM 模式无法回填；与摄取
-/// 钩子的 fail-soft 静默跳过不同——回填是显式管理动作，必须如实告知做不了）。
+/// 受理前先做关系边治理（[`entity_extract::normalize_relations`]：反义关系词
+/// 双向边归并，确定性幂等）。无 LLM → 明确 400 拒绝（铁律 8：抽取依赖 LLM、
+/// 零 LLM 模式无法回填；与摄取钩子的 fail-soft 静默跳过不同——回填是显式
+/// 管理动作，必须如实告知做不了）。
 async fn backfill_entities(
     State(state): State<AppState>,
     Json(body): Json<Option<OverviewQuery>>,
@@ -498,6 +508,22 @@ async fn backfill_entities(
                 .into(),
         ));
     }
+    // 治理存量：反义关系词双向边归并（确定性、幂等；经写者 Actor）
+    let merged = {
+        let engine = state.engine.clone();
+        let ws_n = ws.clone();
+        let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
+            engine.writer().write_json(move |conn| {
+                let n = entity_extract::normalize_relations(conn, &ws_n)?;
+                Ok(json!({ "merged": n }))
+            })
+        });
+        match fut.await {
+            Ok(Ok(v)) => v["merged"].as_u64().unwrap_or(0) as usize,
+            Ok(Err(e)) => return err(e),
+            Err(join) => return err(CogMemError::Invalid(format!("task join failed: {join}"))),
+        }
+    };
     let engine = state.engine.clone();
     let ws_r = ws.clone();
     let fut = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
@@ -513,7 +539,7 @@ async fn backfill_entities(
     for doc in &docs {
         crate::routes::spawn_entity_extraction(&state, &ws, doc);
     }
-    ok(json!({ "queued": queued, "documents": docs }))
+    ok(json!({ "queued": queued, "documents": docs, "merged": merged }))
 }
 
 /// `POST /v1/graph/sync-connectors` — 连接器结构同步触发器（read_only 档）。

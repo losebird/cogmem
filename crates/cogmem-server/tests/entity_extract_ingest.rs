@@ -236,6 +236,7 @@ async fn backfill_extracts_existing_docs_and_is_idempotent() {
     assert_eq!(resp.status(), StatusCode::OK, "回填受理（抽取在后台）");
     let v = body_json(resp).await;
     assert_eq!(v["queued"], json!(2), "枚举出两篇存量文档");
+    assert_eq!(v["merged"], json!(0), "治理归并数（mock 关系单向 → 0）");
     let docs = v["documents"].as_array().unwrap().clone();
     assert!(docs.contains(&json!("backfill-a.md")) && docs.contains(&json!("backfill-b.md")));
 

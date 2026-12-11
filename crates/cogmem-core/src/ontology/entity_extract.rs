@@ -47,6 +47,13 @@ const MIN_ANCHOR_NAME_CHARS: usize = 2;
 const ANCHOR_CONFIDENCE: f64 = 0.8;
 /// 实体关系边置信度（LLM 语义断言 + 两端确定性解析，证据弱于名包含锚定）。
 const RELATION_CONFIDENCE: f64 = 0.7;
+/// 反义关系词对：A—r1→B 与 B—r2→A 表达同一事实的双向说法，治理时只留一条。
+/// 关系词开放集无法完全受控，curated 小表（按实观测扩展）；确定性归并、无 LLM。
+const REVERSE_RELATION_WORDS: &[(&str, &str)] = &[
+    ("编排", "被管理于"),
+    ("所属", "包含"),
+    ("组成", "结合"),
+];
 
 /// 抽取提示词：从文档文本抽关键实体，输出严格 JSON 数组（无解释、无围栏）。
 pub fn extraction_prompt(document_text: &str) -> String {
@@ -110,6 +117,8 @@ pub struct AnchorReport {
     pub anchor_edges: usize,
     /// 新增实体↔entity 关系边数（edge_kind = 关系词）。
     pub relation_edges: usize,
+    /// 治理归并数（反义关系词双向边合并）。
+    pub relations_merged: usize,
 }
 
 /// 抽取实体去重入库 + 文档单元锚定（同步，经写者 Actor 调用）。
@@ -310,13 +319,68 @@ pub fn anchor_document_entities(
         }
     }
 
+    // 7. 治理：同对实体反义关系词双向边只留一条（模型有时同发双向说法）。
+    let merged = normalize_relations(conn, workspace_id)?;
+
     Ok(AnchorReport {
         entities_created: created,
         entities_reused: reused,
         units_scanned: units.len(),
         anchor_edges: edges,
         relation_edges: rel_edges,
+        relations_merged: merged,
     })
+}
+
+/// 关系边治理：同对实体的双向边且关系词反义（[`REVERSE_RELATION_WORDS`]）
+/// 只留一条（保留 id 较小者，确定性）；非反义双向边与单向边不动。
+/// 返回归并条数；幂等（重跑零命中）。锚定 pass 末尾与回填端点调用
+/// （治理存量重复）。
+pub fn normalize_relations(conn: &Connection, workspace_id: &str) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT id, from_id, to_id, edge_kind FROM cognitive_edges
+         WHERE workspace_id = ?1 AND edge_family = 'ontology_anchor' AND edge_kind <> 'mentions'
+         ORDER BY id",
+    )?;
+    let mut edges: Vec<(String, String, String, String)> = Vec::new();
+    for row in stmt.query_map(params![workspace_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        edges.push(row?);
+    }
+    let is_reverse = |a: &str, b: &str| -> bool {
+        REVERSE_RELATION_WORDS
+            .iter()
+            .any(|&(x, y)| (x == a && y == b) || (x == b && y == a))
+    };
+    let mut doomed: HashSet<usize> = HashSet::new();
+    for i in 0..edges.len() {
+        if doomed.contains(&i) {
+            continue;
+        }
+        let (_, f1, t1, k1) = &edges[i];
+        for j in (i + 1)..edges.len() {
+            if doomed.contains(&j) {
+                continue;
+            }
+            let (_, f2, t2, k2) = &edges[j];
+            if f2 == t1 && t2 == f1 && is_reverse(k1, k2) {
+                doomed.insert(j);
+            }
+        }
+    }
+    for idx in doomed.iter() {
+        conn.execute(
+            "DELETE FROM cognitive_edges WHERE id = ?1",
+            params![edges[*idx].0],
+        )?;
+    }
+    Ok(doomed.len())
 }
 
 /// 拼文档单元 gist 为抽取输入（origin 前缀 `ingest://{filename}#`、按 id 序
@@ -579,5 +643,66 @@ mod tests {
 
         let rep2 = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
         assert_eq!(rep2.relation_edges, 0, "重跑幂等零新增");
+    }
+
+    #[test]
+    fn normalize_relations_merges_reverse_synonym_pairs() {
+        let c = conn();
+        let ins = |id: &str, f: &str, t: &str, k: &str| {
+            c.execute(
+                "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+                 VALUES (?1, 'ws', ?2, ?3, 'ontology_anchor', ?4, 0.7, 't')",
+                params![id, f, t, k],
+            )
+            .unwrap();
+        };
+        ins("r_a", "e1", "e2", "编排");
+        ins("r_b", "e2", "e1", "被管理于"); // 反义双向 → 归并
+        ins("r_c", "e3", "e4", "投资");
+        ins("r_d", "e4", "e3", "雇佣"); // 非反义双向 → 不动
+        assert_eq!(normalize_relations(&c, "ws").unwrap(), 1);
+        let mut left: Vec<String> = c
+            .prepare("SELECT edge_kind FROM cognitive_edges WHERE edge_family='ontology_anchor' ORDER BY edge_kind")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            vec!["投资".to_string(), "编排".to_string(), "雇佣".to_string()],
+            "保留 id 较小者（编排），非反义双向不动"
+        );
+        assert_eq!(normalize_relations(&c, "ws").unwrap(), 0, "幂等");
+    }
+
+    #[test]
+    fn anchor_self_merges_reverse_synonym_relations() {
+        let c = conn();
+        unit(&c, "u0", "ingest://doc.md#0", "伍培境与卷屋科技", "伍培境与卷屋科技。");
+        let ents = vec![
+            ExtractedEntity {
+                name: "伍培境".into(),
+                entity_type: "人".into(),
+                relations: vec![ExtractedRelation { to: "卷屋科技".into(), rel_type: "编排".into() }],
+            },
+            ExtractedEntity {
+                name: "卷屋科技".into(),
+                entity_type: "组织".into(),
+                relations: vec![ExtractedRelation { to: "伍培境".into(), rel_type: "被管理于".into() }],
+            },
+        ];
+        let rep = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
+        assert_eq!(rep.relation_edges, 2, "双向说法先都写入");
+        assert_eq!(rep.relations_merged, 1, "治理 pass 归并同事实双向边");
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges WHERE edge_family='ontology_anchor' AND edge_kind<>'mentions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "归并后只剩一条");
     }
 }

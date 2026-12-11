@@ -521,5 +521,19 @@ async fn graph_entity_nodes_and_anchor_edges() {
     assert_eq!(incoming.len(), 1, "实体详情应显示相连文档单元");
     assert_eq!(incoming[0]["peer_id"], "u1");
 
+    // 单元侧详情：mentions 边（对端实体）入 outgoing——点资料单元可见提及实体
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/node/u1", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let out = v["outgoing"].as_array().unwrap();
+    assert!(
+        out.iter()
+            .any(|e| e["peer_id"] == "ent_wupeijing" && e["peer_type"] == "entity" && e["kind"] == "mentions"),
+        "单元出边应含 mentions 实体对端"
+    );
+
     std::fs::remove_dir_all(&env.dir).ok();
 }

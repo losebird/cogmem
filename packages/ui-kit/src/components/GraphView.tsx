@@ -29,6 +29,12 @@ interface GNode {
   importance: number;
   degree: number;
 }
+/** 边分组（过滤开关口径）：unit-unit 链/语义边、unit→entity 锚定边、entity↔entity 关系边。 */
+function edgeGroup(e: GEdge): "chain" | "anchor" | "rel" {
+  if (e.family === "ontology_anchor") return e.kind === "mentions" ? "anchor" : "rel";
+  return "chain";
+}
+
 interface GEdge {
   source: string;
   target: string;
@@ -599,10 +605,23 @@ export default function GraphView(): ReactElement {
       .catch(() => setDetail(null));
   }, [selected]);
 
-  // ── 力导向模拟器（ov 变化时重建；确定性布局） ──────────────────────
+  // ── 边家族过滤（链/锚定/关系边显隐）：数据层过滤，sim/adj/draw/3D 同口径 ──
+  const [hiddenFams, setHiddenFams] = useState<Record<string, boolean>>({});
+  const view = useMemo(() => {
+    if (!ov) return null;
+    const edges = ov.edges.filter((e) => !hiddenFams[edgeGroup(e)]);
+    return { ...ov, edges };
+  }, [ov, hiddenFams]);
+  const famCounts = useMemo(() => {
+    const c = { chain: 0, anchor: 0, rel: 0 };
+    for (const e of ov?.edges ?? []) c[edgeGroup(e)]++;
+    return c;
+  }, [ov]);
+
+  // ── 力导向模拟器（view 变化时重建；确定性布局） ─────────────────────
   const sim = useMemo<ForceSim | null>(
-    () => (ov && ov.nodes.length > 0 ? createForceSim(ov.nodes, ov.edges) : null),
-    [ov],
+    () => (view && view.nodes.length > 0 ? createForceSim(view.nodes, view.edges) : null),
+    [view],
   );
 
   const nodeById = useMemo(() => {
@@ -613,14 +632,14 @@ export default function GraphView(): ReactElement {
 
   const adj = useMemo(() => {
     const m = new Map<string, Set<string>>();
-    for (const e of ov?.edges ?? []) {
+    for (const e of view?.edges ?? []) {
       if (!m.has(e.source)) m.set(e.source, new Set());
       if (!m.has(e.target)) m.set(e.target, new Set());
       m.get(e.source)!.add(e.target);
       m.get(e.target)!.add(e.source);
     }
     return m;
-  }, [ov]);
+  }, [view]);
 
   // 标签优先级（半径降序）+ 顶部枢纽（柔光）
   const simMeta = useMemo(() => {
@@ -884,7 +903,7 @@ export default function GraphView(): ReactElement {
   // ── canvas 绘制 ─────────────────────────────────────────────────────
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || tab !== "community" || !sim || !ov) return;
+    if (!canvas || tab !== "community" || !sim || !view) return;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = size.w * dpr;
     canvas.height = size.h * dpr;
@@ -906,14 +925,14 @@ export default function GraphView(): ReactElement {
       hover,
       selected,
       edgeSel,
-      ov,
+      ov: view,
       nodeById,
       adj,
       hubOrder: simMeta.hubOrder,
       hubs: simMeta.hubs,
       colors,
     });
-  }, [frame, ov, sim, transform, size, hover, selected, edgeSel, adj, nodeById, simMeta, tab]);
+  }, [frame, view, sim, transform, size, hover, selected, edgeSel, adj, nodeById, simMeta, tab]);
 
   // ── 鼠标交互（平移 / 悬停 / 点选） ──────────────────────────────────
   const toWorld = (e: { clientX: number; clientY: number }) => {
@@ -990,7 +1009,7 @@ export default function GraphView(): ReactElement {
     const d = dragRef.current;
     d.active = false;
     d.node = -1;
-    if (d.moved > 3 || !sim || !ov) return; // 拖拽平移，不算点击
+    if (d.moved > 3 || !sim || !view) return; // 拖拽平移，不算点击
     const { wx, wy } = toWorld(e);
     const nodeHit = hitNode(wx, wy);
     if (nodeHit) {
@@ -1000,7 +1019,7 @@ export default function GraphView(): ReactElement {
     }
     let hit: GEdge | null = null;
     let bestD = 5 / transform.k;
-    for (const ed of ov.edges) {
+    for (const ed of view.edges) {
       const ai = sim.indexOf.get(ed.source);
       const bi = sim.indexOf.get(ed.target);
       if (ai === undefined || bi === undefined) continue;
@@ -1107,20 +1126,45 @@ export default function GraphView(): ReactElement {
             { id: "3d", label: t("graph.tab.three_d") },
           ]}
         />
-        {ov && tab === "3d" && (
+        {view && (tab === "community" || tab === "3d") && (
+          <div className="flex items-center gap-1">
+            {(
+              [
+                ["chain", t("graph.filter.chain")],
+                ["anchor", t("graph.filter.anchor")],
+                ["rel", t("graph.filter.rel")],
+              ] as const
+            ).map(([g, label]) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setHiddenFams((h) => ({ ...h, [g]: !h[g] }))}
+                className={`rounded-md border px-2 py-1 text-xs transition-opacity ${
+                  hiddenFams[g]
+                    ? "border-[var(--border)] text-[var(--muted)] opacity-50"
+                    : "border-[var(--accent)] text-[var(--accent)]"
+                }`}
+                title={t("graph.filter.hint")}
+              >
+                {label} {famCounts[g]}
+              </button>
+            ))}
+          </div>
+        )}
+        {view && tab === "3d" && (
           <div className="flex flex-col gap-2">
-            <Graph3D nodes={ov.nodes} edges={ov.edges} />
+            <Graph3D nodes={view.nodes} edges={view.edges} />
             <p className="text-xs text-[var(--muted)]">
               {t("graph.tab.three_d.hint")}
             </p>
           </div>
         )}
-        {ov && tab === "community" && (
+        {view && tab === "community" && (
           <span className="text-xs text-[var(--muted)]">
             {t("graph.stats", {
-              n: ov.nodes.length,
-              e: ov.edges.length,
-              c: ov.communities,
+              n: view.nodes.length,
+              e: view.edges.length,
+              c: view.communities,
             })}
           </span>
         )}

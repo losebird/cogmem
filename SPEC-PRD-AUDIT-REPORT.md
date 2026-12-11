@@ -354,3 +354,15 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
 - **测试**：server 134（lib +2：db 生命周期/挂载防重；集成 +2：续跑跳过已转录页（VLM 调用计数证明）+ 终态重启存活）。mock VLM 计数只认转录调用（embeddings 404、实体抽取回空数组不计数——同端口 fire-and-forget 计数污染曾致 flaky）。cargo core 221、server 134 全绿。
 - **活体验证**（隔离 temp home + 新 daemon + mock parser/VLM，**真进程级杀进程**）：ingest 2 页 → page1 持久化（PREKILL-PAGE1）→ 真杀 daemon → 重启 → 轮询懒续跑至 done（2/2、parsed_by=vision-ocr）；持久页文本复用入档（PREKILL-PAGE1 在）、续跑页 = 第 3 次调用（PAGE3-TEXT 在）；中止的在途应答（PAGE2-TEXT）与多余调用（PAGE4-TEXT）皆零；终态 source_b64 与 vision_pages 按设计清空；VLM 调用日志 = 杀前 2 次（page1 + 中止 page2）+ 续跑 1 次 + 摄取后实体抽取 1 次。隔离实例已清理（进程删、temp home 删、真实 daemon/MCP 无损）。
 - **边界（如实记录）**：续跑仅覆盖 transcribing 中断（failed 终态不续跑，重导）；源文档 base64 随任务行存（终态即清，存储有界于在途任务）；续跑重渲染页图依赖 parser-service 在线（失败如实 failed）；任务行保留无 TTL（小行集，观察）；在途窗口内 vision_pages 文本与 semantic_units delta 并存（终态清）。
+
+---
+
+## 桌面壳重启透明（watcher 跟随 daemon 重启，2026-12-11 用户拍板）
+
+- **动机**：本会话反复出现的摩擦——daemon 重启换端口后，桌面壳 webview 卡旧端口死连接须手动重开应用（5+ 次）。根因：壳只在启动时读一次 runtime.json（apps/desktop/src/main.rs 单流）。用户拍板客户端重启透明。
+- **机制**：
+  - **watcher 线程**（进程生命周期）：每 1.5s 读 runtime.json + 探活（pid_alive && health_ok）；纯函数决策 `watch_action`：端口变化 → 导航新端口；down→up（含状态页态）→ 导航/重载控制台；连续断连（去抖 2 次）→ 导航本地状态页（如实「守护进程断开，恢复后将自动重连…」，非死页）。
+  - 导航用 `WebviewWindow::eval`（window.location.href，窗口克隆句柄入线程）；token 不重种：初始化脚本随每个新文档重跑（携带启动 token；tokens.json 跨重启稳定）。
+- **测试**：desktop +1 单测（watch_action 决策表：端口变化/同端口不动/down→up 重载/状态页去抖/断连不重复导航）。cargo desktop 4/4。
+- **活体烟测**（真实 daemon 杀+重启）：桌面壳进程存活度过 daemon 真杀；新 daemon 起后 watcher 跟随新端口（20032/52250）；对照：旧版遗留桌面进程（无 watcher）卡死页如预期——佐证根因。视觉确认（用户侧窗口自动恢复）待补。
+- **边界（如实记录）**：token 再生不跟随（tokens.json 丢失再生场景，v2 候选）；daemon 崩溃自愈（壳重拉侧车）不在本波——attach 语义不变（只级联停本壳 spawn 的侧车；跟随但不接管 daemon 生命周期）；watcher 探活 1.5s 周期 + 去抖 2 次（断连→状态页延迟 ~3s，导航→新端口延迟 ≤1.5s）。

@@ -39,6 +39,13 @@ struct RuntimeInfo {
 
 fn main() {
     let t0 = Instant::now();
+    let home = match cogmem_home() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[cogmem-desktop] 解析数据目录失败: {e}");
+            std::process::exit(1);
+        }
+    };
     let (daemon, sidecar) = match discover_or_spawn() {
         Ok(v) => v,
         Err(e) => {
@@ -71,7 +78,7 @@ fn main() {
             let token_js = serde_json::to_string(&token).expect("token 序列化为 JSON 字符串");
             let script =
                 format!("try{{localStorage.setItem('cogmem.token',{token_js});}}catch(_){{}}");
-            tauri::webview::WebviewWindowBuilder::new(
+            let win = tauri::webview::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::External(url),
@@ -81,6 +88,8 @@ fn main() {
             .initialization_script(script)
             .build()
             .context("创建主窗口")?;
+            // 重启透明：watcher 线程跟随 daemon 重启（端口变化/短暂断连自动重连）
+            spawn_watcher(home.clone(), port, win.clone());
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -95,6 +104,101 @@ fn main() {
                 }
             }
         });
+}
+
+/// watcher 决策（纯函数，单测覆盖）：给定当前端口/上轮存活态/状态页态/本轮
+/// 探测，返回应执行的动作。断连去抖在循环侧（连续 2 次失败才 ShowStatus）。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum WatchAction {
+    None,
+    /// 连续断连去抖通过 → 导航到本地状态页（如实「守护进程断开」，非死页）
+    ShowStatus,
+    /// 导航到控制台 URL（端口变化、或 down→up 转换重载）
+    Navigate(u16),
+}
+
+pub fn watch_action(
+    current_port: u16,
+    prev_up: bool,
+    showing_status: bool,
+    up: bool,
+    rt_port: Option<u16>,
+) -> WatchAction {
+    if !up {
+        return if showing_status {
+            WatchAction::None
+        } else {
+            WatchAction::ShowStatus
+        };
+    }
+    match rt_port {
+        Some(p) if p != current_port => WatchAction::Navigate(p),
+        _ if showing_status || !prev_up => WatchAction::Navigate(current_port),
+        _ => WatchAction::None,
+    }
+}
+
+/// watcher 线程（进程生命周期）：周期读 runtime.json + 探活；按 [`watch_action`]
+/// 导航 webview（端口变化跟新端口；down→up 重载；连续断连上状态页）。
+/// token 不重种：初始化脚本随每个新文档重跑（携带启动 token；tokens.json
+/// 跨重启稳定——token 再生不跟随，边界见审计报告）。
+fn spawn_watcher(home: PathBuf, initial_port: u16, win: tauri::WebviewWindow) {
+    std::thread::spawn(move || {
+        let mut current_port = initial_port;
+        let mut prev_up = true;
+        let mut showing_status = false;
+        let mut down_streak = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            let rt = read_runtime(&home);
+            let up = rt
+                .as_ref()
+                .map(|rt| pid_alive(rt.pid) && health_ok(rt.port))
+                .unwrap_or(false);
+            let action = watch_action(
+                current_port,
+                prev_up,
+                showing_status,
+                up,
+                rt.as_ref().map(|rt| rt.port),
+            );
+            match action {
+                WatchAction::ShowStatus => {
+                    down_streak += 1;
+                    if down_streak >= 2 {
+                        show_status_page(&win);
+                        showing_status = true;
+                        down_streak = 0;
+                    }
+                }
+                WatchAction::Navigate(p) => {
+                    navigate_console(&win, p);
+                    current_port = p;
+                    showing_status = false;
+                    down_streak = 0;
+                }
+                WatchAction::None => {
+                    if up {
+                        down_streak = 0;
+                    }
+                }
+            }
+            prev_up = up;
+        }
+    });
+}
+
+/// 导航 webview 到控制台 URL（新端口或同端口重载）。
+fn navigate_console(win: &tauri::WebviewWindow, port: u16) {
+    let _ = win.eval(&format!("window.location.href='http://127.0.0.1:{port}/ui';"));
+}
+
+/// 导航到本地状态页：守护进程断开期间如实显示「断开，自动重连」，而非死页。
+fn show_status_page(win: &tauri::WebviewWindow) {
+    const HTML: &str = "<html><body style=\"font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:#8a8f98;background:#161c24\"><div>守护进程断开，恢复后将自动重连…</div></body></html>";
+    let _ = win.eval(&format!(
+        "window.location.href='data:text/html;charset=utf-8,'+encodeURIComponent('{HTML}');"
+    ));
 }
 
 /// 数据目录：镜像 cogmem-core `resolve_home`（COGMEM_HOME 覆盖，否则 ~\.cogmem）。
@@ -342,6 +446,42 @@ mod tests {
         assert!(log2.starts_with("second-launch"), "log2 head: {}", &log2[..20.min(log2.len())]);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn watch_action_follows_port_changes_and_reconnects() {
+        // 端口变化 → 导航新端口
+        assert_eq!(
+            watch_action(57302, true, false, true, Some(62985)),
+            WatchAction::Navigate(62985)
+        );
+        // 存活且同端口 → 不动
+        assert_eq!(
+            watch_action(57302, true, false, true, Some(57302)),
+            WatchAction::None
+        );
+        // down→up 同端口（未上状态页）→ 重载导航
+        assert_eq!(
+            watch_action(57302, false, false, true, Some(57302)),
+            WatchAction::Navigate(57302)
+        );
+        // 状态页期间 → down→up 导航回控制台
+        assert_eq!(
+            watch_action(57302, false, true, true, Some(57302)),
+            WatchAction::Navigate(57302)
+        );
+        // 断连 → 上状态页（去抖在循环侧）
+        assert_eq!(watch_action(57302, true, false, false, None), WatchAction::ShowStatus);
+        // 状态页已显示且仍断连 → 不重复导航
+        assert_eq!(
+            watch_action(57302, false, true, false, None),
+            WatchAction::None
+        );
+        // 断连且端口变化 → 仍断连态（导航留给恢复时）
+        assert_eq!(
+            watch_action(57302, true, false, false, Some(62985)),
+            WatchAction::ShowStatus
+        );
     }
 
     #[test]

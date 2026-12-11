@@ -1,6 +1,6 @@
 //! 知识图谱 REST（P5）：总览节点/边、社区列表、节点详情、
-//! 业务对象词表与跨系统实体消歧读取，以及四个动作触发器
-//! （重算社区聚类 / 同步连接器结构 / 实体抽取回填 / 存量相似扫描）。
+//! 业务对象词表与跨系统实体消歧读取，以及五个动作触发器
+//! （重算社区聚类 / 同步连接器结构 / 实体抽取回填 / 存量相似扫描 / 记忆锚定回填）。
 //!
 //! 图视图口径 = HawDB 投影的 Phase-1 lineage/evolves + crystal + associate，
 //! 唯一定义在 [`cogmem_core::store::graph::GRAPH_EDGE_FAMILIES`]（总览/重算/
@@ -519,6 +519,31 @@ async fn merge_scan_entities(
     }
 }
 
+/// `POST /v1/graph/entities/anchor-memories` — 存量记忆实体锚定回填（admin）：
+/// learning 单元确定性名匹配锚定（零 LLM、幂等）。gate/propose 路径创建的记忆
+/// 已在创建时锚定；本端点覆盖其他路径（distill 晋升/evolves 等）与桥接上线前
+/// 的存量，实体集增长后重跑可补新命中。不动实体图（只增 mentions 边）。
+async fn anchor_memories(
+    State(state): State<AppState>,
+    Json(body): Json<Option<OverviewQuery>>,
+) -> Response {
+    let body = body.unwrap_or(OverviewQuery { workspace_id: None });
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let now = cogmem_core::store::actor::now_rfc3339();
+            let report = entity_extract::backfill_memory_anchors(conn, &ws, &now)?;
+            serde_json::to_value(report).map_err(Into::into)
+        })
+    });
+    match fut.await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
 // ── 动作触发器 ────────────────────────────────────────────────────────
 
 /// `POST /v1/graph/communities/recompute` — 先回填关联边再重算社区聚类 +
@@ -647,5 +672,6 @@ pub fn router() -> Router<AppState> {
         .route("/v1/graph/communities/recompute", post(recompute_communities))
         .route("/v1/graph/entities/backfill", post(backfill_entities))
         .route("/v1/graph/entities/merge-scan", post(merge_scan_entities))
+        .route("/v1/graph/entities/anchor-memories", post(anchor_memories))
         .route("/v1/graph/sync-connectors", post(sync_connectors))
 }

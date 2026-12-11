@@ -1,5 +1,6 @@
 //! 实体辅助检索端到端：GET /v1/search 查询命中实体名 → 锚定单元补召回
-//! （via_entity 归因，词面零重叠也召回）；POST /v1/cognition/context-pack
+//! （via_entity 归因，词面零重叠也召回；文档单元与记忆单元同口径——
+//! 记忆↔文档实体桥接的检索侧）；POST /v1/cognition/context-pack
 //! 查询命中文档实体 → doc_entities（关系 + 锚定单元）；无命中 → 无扩展/不序列化。
 
 use axum::body::Body;
@@ -45,6 +46,14 @@ fn test_env() -> (AppState, std::path::PathBuf) {
         [],
     )
     .unwrap();
+    // 记忆单元（learning/verified_memory）：无 FTS 行（词面零命中口径不变）
+    // + 实体锚定边——实体扩展应同样召回（记忆↔文档实体桥接）
+    conn.execute(
+        "INSERT INTO semantic_units (id, workspace_id, unit_type, gist, delta, content_sha256, origin_uri, lifecycle_state, trust_tier, created_at, updated_at, last_accessed_at)
+         VALUES ('um1', 'default', 'learning', '用户偏好 ACME 的报表格式', '', 'x', 'observe://evt-1', 'active', 'verified_memory', 't', 't', 't')",
+        [],
+    )
+    .unwrap();
     for (id, name, ty) in [("e_acme", "ACME", "组织"), ("e_beta", "Beta", "组织")] {
         conn.execute(
             "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
@@ -62,6 +71,12 @@ fn test_env() -> (AppState, std::path::PathBuf) {
     conn.execute(
         "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
          VALUES ('ce2', 'default', 'e_acme', 'e_beta', 'ontology_anchor', '创立', 0.7, 't')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+         VALUES ('ce3', 'default', 'um1', 'e_acme', 'ontology_anchor', 'mentions', 0.8, 't')",
         [],
     )
     .unwrap();
@@ -96,9 +111,11 @@ async fn search_expands_entity_anchored_units() {
     assert_eq!(r.status(), StatusCode::OK);
     let v = body_json(r).await;
     let hits = v["hits"].as_array().unwrap().clone();
-    assert_eq!(hits.len(), 1, "锚定单元补召回");
+    assert_eq!(hits.len(), 2, "文档单元 + 记忆单元同经实体扩展补召回（桥接）");
     assert_eq!(hits[0]["ref_id"], "u0");
     assert_eq!(hits[0]["via_entity"], "ACME");
+    assert_eq!(hits[1]["ref_id"], "um1");
+    assert_eq!(hits[1]["via_entity"], "ACME");
 
     // 查询不命中实体 → 无扩展（词面也不命中 → 空）
     let uri = format!("/v1/search?q={}", pct("毫不相关查询"));

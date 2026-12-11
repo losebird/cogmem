@@ -871,6 +871,12 @@ fn handle_propose_memory(
          VALUES (?1, ?2, 'learning', ?3, ?4, ?5, 'draft', 'verified_memory', ?6, ?6, ?6)",
         params![id, workspace_id, gist, sha, origin_uri, now],
     )?;
+    // 记忆↔文档实体桥接（与 gate 路径同实现；fail-soft——提案主目标是 draft 落档）
+    if let Err(e) = crate::ontology::entity_extract::anchor_memory_entities(
+        conn, workspace_id, &id, gist, &now,
+    ) {
+        tracing::warn!("memory entity anchoring failed (fail-soft): {e}");
+    }
     outbox.push(ProjectionEvent::SemanticUpsert {
         workspace_id: workspace_id.to_string(),
         id: id.clone(),

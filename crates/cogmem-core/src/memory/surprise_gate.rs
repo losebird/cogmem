@@ -246,6 +246,18 @@ pub fn apply_gate(
     // 点亮图视图（在 supersede 之后：被取代单位已退出存活集，不会留悬边）
     crate::store::graph::link_unit(conn, input.workspace_id, &unit_id, input.now)?;
 
+    // 记忆↔文档实体桥接：确定性名匹配锚定（零 LLM，与回填端点同实现；
+    // fail-soft——锚定失败不影响记忆落档，anchor-memories 回填可补）
+    if let Err(e) = crate::ontology::entity_extract::anchor_memory_entities(
+        conn,
+        &input.workspace_id,
+        &unit_id,
+        &gist,
+        &input.now,
+    ) {
+        tracing::warn!("memory entity anchoring failed (fail-soft): {e}");
+    }
+
     Ok(GateOutcome {
         decision: "learn_semantic",
         reason: format!("Surprise {surprise:.2} ≥ {SURPRISE_LEARN_THRESHOLD}：蒸馏为语义记忆"),
@@ -558,5 +570,34 @@ mod tests {
         let out = apply_gate(&c, &gate_input(&f), &mut outbox).unwrap();
         assert_eq!(out.chain_success_count, 0);
         assert_eq!(out.decision, "learn_semantic"); // 报错本身值得学
+    }
+
+    /// 记忆↔文档实体桥接：learn_semantic 落档时确定性名匹配锚定
+    /// （零 LLM；gist 命中既有实体 → mentions 边）。
+    #[test]
+    fn learn_semantic_anchors_entities_by_name() {
+        let mut c = conn();
+        let mut outbox = Vec::new();
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_juanwu', 'ws', '组织', '卷屋科技', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        let mut f = GateInputFields::new("evt_anchor");
+        f.actual_stored = "卷屋科技 报表创建失败：权限不足 error".into();
+        let out = apply_gate(&c, &gate_input(&f), &mut outbox).unwrap();
+        assert_eq!(out.decision, "learn_semantic");
+        let unit_id = out.semantic_unit_id.expect("应学成语义记忆");
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges
+                 WHERE edge_family = 'ontology_anchor' AND edge_kind = 'mentions'
+                   AND from_id = ?1 AND to_id = 'ent_juanwu'",
+                params![unit_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "gist 名命中 → mentions 桥接边");
     }
 }

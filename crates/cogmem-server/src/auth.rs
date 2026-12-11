@@ -75,12 +75,14 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         return Some(Scope::Admin);
     }
     // 知识图谱（P5）：读路径 read_only 档；重算社区聚类/实体抽取回填/存量相似
-    // 扫描为治理动作仅 admin（回填触发 LLM + 写库；相似扫描写审阅队列）；
-    // 同步连接器结构为只读聚合（同 context-pack 先例，POST + read_only）
+    // 扫描/记忆锚定回填为治理动作仅 admin（回填触发 LLM + 写库；相似扫描写审阅
+    // 队列；记忆锚定写 mentions 边）；同步连接器结构为只读聚合（同
+    // context-pack 先例，POST + read_only）
     if path.starts_with("/v1/graph/") {
         if path == "/v1/graph/communities/recompute"
             || path == "/v1/graph/entities/backfill"
             || path == "/v1/graph/entities/merge-scan"
+            || path == "/v1/graph/entities/anchor-memories"
         {
             return Some(Scope::Admin);
         }
@@ -381,6 +383,10 @@ mod tests {
         );
         assert_eq!(
             min_scope_for(&Method::POST, "/v1/graph/entities/merge-scan"),
+            Some(Scope::Admin)
+        );
+        assert_eq!(
+            min_scope_for(&Method::POST, "/v1/graph/entities/anchor-memories"),
             Some(Scope::Admin)
         );
         // P7 对话助手：只读检索聚合，read_only 档

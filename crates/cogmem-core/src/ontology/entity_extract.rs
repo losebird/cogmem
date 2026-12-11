@@ -597,6 +597,95 @@ pub fn anchored_units(
     Ok(out)
 }
 
+/// 记忆↔文档实体桥接：对记忆文本做确定性名匹配（[`match_entities`]，零 LLM），
+/// 为命中实体写 mentions 边（unit↔entity；幂等：已存在对跳过）。返回新建边数。
+/// 记忆创建路径（surprise gate / propose）与回填端点共用同一实现——两点不漂移。
+/// 边置信度与文档 mentions 同档（[`ANCHOR_CONFIDENCE`]：名包含是直接证据）。
+pub fn anchor_memory_entities(
+    conn: &Connection,
+    workspace_id: &str,
+    unit_id: &str,
+    text: &str,
+    now: &str,
+) -> Result<usize> {
+    let matches = match_entities(conn, workspace_id, text)?;
+    let mut created = 0usize;
+    for m in matches {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM cognitive_edges
+             WHERE workspace_id = ?1 AND edge_family = 'ontology_anchor'
+               AND edge_kind = 'mentions' AND from_id = ?2 AND to_id = ?3",
+            params![workspace_id, unit_id, m.id],
+            |r| r.get(0),
+        )?;
+        if exists > 0 {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO cognitive_edges
+             (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'ontology_anchor', 'mentions', ?5, ?6, ?7)",
+            params![
+                format!("ce_{}", ulid::Ulid::new()),
+                workspace_id,
+                unit_id,
+                m.id,
+                ANCHOR_CONFIDENCE,
+                format!("记忆名匹配锚定（实体「{}」）", m.name),
+                now,
+            ],
+        )?;
+        created += 1;
+    }
+    Ok(created)
+}
+
+/// 存量记忆实体锚定回填报告。
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryAnchorReport {
+    /// 扫描的 learning 单元数（active/draft 未静音）。
+    pub units_scanned: usize,
+    /// 本次新建 ≥1 条锚定边的单元数。
+    pub units_anchored: usize,
+    /// 新建 mentions 边数。
+    pub edges_created: usize,
+}
+
+/// 存量记忆锚定回填（确定性、幂等、零 LLM）：扫描全部 learning 单元逐一名
+/// 匹配锚定（[`anchor_memory_entities`] 按对幂等）。覆盖非 gate/propose 路径
+/// 创建的记忆（distill 晋升 / evolves 等）与桥接上线前的存量；实体集增长后
+/// 重跑可补新命中。不动实体图（只增 mentions 边）。
+pub fn backfill_memory_anchors(
+    conn: &Connection,
+    workspace_id: &str,
+    now: &str,
+) -> Result<MemoryAnchorReport> {
+    let mut stmt = conn.prepare(
+        "SELECT id, gist FROM semantic_units
+         WHERE workspace_id = ?1 AND unit_type = 'learning'
+           AND lifecycle_state IN ('active','draft') AND muted = 0
+         ORDER BY id",
+    )?;
+    let units: Vec<(String, String)> = stmt
+        .query_map(params![workspace_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|r| r.ok())
+        .collect();
+    let mut units_anchored = 0usize;
+    let mut edges_created = 0usize;
+    for (uid, gist) in &units {
+        let n = anchor_memory_entities(conn, workspace_id, uid, gist, now)?;
+        if n > 0 {
+            units_anchored += 1;
+            edges_created += n;
+        }
+    }
+    Ok(MemoryAnchorReport {
+        units_scanned: units.len(),
+        units_anchored,
+        edges_created,
+    })
+}
+
 /// 枚举全部已落档文档的文件名（origin `ingest://{filename}#…` 去重；Rust 侧
 /// 解析规避 `_` LIKE 通配误配，口径与抽取/锚定扫描一致：active/draft 未静音）。
 /// 供实体抽取回填（graph 管理端点）：实体特性上线前落档的文档没有实体，
@@ -1071,5 +1160,77 @@ mod tests {
             c.query_row("SELECT COUNT(*) FROM world_proposals", [], |r| r.get(0))
                 .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn anchor_memory_entities_matches_and_is_idempotent() {
+        let c = conn();
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_juanwu', 'ws', '组织', '卷屋科技', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        let n = anchor_memory_entities(&c, "ws", "su_mem1", "用户偏好 卷屋科技 的报表格式", "t")
+            .unwrap();
+        assert_eq!(n, 1, "名匹配命中 → mentions 边");
+        let (kind, conf, reason): (String, f64, String) = c
+            .query_row(
+                "SELECT edge_kind, confidence, reason FROM cognitive_edges WHERE from_id='su_mem1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "mentions");
+        assert_eq!(conf, ANCHOR_CONFIDENCE, "与文档 mentions 同档");
+        assert!(reason.contains("卷屋科技"), "{reason}");
+        // 幂等：同单元重跑零新增
+        assert_eq!(
+            anchor_memory_entities(&c, "ws", "su_mem1", "用户偏好 卷屋科技 的报表格式", "t")
+                .unwrap(),
+            0
+        );
+        // 无命中：不建边
+        assert_eq!(
+            anchor_memory_entities(&c, "ws", "su_mem2", "毫不相关的话题", "t").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn backfill_memory_anchors_scans_learning_units_only() {
+        let c = conn();
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_juanwu', 'ws', '组织', '卷屋科技', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        for (id, utype, gist) in [
+            ("su_m1", "learning", "卷屋科技 的格式偏好"),
+            ("su_m2", "learning", "毫不相关"),
+            ("su_d1", "context", "卷屋科技 出现在文档"), // 文档单元：backfill 不扫（文档路径自管）
+        ] {
+            c.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'ws', ?2, ?3, 'x', 't', 'active', 't', 't', 't')",
+                params![id, utype, gist],
+            )
+            .unwrap();
+        }
+        let rep = backfill_memory_anchors(&c, "ws", "t").unwrap();
+        assert_eq!(rep.units_scanned, 2, "仅 learning 单元");
+        assert_eq!(rep.units_anchored, 1, "{rep:?}");
+        assert_eq!(rep.edges_created, 1, "{rep:?}");
+        let ctx_edges: i64 = c
+            .query_row("SELECT COUNT(*) FROM cognitive_edges WHERE from_id='su_d1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ctx_edges, 0, "文档单元不被回填触碰");
+        // 幂等重跑
+        let rep2 = backfill_memory_anchors(&c, "ws", "t").unwrap();
+        assert_eq!(rep2.units_scanned, 2);
+        assert_eq!(rep2.units_anchored, 0);
+        assert_eq!(rep2.edges_created, 0);
     }
 }

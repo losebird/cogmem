@@ -649,3 +649,91 @@ async fn graph_merge_scan_queues_existing_duplicates() {
 
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+/// 记忆锚定回填：learning 单元名匹配 → mentions 边（不动实体图）；
+/// 幂等重跑；权限降级（read_only → 403）。
+#[tokio::test]
+async fn graph_anchor_memories_backfills_learning_units() {
+    let env = test_env();
+    // 夹具：实体 + 记忆单元（learning，名命中）+ 文档单元（context，不扫）
+    {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_juanwu', 'default', '组织', '卷屋科技', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        for (id, utype, gist) in [
+            ("su_m1", "learning", "卷屋科技 的报表格式偏好"),
+            ("su_d1", "context", "卷屋科技 出现在文档里"),
+        ] {
+            conn.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+                  lifecycle_state, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'default', ?2, ?3, 'x', 't', 'active', 't', 't', 't')",
+                rusqlite::params![id, utype, gist],
+            )
+            .unwrap();
+        }
+    }
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token();
+
+    // read_only 令牌 → 403（治理动作仅 admin）
+    let r = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/graph/entities/anchor-memories",
+            Some(env.state.tokens.read_only_token()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // anchor-memories → 1 记忆单元锚定，文档单元不扫
+    let r = app
+        .clone()
+        .oneshot(post_json("/v1/graph/entities/anchor-memories", Some(admin)))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["units_scanned"], 1, "{v}");
+    assert_eq!(v["units_anchored"], 1, "{v}");
+    assert_eq!(v["edges_created"], 1, "{v}");
+
+    // 图谱可见：mentions 边 su_m1 → ent_juanwu（记忆↔文档实体桥接）
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/overview", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let edges = v["edges"].as_array().unwrap();
+    assert!(
+        edges.iter().any(|e| e["family"] == "ontology_anchor"
+            && e["kind"] == "mentions"
+            && e["source"] == "su_m1"
+            && e["target"] == "ent_juanwu"),
+        "记忆 mentions 边应入总览：{v}"
+    );
+    assert!(
+        !edges.iter().any(|e| e["source"] == "su_d1"),
+        "文档单元不被回填触碰"
+    );
+
+    // 幂等重跑
+    let r = app
+        .clone()
+        .oneshot(post_json("/v1/graph/entities/anchor-memories", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["units_scanned"], 1, "{v}");
+    assert_eq!(v["units_anchored"], 0, "{v}");
+    assert_eq!(v["edges_created"], 0, "{v}");
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}

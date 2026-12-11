@@ -378,3 +378,19 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
 - **测试**：crate +6 单测（wrapper_health 真/假、base_url_port、write_config 回环、缺 venv 清晰报错、chunked/content-length 解析）；server parser_service + watchdog 块断言（health 恒含 watchdog；测试 harness 不 spawn → enabled=false 如实）；CLI 4/4（委托后编译 + 既有探测测试）。cargo core 221、server 134、cli+crate 10 全绿。
 - **活体验证**（真实 daemon + 真实解析链）：杀 wrapper pid 19556 → t+10s wrapper_up=True（attempts=1）、t+12.5s last_ok=True；docling-serve 未被重复拉起（跳过逻辑生效）；watchdog enabled=true/interval=30 如实。
 - **边界（如实记录）**：探活周期 30s + 去抖 → 断连检测延迟 ≤30s（+ 重拉耗时）；连续 3 次失败暂停尝试（配置类问题需人修，铁律 8 不刷日志）；看门狗态内存（daemon 重启清零——态是观测不是真相源，真相 = 服务实际健康）；看门狗场景 venv/脚本解析仅 env/默认（--venv/--scripts 覆盖是 CLI 入参）。
+
+---
+
+## 小可见性拼盘（doc_entities 统计 + 检索归因徽标 + 断连横幅，2026-12-11 用户拍板）
+
+- **动机**：收自己波留的线头与小胜利：检索波发了 `via_entity` 字段但控制台没展示；调色板实体组/本体层对 agent 与 UI 的文档实体可见性缺失；浏览器侧 daemon 重启/换端口后无如实状态。用户拍板拼盘波。
+- **机制**：
+  - **core inspect 默认检视增 `doc_entities` 块**：anchored_entities/mentions/relations 计数 + 锚定度 top5（id/name/type/degree）——MCP onto_inspect 与调色板同源可见。
+  - **调色板实体组修正（潜在死代码）**：旧代码对 inspect 的**计数字段** `.filter` 必抛错被 catch 吞——实体组自创建从未渲染；改用 `doc_entities.top`（锚定度 top5 按查询过滤）。policies 组同因死代码移除（策略浏览由红线页覆盖，如实记录）。
+  - **检索归因徽标**：/v1/search hits 的 `via_entity` 在调色板行尾显「实体辅助 · X」chip（PaletteItem + badge 字段）。
+  - **实体 tab 关系计数**：/v1/graph/entities 每实体增 `relation_count`（入+出口径），GraphView 实体表增列。
+  - **浏览器断连可见**：健康轮询一次性 → 5s 周期（TopBar 指示器活体）；连续 2 次失败显断连横幅（daemon 重启/端口变化如实可见、恢复自隐）；设置面板自动弹出加 wasOk 门（失败持续期间不反复弹）。
+- **测试**：core +1 单测（doc_entities 块计数/top 排序）；graph_api 实体测试 + relation_count 断言（1/2/1 入出口径）；ui-kit tsc + i18n（741 键）+ vite build 全绿。cargo core 222、server 134 全绿。
+- **活体验证**（真实 daemon REST）：inspect doc_entities = {anchored_entities: 68, mentions: 318, relations: 32, top: CLAUDE.md 38 / Anthropic 35 / MCP 27…}，与图谱实况一致。
+- **运维发现（如实记录）**：**MCP 进程（--mcp）以进程内 Engine 跑启动时的二进制**——代码冻结于进程启动时刻（本次 = 11:26 旧二进制，故 MCP 侧 onto_inspect 暂不见 doc_entities）。刷新 MCP 侧代码需重启 MCP 进程（客户端重开会重拉）。daemon REST 面不受影响。
+- **边界（如实记录）**：doc_entities.top 仅 top5（调色板提示用非全量）；relation_count 对旧 daemon 缺省 undefined → UI 显 0；断连横幅去抖 2 次（~10s）；调色板 policies 组移除后策略检索入口仅红线页。

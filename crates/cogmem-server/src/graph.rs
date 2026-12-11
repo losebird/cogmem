@@ -96,21 +96,30 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
         let nodes = nodes?;
         let truncated = (nodes.len() as i64) >= limit;
 
-        // 知识图谱实体层：被 ontology_anchor 边指向的 canonical_entities 作为
-        // 节点（unit_type="entity"、label=canonical_name）。实体端点不在 unit
-        // 节点集，单独查询合并（degree=锚定边数；community=-1 暂不聚类）。
+        // 知识图谱实体层：有任一 ontology_anchor 边的 canonical_entities 作为
+        // 节点（unit_type="entity"、label=canonical_name）——active 单元的
+        // mentions 入边，或任意方向的关系边（关系边两端都是实体，见下条查询
+        // 的同口径保证）。实体端点不在 unit 节点集，单独查询合并
+        // （degree=触及该实体的锚定边数、入+出；community=-1 暂不聚类）。
         let mut all_nodes = nodes;
         let mut ens = conn.prepare(
             "SELECT c.id, c.canonical_name,
                     (SELECT COUNT(*) FROM cognitive_edges e
                       WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
-                        AND e.to_id = c.id)
+                        AND (e.to_id = c.id OR e.from_id = c.id))
              FROM canonical_entities c
              WHERE c.workspace_id = ?1
-               AND EXISTS (
-                 SELECT 1 FROM cognitive_edges e JOIN semantic_units u ON u.id = e.from_id
-                  WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
-                    AND e.to_id = c.id AND u.lifecycle_state IN ('active','draft') AND u.muted = 0)
+               AND (
+                 EXISTS (
+                   SELECT 1 FROM cognitive_edges e JOIN semantic_units u ON u.id = e.from_id
+                    WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
+                      AND e.edge_kind = 'mentions' AND e.to_id = c.id
+                      AND u.lifecycle_state IN ('active','draft') AND u.muted = 0)
+                 OR EXISTS (
+                   SELECT 1 FROM cognitive_edges e
+                    WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
+                      AND e.edge_kind <> 'mentions'
+                      AND (e.to_id = c.id OR e.from_id = c.id)))
              ORDER BY c.canonical_name LIMIT 500",
         )?;
         for row in ens.query_map(params![ws], |r| {
@@ -174,9 +183,9 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
         }
 
         // 实体↔entity 关系边（ontology_anchor、kind≠mentions）：两端都是
-        // canonical_entities，query 1/2 的 unit JOIN 接不住，单独查询合并；
-        // 仅当两端都有 active 单元锚定边（即都在本视图节点集内）才输出，
-        // 防悬空边（实体无 mentions 边时不是节点）。
+        // canonical_entities，query 1/2 的 unit JOIN 接不住，单独查询合并。
+        // 无需防悬空过滤：节点查询口径保证「有任一关系边的实体必在节点集」，
+        // 关系边两端天然都在图内。
         let mut res = conn.prepare(
             "SELECT e.from_id, e.to_id, e.edge_family, e.edge_kind, e.confidence
              FROM cognitive_edges e
@@ -184,16 +193,6 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
              JOIN canonical_entities b ON b.id = e.to_id AND b.workspace_id = e.workspace_id
              WHERE e.workspace_id = ?1 AND e.edge_family = 'ontology_anchor'
                AND e.edge_kind <> 'mentions'
-               AND EXISTS (
-                 SELECT 1 FROM cognitive_edges m JOIN semantic_units u ON u.id = m.from_id
-                  WHERE m.workspace_id = e.workspace_id AND m.edge_family = 'ontology_anchor'
-                    AND m.edge_kind = 'mentions' AND m.to_id = a.id
-                    AND u.lifecycle_state IN ('active','draft') AND u.muted = 0)
-               AND EXISTS (
-                 SELECT 1 FROM cognitive_edges m JOIN semantic_units u ON u.id = m.from_id
-                  WHERE m.workspace_id = e.workspace_id AND m.edge_family = 'ontology_anchor'
-                    AND m.edge_kind = 'mentions' AND m.to_id = b.id
-                    AND u.lifecycle_state IN ('active','draft') AND u.muted = 0)
              ORDER BY e.id",
         )?;
         for row in res.query_map(params![ws], |r| {

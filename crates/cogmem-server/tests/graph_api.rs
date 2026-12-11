@@ -445,6 +445,19 @@ async fn graph_entity_nodes_and_anchor_edges() {
             [],
         )
         .unwrap();
+        // 仅关系边实体（无 mentions 边）：新口径下仍入节点集、关系边不被悬空过滤
+        conn.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_lone', 'default', '产品', '孤实体产品', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+             VALUES ('ce_r2', 'default', 'ent_juanwu', 'ent_lone', 'ontology_anchor', '所属', 0.7, 't')",
+            [],
+        )
+        .unwrap();
     }
 
     let app = router(env.state.clone());
@@ -478,6 +491,17 @@ async fn graph_entity_nodes_and_anchor_edges() {
         .expect("关系边应入总览");
     assert_eq!(rel["source"], "ent_wupeijing");
     assert_eq!(rel["target"], "ent_juanwu");
+    // 仅关系边实体（无 mentions 边）按新口径入节点集，其关系边不被过滤
+    let lone = nodes
+        .iter()
+        .find(|n| n["id"] == "ent_lone")
+        .expect("仅关系边实体应入总览");
+    assert_eq!(lone["unit_type"], "entity");
+    assert!(
+        edges.iter().any(|e| e["family"] == "ontology_anchor" && e["kind"] == "所属"
+            && e["source"] == "ent_juanwu" && e["target"] == "ent_lone"),
+        "关系边两端都在节点集内"
+    );
 
     // 实体节点详情：入边锚定指向相连文档单元；出边 = 关系边（对端实体）
     let r = app

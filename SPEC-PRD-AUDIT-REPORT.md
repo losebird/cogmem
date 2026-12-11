@@ -459,3 +459,42 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   提案 confidence 0.6 < 0.85 → 不进「一键批准全部低风险」（不可逆合并须逐条核对，
   已验证为预期治理属性）；agent 手供 payload 可能缺双侧名 → 退回通用呈现；
   MCP 进程代码冻结依旧（本波 UI+注释，MCP 面无感）。
+
+---
+
+## 文档实体相似合并提案（锚定时相似提案 + 批准边重锚定，2026-12-11 用户拍板）
+
+实体层闭环补全：审查 UI（前波）就绪但真实库队列为空——entity_merge 提案此前
+仅 connector 注册路径（register_instance）触发，文档抽取实体只有精确名去重。
+
+- **动机**：真实库实测 3 组近似名实体并存（「Agent编排」~「Agent编排器」~
+  「Agent编排能力」0.923/0.857；标题变体 0.923）——LLM 抽取变体静默堆积重复
+  实体，批审中心无内容可审。用户拍板把 resolver 相似提案机制挂进文档锚定路径。
+- **机制**：
+  - **锚定时相似提案**：`anchor_document_entities` 新建实体前做名称相似扫描
+    （bigram_dice ≥ NAME_MERGE_PROPOSAL_THRESHOLD=0.85，复用 resolver pub 助手
+    ——两点不漂移；归一化含企业后缀剥离，与 connector 路径同口径）→ entity_merge
+    提案入待审队列（**不自动合并**，实体照常锚定；confidence 0.6 < 0.85 → 不被
+    「一键低风险批准」扫走）。payload 自包含双侧名 + candidate.entity_id（文档
+    实体无 xref）+ similarity/basis——审查 UI 零改动直接渲染。幂等：实体创建受
+    归一化名去重表守卫 → backfill/重锚不重复入队。AnchorReport 增 merge_proposals。
+  - **批准两路定位**：`approve_entity_merge` candidate.entity_id（文档实体提案）
+    优先，否则 xref system_id+external_pk（connector 路径原语义不变）；**删除候选
+    前将其 ontology_anchor 边重锚定到既有实体 + 同键边去重（保留 id 较小者）**
+    ——文档实体合并不再产生悬空边（此前 connector 路径候选无边掩盖了该缺口）；
+    result 增 edges_reanchored/dupes_removed。
+- **测试**：core +3（相似名提案 + 幂等不重复入队 / 不相似不提案 / entity_id 路
+  批准：边重锚定 + 去重 + 候选删除 + 无悬空边 + 别名并集）。core 202+24、
+  server 22 目标全绿。
+- **活体验证**（隔离实例 + mock LLM + 真 Ollama embeddings 全真实路径，证据
+  .verify-evidence/2026-12-11-doc-entity-merge-proposals.md）：ingest doc1 →
+  实体 2；ingest doc2（"Claude Codes"）→ 锚定自动提案（similarity 0.9474 =
+  18/19 与手算一致）→ batch approve → 候选删除、别名并集、mentions 重锚定
+  （双文档单元 → Claude Code）、悬空边 0。真实 daemon 重启（22532:55225）。
+- **真实库现状（只读扫描，如实记录）**：78 实体中 3 组近似名 ≥0.85（见上）——
+  均为存量重复（机制上线前创建），锚定挂钩不追溯；一次性扫描入队（写队列不动
+  图，批准才动图）留用户拍板。
+- **边界（如实记录）**：相似扫描范围 = 锚定 pass 起点既有实体 canonical_name
+  （别名不参与，与 resolver 同口径）；同批内两个相似名互不提案（扫描表为 pass
+  起点快照）；扫描为全表扫（百级规模无虞，与 match_entities 索引欠账同观察线）；
+  存量重复不追溯提案。

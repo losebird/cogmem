@@ -498,3 +498,38 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   （别名不参与，与 resolver 同口径）；同批内两个相似名互不提案（扫描表为 pass
   起点快照）；扫描为全表扫（百级规模无虞，与 match_entities 索引欠账同观察线）；
   存量重复不追溯提案。
+
+---
+
+## 存量重复追溯提案（merge-scan 全库相似扫描，2026-12-12 用户拍板）
+
+实体层闭环收尾：锚定时相似提案（前波）只管新建实体，存量重复不追溯——真实库
+实测 3 组近似名并存（只读扫描发现）。用户拍板一次性扫描入队。
+
+- **动机**：真实库 78 实体中 3 组近似名 ≥0.85（「Agent编排」~「Agent编排器」~
+  「Agent编排能力」；标题变体含/无「的」与空格）——机制上线前的存量重复静默
+  堆积，审查 UI（前波）就绪但队列无真实内容。
+- **机制**：
+  - **core**：`entity_resolver::propose_similar_entity_merges`——全库实体规范名
+    两两相似扫描（normalize_name + bigram_dice ≥ 0.85，与锚定/注册路径同助手
+    同口径），无 pending 提案覆盖的对入队 entity_merge（payload 同形——审查 UI
+    零改动渲染）。**幸存规则（确定性）**：锚定边（ontology_anchor 入+出）多者
+    幸存，平手 id 小者（先创建）。**不动图**：只写审阅队列，批准才改图。
+    重跑幂等（pending 覆盖的对跳过，skipped_pending 如实计数）。
+  - **server**：`POST /v1/graph/entities/merge-scan`（admin——写审阅队列属治理
+    动作，auth 档显式入 admin 名单 + 断言）。
+  - **ui**：图谱动作栏「相似合并扫描」按钮（recompute/sync 同构先例），完成
+    提示含入队/跳过计数与「到批审中心审查」指引。
+- **测试**：core +3（度高幸存+幂等 / 平手 id 小者 / 不相似不入队）；graph_api
+  +1（扫描入队 / payload 同形 / 不动图 / 幂等 / read_only 403）；auth +1 断言。
+  core 205+24、server 22 目标全绿；ui-kit tsc + i18n（753 键）+ build。
+- **活体验证**（真实库首跑，证据 .verify-evidence/2026-12-12-retro-merge-scan.md）：
+  merge-scan → `{scanned:78, proposed:3, pairs:3, skipped:0}` 与只读扫描预测
+  一致；3 条提案入队（「Agent编排」枢纽双幸存——度高规则如实生效；标题变体
+  平手 id 小者幸存）；重扫 `{proposed:0, skipped:3}` 幂等；扫描不动图确认；
+  /ui 新资源（index-BXYvXFGh.js）。审查入口：批审中心 → 提案队列。
+- **边界（如实记录）**：两两扫描 O(n²)（百级无虞，千级与 match_entities 索引
+  欠账同观察线）；单字符规范名可互配（dice=1.0 入队——审查者自决，未设长度
+  门槛）；标题变体对的幸存方按度/ id 规则可能与「更可读名」直觉相左（候选名
+  经别名并集保留，不丢失）；扫描为手动触发（无周期自动扫——治理动作有意
+  人控，同 backfill 先例）。

@@ -392,7 +392,7 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   - **浏览器断连可见**：健康轮询一次性 → 5s 周期（TopBar 指示器活体）；连续 2 次失败显断连横幅（daemon 重启/端口变化如实可见、恢复自隐）；设置面板自动弹出加 wasOk 门（失败持续期间不反复弹）。
 - **测试**：core +1 单测（doc_entities 块计数/top 排序）；graph_api 实体测试 + relation_count 断言（1/2/1 入出口径）；ui-kit tsc + i18n（741 键）+ vite build 全绿。cargo core 222、server 134 全绿。
 - **活体验证**（真实 daemon REST）：inspect doc_entities = {anchored_entities: 68, mentions: 318, relations: 32, top: CLAUDE.md 38 / Anthropic 35 / MCP 27…}，与图谱实况一致。
-- **运维发现（如实记录）**：**MCP 进程（--mcp）以进程内 Engine 跑启动时的二进制**——代码冻结于进程启动时刻（本次 = 11:26 旧二进制，故 MCP 侧 onto_inspect 暂不见 doc_entities）。**刷新机制（2026-12-12 实证纠偏，旧记录「客户端重开会重拉」有误）**：MCP 的父进程是 **Claude Code 会话进程（claude.exe）**而非桌面客户端——重开桌面客户端不影响 MCP；MCP 侧刷新 = 重开会话（新 claude.exe 启动时以当前二进制重拉 MCP，下一会话自然生效；勿杀存活 MCP 进程——它是会话工具服务）。daemon REST 面不受影响。新二进制 --mcp 面已隔离 home stdio 直驱自证：initialize / 11 工具 / onto_inspect 含 doc_entities 块 / stdin EOF 干净退出。
+- **运维发现（如实记录）**：**MCP 进程（--mcp）以进程内 Engine 跑启动时的二进制**——代码冻结于进程启动时刻（本次 = 11:26 旧二进制，故 MCP 侧 onto_inspect 暂不见 doc_entities）。**刷新机制（2026-12-12 实证纠偏，旧记录「客户端重开会重拉」有误）**：MCP 的父进程是 **Claude Code 会话进程（claude.exe）**而非桌面客户端——重开桌面客户端不影响 MCP；MCP 侧刷新 = 重开会话（新 claude.exe 启动时以当前二进制重拉 MCP，下一会话自然生效；勿杀存活 MCP 进程——它是会话工具服务）。daemon REST 面不受影响。新二进制 --mcp 面已隔离 home stdio 直驱自证：initialize / 11 工具 / onto_inspect 含 doc_entities 块 / stdin EOF 干净退出；**并无头嵌套会话端到端实证**（claude --print 新会话 → 全局配置重拉 MCP → onto_inspect 返回含 doc_entities、mentions=319 与真实库一致；嵌套会话与其 MCP 子进程均干净退出，零残留）。MCP 配置源 = 用户级 ~/.claude.json mcpServers.cogmem（stdio，指向 target/release/cogmem.exe --mcp）。
 - **边界（如实记录）**：doc_entities.top 仅 top5（调色板提示用非全量）；relation_count 对旧 daemon 缺省 undefined → UI 显 0；断连横幅去抖 2 次（~10s）；调色板 policies 组移除后策略检索入口仅红线页。
 
 ---

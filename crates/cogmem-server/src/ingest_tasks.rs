@@ -5,9 +5,12 @@
 //! `GET /v1/ingest/tasks/{id}` 取进度/结果。本注册表只承载**内存态**任务
 //! （进度 + 最终结果）；最终落库仍经写者 Actor（铁律不变）。
 //!
-//! v1 边界（如实记录）：内存态，daemon 重启即丢——在途任务不可恢复、需用户
-//! 重导；断点续跑 / 持久任务表 / 重启存活延到 v2。终态任务按 TTL 驱逐，
-//! 防注册表无界增长（驱逐只在 create 时发生，轮询热路径不加锁清理）。
+//! 持久化（断点续跑，2026-12-11 v2）：任务行 + 逐页转录文本 + 源文档 base64
+//! 经写者 Actor 落 `vision_tasks`/`vision_pages`（迁移 011）。daemon 重启后
+//! 轮询 miss 时**懒续跑**：读持久行（transcribing 且无活 runner → 重渲染页图
+//! → 已有转录文本的页跳过 VLM → 续跑剩余页）；终态行（done/failed）重启后
+//! 轮询仍可读（result/error 存活）。终态时清 source_b64/vision_pages（续跑
+//! 窗口结束）。内存注册表仍是活 runner 态真相源；TTL 驱逐照旧（只驱逐内存）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -128,10 +131,194 @@ impl TaskRegistry {
         self.lock().get(id).cloned()
     }
 
+    /// 续跑挂载：持久行 transcribing 且无活 runner 时插入内存条目（返回 true
+    /// = 本进程接手续跑）；已存在（活 runner 在跑/并发轮询已挂载）→ false。
+    pub fn attach_resume(&self, id: &str, ws: &str, filename: &str, pages_total: u32, pages_done: u32) -> bool {
+        let mut map = self.lock();
+        if map.contains_key(id) {
+            return false;
+        }
+        map.insert(
+            id.to_string(),
+            IngestTask {
+                id: id.to_string(),
+                workspace_id: ws.to_string(),
+                filename: filename.to_string(),
+                status: TaskStatus::Transcribing,
+                pages_total,
+                pages_done,
+                result: None,
+                error: None,
+                terminal_at: None,
+            },
+        );
+        true
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, IngestTask>> {
         // 中毒恢复：任务态非真相源（落库经写者 Actor），毒锁不应令轮询/摄取瘫痪
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+// ── 持久化面（vision_tasks / vision_pages，迁移 011；经写者 Actor 调用） ────
+
+/// 轮询读取的任务行（含源文档与 DocMeta 快照——续跑重渲染用）。
+#[derive(Debug, Clone)]
+pub struct DbTask {
+    pub id: String,
+    pub workspace_id: String,
+    pub filename: String,
+    pub status: TaskStatus,
+    pub pages_total: u32,
+    pub pages_done: u32,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+    pub meta_json: Option<String>,
+    pub source_b64: Option<String>,
+}
+
+fn status_str(s: TaskStatus) -> &'static str {
+    match s {
+        TaskStatus::Transcribing => "transcribing",
+        TaskStatus::Done => "done",
+        TaskStatus::Failed => "failed",
+    }
+}
+
+fn status_parse(s: &str) -> cogmem_core::error::Result<TaskStatus> {
+    Ok(match s {
+        "transcribing" => TaskStatus::Transcribing,
+        "done" => TaskStatus::Done,
+        "failed" => TaskStatus::Failed,
+        other => {
+            return Err(cogmem_core::error::CogMemError::Invalid(format!(
+                "unknown vision task status: {other}"
+            )))
+        }
+    })
+}
+
+/// 建任务行（status=transcribing；源文档 base64 + DocMeta 快照入行）。
+pub fn db_create(
+    conn: &rusqlite::Connection,
+    id: &str,
+    ws: &str,
+    filename: &str,
+    pages_total: i64,
+    meta_json: &str,
+    source_b64: &str,
+    now: &str,
+) -> cogmem_core::error::Result<()> {
+    conn.execute(
+        "INSERT INTO vision_tasks
+         (id, workspace_id, filename, status, pages_total, pages_done, meta_json, source_b64, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'transcribing', ?4, 0, ?5, ?6, ?7, ?7)",
+        rusqlite::params![id, ws, filename, pages_total, meta_json, source_b64, now],
+    )?;
+    Ok(())
+}
+
+/// 一页转录完成：写文本 + 推进进度（同一写面，续跑跳过依据）。
+pub fn db_page(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    page_index: i64,
+    text: &str,
+    now: &str,
+) -> cogmem_core::error::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO vision_pages (task_id, page_index, text) VALUES (?1, ?2, ?3)",
+        rusqlite::params![task_id, page_index, text],
+    )?;
+    conn.execute(
+        "UPDATE vision_tasks SET pages_done = ?2, updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![task_id, page_index + 1, now],
+    )?;
+    Ok(())
+}
+
+/// 终态：写状态/结果/原因，清 source_b64 与逐页文本（续跑窗口结束）；
+/// 任务行保留供轮询历史（重启后终态仍可读）。
+pub fn db_finish(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    status: TaskStatus,
+    result: Option<&Value>,
+    error: Option<&str>,
+    now: &str,
+) -> cogmem_core::error::Result<()> {
+    let result_json = result.map(serde_json::to_string).transpose()?;
+    conn.execute(
+        "UPDATE vision_tasks
+         SET status = ?2, result_json = ?3, error = ?4, source_b64 = NULL, updated_at = ?5
+         WHERE id = ?1",
+        rusqlite::params![task_id, status_str(status), result_json, error, now],
+    )?;
+    conn.execute(
+        "DELETE FROM vision_pages WHERE task_id = ?1",
+        rusqlite::params![task_id],
+    )?;
+    Ok(())
+}
+
+/// 读任务行（不存在 → None）。
+pub fn db_load(conn: &rusqlite::Connection, task_id: &str) -> cogmem_core::error::Result<Option<DbTask>> {
+    let sql = "SELECT id, workspace_id, filename, status, pages_total, pages_done,
+                      result_json, error, meta_json, source_b64
+               FROM vision_tasks WHERE id = ?1";
+    let row = match conn.query_row(sql, rusqlite::params![task_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+        ))
+    }) {
+        Ok(t) => t,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let (id, ws, filename, s, pt, pd, result_json, error, meta_json, source_b64) = row;
+    let result = match result_json {
+        Some(rj) => serde_json::from_str::<Value>(&rj).ok(),
+        None => None,
+    };
+    Ok(Some(DbTask {
+        id,
+        workspace_id: ws,
+        filename,
+        status: status_parse(&s)?,
+        pages_total: pt as u32,
+        pages_done: pd as u32,
+        result,
+        error,
+        meta_json,
+        source_b64,
+    }))
+}
+
+/// 已持久化的逐页转录（page_index 升序）——续跑跳过 VLM 的依据。
+pub fn db_done_pages(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+) -> cogmem_core::error::Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT page_index, text FROM vision_pages WHERE task_id = ?1 ORDER BY page_index",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(rusqlite::params![task_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -169,6 +356,52 @@ mod tests {
     fn unknown_id_is_none() {
         let r = TaskRegistry::new();
         assert!(r.get("nope").is_none());
+    }
+
+    fn vconn() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(cogmem_core::store::db::MIGRATIONS).unwrap();
+        c.execute_batch(cogmem_core::store::db::MIGRATIONS_VISION).unwrap();
+        c
+    }
+
+    #[test]
+    fn db_task_lifecycle_and_purge() {
+        let c = vconn();
+        db_create(&c, "t1", "ws", "a.pdf", 2, "{\"origin\":null}", "src", "t").unwrap();
+        let row = db_load(&c, "t1").unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Transcribing);
+        assert_eq!(row.pages_total, 2);
+        assert_eq!(row.source_b64.as_deref(), Some("src"));
+
+        db_page(&c, "t1", 0, "PAGE1", "t").unwrap();
+        assert_eq!(db_done_pages(&c, "t1").unwrap(), vec![(0, "PAGE1".to_string())]);
+        assert_eq!(db_load(&c, "t1").unwrap().unwrap().pages_done, 1);
+
+        db_finish(
+            &c,
+            "t1",
+            TaskStatus::Done,
+            Some(&serde_json::json!({"parsed_by": "vision-ocr"})),
+            None,
+            "t",
+        )
+        .unwrap();
+        let row = db_load(&c, "t1").unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Done);
+        assert_eq!(row.result.as_ref().unwrap()["parsed_by"], "vision-ocr");
+        assert!(row.source_b64.is_none(), "终态清源文档");
+        assert!(db_done_pages(&c, "t1").unwrap().is_empty(), "终态清逐页文本");
+        assert!(db_load(&c, "nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn attach_resume_single_runner() {
+        let r = TaskRegistry::new();
+        assert!(r.attach_resume("t1", "ws", "a.pdf", 2, 1));
+        assert!(!r.attach_resume("t1", "ws", "a.pdf", 2, 1), "并发轮询不重复挂载");
+        let t = r.get("t1").unwrap();
+        assert_eq!((t.status, t.pages_done), (TaskStatus::Transcribing, 1));
     }
 
     #[test]

@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 
 use crate::auth::require_auth;
 use crate::events::CogEvent;
+use crate::ingest_tasks::{DbTask, TaskStatus};
 use crate::state::AppState;
 
 pub fn router(state: AppState) -> Router {
@@ -1585,7 +1586,15 @@ async fn ingest_via_parser_service(
     };
     // 薄文本层 PDF（正文在图像里）：wrapper 渲染页图 → 逐页 VLM 转录
     if !parsed.vision_pages.is_empty() {
-        return ingest_via_vision_pages(state, filename, ws, parsed.vision_pages, doc_meta).await;
+        return ingest_via_vision_pages(
+            state,
+            filename,
+            ws,
+            parsed.vision_pages,
+            doc_meta,
+            content_base64,
+        )
+        .await;
     }
     let stem = file_stem(&filename);
     finish_markdown_ingest(
@@ -1610,6 +1619,7 @@ async fn ingest_via_vision_pages(
     ws: String,
     pages: Vec<String>,
     doc_meta: DocMeta,
+    content_base64: String,
 ) -> Response {
     let Some(llm) = state.llm.clone() else {
         return err(CogMemError::Invalid(
@@ -1619,12 +1629,40 @@ async fn ingest_via_vision_pages(
     };
     let pages_total = pages.len();
     let task_id = state.tasks.create(&ws, &filename, pages_total as u32);
+    // 任务行持久化（源文档 base64 + DocMeta 快照）：重启后轮询可续跑/读终态。
+    // 持久化失败仅日志（续跑能力降级，摄取主路径不受影响）。
+    let meta_json = serde_json::to_string(&doc_meta).unwrap_or_else(|_| "{}".to_string());
+    {
+        let (tid, ws_p, fn_p) = (task_id.clone(), ws.clone(), filename.clone());
+        let eng = state.engine.clone();
+        match tokio::task::spawn_blocking(move || {
+            eng.writer().write_json(move |conn| {
+                crate::ingest_tasks::db_create(
+                    conn,
+                    &tid,
+                    &ws_p,
+                    &fn_p,
+                    pages_total as i64,
+                    &meta_json,
+                    &content_base64,
+                    &cogmem_core::store::actor::now_rfc3339(),
+                )?;
+                Ok(json!({}))
+            })
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::debug!(error = %e, "vision task db_create failed (resume degraded)"),
+            Err(e) => tracing::debug!(error = %e, "vision task db_create join failed"),
+        }
+    }
     let poll_url = format!("/v1/ingest/tasks/{task_id}");
     let resp_filename = filename.clone();
     let st = state.clone();
     let tid = task_id.clone();
     tokio::spawn(async move {
-        run_vision_ocr(st, tid, filename, ws, pages, doc_meta, llm).await;
+        run_vision_ocr(st, tid, filename, ws, pages, Vec::new(), doc_meta, llm).await;
     });
     (
         StatusCode::ACCEPTED,
@@ -1639,15 +1677,56 @@ async fn ingest_via_vision_pages(
         .into_response()
 }
 
+/// 失败 + 终态持久化（铁律 8 如实报错；持久化保证重启后终态仍可读）。
+async fn fail_task(state: &AppState, task_id: &str, error: String) {
+    state.tasks.fail(task_id, error.clone());
+    mirror_task_finish(state, task_id, TaskStatus::Failed, None, Some(&error)).await;
+}
+
+/// 任务终态持久化（经写者 Actor；失败仅日志——不影响内存面与摄取结果）。
+async fn mirror_task_finish(
+    state: &AppState,
+    task_id: &str,
+    status: TaskStatus,
+    result: Option<&Value>,
+    error: Option<&str>,
+) {
+    let eng = state.engine.clone();
+    let tid = task_id.to_string();
+    let result = result.cloned();
+    let error = error.map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        eng.writer().write_json(move |conn| {
+            crate::ingest_tasks::db_finish(
+                conn,
+                &tid,
+                status,
+                result.as_ref(),
+                error.as_deref(),
+                &cogmem_core::store::actor::now_rfc3339(),
+            )?;
+            Ok(json!({}))
+        })
+    })
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::debug!(error = %e, "vision task finish mirror failed"),
+        Err(e) => tracing::debug!(error = %e, "vision task finish mirror join failed"),
+    }
+}
+
 /// 后台执行：逐页 VLM 转录 → 增量更新任务进度 → 拼接 Markdown 回灌标准管道。
 /// 任一页失败/超时即如实标记任务 failed（铁律 8，不静默降级）；完成时把
-/// 摄取报告存入任务 result。任务态仅内存（v1）；落库仍经写者 Actor。
+/// 摄取报告存入任务 result。`done[i]` = 续跑时已持久化的逐页转录（Some 跳过
+/// VLM 直接复用）；逐页文本与终态经写者 Actor 持久化（断点续跑依据）。
 async fn run_vision_ocr(
     state: AppState,
     task_id: String,
     filename: String,
     ws: String,
     pages: Vec<String>,
+    done: Vec<Option<String>>,
     doc_meta: DocMeta,
     llm: Arc<cogmem_core::config::model_router::LlmRouter>,
 ) {
@@ -1655,32 +1734,62 @@ async fn run_vision_ocr(
     const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     let mut sections = Vec::new();
     for (i, b64) in pages.iter().enumerate() {
-        let bytes = match cogmem_core::store::okf::base64_decode(b64) {
-            Ok(b) => b,
-            Err(e) => {
-                state.tasks.fail(&task_id, e.to_string());
-                return;
+        // 续跑：已持久化转录的页跳过 VLM，直接复用文本
+        let text = match done.get(i).and_then(|o| o.clone()) {
+            Some(t) => t,
+            None => {
+                let bytes = match cogmem_core::store::okf::base64_decode(b64) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        fail_task(&state, &task_id, e.to_string()).await;
+                        return;
+                    }
+                };
+                let outcome =
+                    tokio::time::timeout(PAGE_TIMEOUT, llm.transcribe_image(PAGE_PROMPT, &bytes, "png"))
+                        .await;
+                let reply = match outcome {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        fail_task(&state, &task_id, e.to_string()).await;
+                        return;
+                    }
+                    Err(_) => {
+                        fail_task(
+                            &state,
+                            &task_id,
+                            format!("vision transcription timed out (120s) at page {}", i + 1),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
+                let t = reply.text.trim().to_string();
+                // 逐页文本持久化（续跑跳过依据；经写者 Actor）
+                let (tid_p, t_p) = (task_id.clone(), t.clone());
+                let eng = state.engine.clone();
+                match tokio::task::spawn_blocking(move || {
+                    eng.writer().write_json(move |conn| {
+                        crate::ingest_tasks::db_page(
+                            conn,
+                            &tid_p,
+                            i as i64,
+                            &t_p,
+                            &cogmem_core::store::actor::now_rfc3339(),
+                        )?;
+                        Ok(json!({}))
+                    })
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::debug!(error = %e, "vision page persist failed"),
+                    Err(e) => tracing::debug!(error = %e, "vision page persist join failed"),
+                }
+                t
             }
         };
-        let outcome =
-            tokio::time::timeout(PAGE_TIMEOUT, llm.transcribe_image(PAGE_PROMPT, &bytes, "png"))
-                .await;
-        let reply = match outcome {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                state.tasks.fail(&task_id, e.to_string());
-                return;
-            }
-            Err(_) => {
-                state.tasks.fail(
-                    &task_id,
-                    format!("vision transcription timed out (120s) at page {}", i + 1),
-                );
-                return;
-            }
-        };
-        state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
-        let text = reply.text.trim().to_string();
         state.tasks.update_progress(&task_id, (i + 1) as u32);
         if text.is_empty() || text == "[EMPTY]" {
             continue; // 无正文页如实跳过
@@ -1688,10 +1797,12 @@ async fn run_vision_ocr(
         sections.push(format!("## page:{}\n\n{}", i + 1, text));
     }
     if sections.is_empty() {
-        state.tasks.fail(
+        fail_task(
+            &state,
             &task_id,
             "vision OCR produced no body content for any page".into(),
-        );
+        )
+        .await;
         return;
     }
     let stem = file_stem(&filename);
@@ -1709,19 +1820,155 @@ async fn run_vision_ocr(
     )
     .await
     {
-        Ok(v) => state.tasks.succeed(&task_id, v),
-        Err(e) => state.tasks.fail(&task_id, e.to_string()),
+        Ok(v) => {
+            state.tasks.succeed(&task_id, v.clone());
+            mirror_task_finish(&state, &task_id, TaskStatus::Done, Some(&v), None).await;
+        }
+        Err(e) => fail_task(&state, &task_id, e.to_string()).await,
     }
+}
+
+/// 懒续跑：持久行 transcribing 且无活 runner → 重渲染页图（parser-service）
+/// → 跳过已持久化转录的页 → 续跑剩余页（复用 [`run_vision_ocr`]）。无 LLM /
+/// 无配置 / 重渲染失败 → 终态 failed 持久化如实（铁律 8，不静默挂起）。
+async fn spawn_vision_resume(state: AppState, row: DbTask) {
+    let Some(llm) = state.llm.clone() else {
+        fail_task(
+            &state,
+            &row.id,
+            "resume requires configured LLM credentials (VLM); zero-LLM mode cannot resume".into(),
+        )
+        .await;
+        return;
+    };
+    if !state.tasks.attach_resume(
+        &row.id,
+        &row.workspace_id,
+        &row.filename,
+        row.pages_total,
+        row.pages_done,
+    ) {
+        return; // 并发轮询已挂载 / 活 runner 在跑
+    }
+    let st = state.clone();
+    let (tid, ws, filename, meta_json, source) = (
+        row.id.clone(),
+        row.workspace_id.clone(),
+        row.filename.clone(),
+        row.meta_json.clone(),
+        row.source_b64.clone(),
+    );
+    tokio::spawn(async move {
+        let doc_meta: DocMeta = meta_json
+            .as_deref()
+            .and_then(|m| serde_json::from_str(m).ok())
+            .unwrap_or_default();
+        let Some(src) = source else {
+            fail_task(&st, &tid, "resume has no source document (source_b64 cleared)".into())
+                .await;
+            return;
+        };
+        let Some(cfg) = crate::parser_service::ParserServiceConfig::load(st.engine.home()) else {
+            fail_task(&st, &tid, "resume requires parser-service config".into()).await;
+            return;
+        };
+        let bytes = match cogmem_core::store::okf::base64_decode(&src) {
+            Ok(b) => b,
+            Err(e) => {
+                fail_task(&st, &tid, e.to_string()).await;
+                return;
+            }
+        };
+        let pages = match cfg.convert(&filename, &bytes).await {
+            Ok(p) if !p.vision_pages.is_empty() => p.vision_pages,
+            Ok(_) => {
+                fail_task(&st, &tid, "resume re-convert produced no vision pages".into()).await;
+                return;
+            }
+            Err(e) => {
+                fail_task(&st, &tid, format!("resume re-convert failed: {e}")).await;
+                return;
+            }
+        };
+        let done_pages = match tokio::task::spawn_blocking({
+            let eng = st.engine.clone();
+            let tid2 = tid.clone();
+            move || -> cogmem_core::error::Result<Vec<(i64, String)>> {
+                let conn = eng.read_conn()?;
+                crate::ingest_tasks::db_done_pages(&conn, &tid2)
+            }
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "resume done-pages read failed (treat as none)");
+                Vec::new()
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "resume done-pages join failed (treat as none)");
+                Vec::new()
+            }
+        };
+        let done: Vec<Option<String>> = pages
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                done_pages
+                    .iter()
+                    .find(|(idx, _)| *idx == i as i64)
+                    .map(|(_, t)| t.clone())
+            })
+            .collect();
+        run_vision_ocr(st, tid, filename, ws, pages, done, doc_meta, llm).await;
+    });
 }
 
 /// `GET /v1/ingest/tasks/{id}` — 视觉 OCR 任务进度/结果轮询（admin；与 ingest
 /// 同鉴权）。status: transcribing（pages_done/total 递增）| done（result 携带
-/// 摄取报告）| failed（error 携带原因）。未知/已驱逐 id → 清晰 400。
+/// 摄取报告）| failed（error 携带原因）。内存 miss → 读持久行（重启/TTL 驱逐
+/// 后仍可读终态；transcribing 且无活 runner → 懒续跑）。两者皆无 → 清晰 400。
 async fn ingest_task_status(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.tasks.get(&id) {
-        Some(task) => (StatusCode::OK, Json(task.to_json())).into_response(),
-        None => err(CogMemError::Invalid(format!("unknown or expired ingest task: {id}"))),
+    if let Some(task) = state.tasks.get(&id) {
+        return (StatusCode::OK, Json(task.to_json())).into_response();
     }
+    let engine = state.engine.clone();
+    let id_r = id.clone();
+    let row = match tokio::task::spawn_blocking(move || -> cogmem_core::error::Result<Option<DbTask>> {
+        let conn = engine.read_conn()?;
+        crate::ingest_tasks::db_load(&conn, &id_r)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return err(e),
+        Err(join) => return err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    };
+    let Some(row) = row else {
+        return err(CogMemError::Invalid(format!("unknown or expired ingest task: {id}")));
+    };
+    if row.status == TaskStatus::Transcribing {
+        spawn_vision_resume(state.clone(), row.clone()).await;
+    }
+    let mut v = json!({
+        "task_id": row.id,
+        "workspace_id": row.workspace_id,
+        "filename": row.filename,
+        "status": match row.status {
+            TaskStatus::Transcribing => "transcribing",
+            TaskStatus::Done => "done",
+            TaskStatus::Failed => "failed",
+        },
+        "pages_total": row.pages_total,
+        "pages_done": row.pages_done,
+    });
+    if let Some(r) = &row.result {
+        v["result"] = r.clone();
+    }
+    if let Some(e) = &row.error {
+        v["error"] = json!(e);
+    }
+    (StatusCode::OK, Json(v)).into_response()
 }
 
 /// 图片路径（多模态导入）：bytes → VLM 转录 Markdown → 标准管道。

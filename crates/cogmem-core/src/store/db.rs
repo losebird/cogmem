@@ -47,6 +47,9 @@ pub const MIGRATIONS_DOCS: &str =
 /// 派生数据不入导出清单（同 search_fts 口径）；向量召回/融合测试需执行本常量。
 pub const MIGRATIONS_EMBED: &str =
     include_str!("../../../../migrations/010_unit_embeddings.sql");
+/// 视觉 OCR 任务持久化（断点续跑，2026-12-11）：vision_tasks/vision_pages。
+pub const MIGRATIONS_VISION: &str =
+    include_str!("../../../../migrations/011_vision_tasks.sql");
 
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
@@ -80,6 +83,7 @@ impl Engine {
             conn.execute_batch(MIGRATIONS_DISTILL_JUDGE)?;
             conn.execute_batch(MIGRATIONS_DOCS)?;
             conn.execute_batch(MIGRATIONS_EMBED)?;
+            conn.execute_batch(MIGRATIONS_VISION)?;
             super::backup::ensure_search_table(&conn)?;
         }
 

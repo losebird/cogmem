@@ -29,7 +29,8 @@ pub struct IngestReport {
 }
 
 /// 文档级治理元数据（PRD P0「文档分级导入」：生效期与废止替代关系）。
-#[derive(Debug, Clone, Default)]
+/// serde：视觉任务续跑需把 DocMeta 快照进 vision_tasks.meta_json 再还原。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DocMeta {
     /// 生效起点（ISO-8601；None = 立即生效）
     pub effective_from: Option<String>,

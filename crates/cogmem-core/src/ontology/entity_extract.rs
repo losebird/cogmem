@@ -416,6 +416,114 @@ pub fn document_extraction_text(
     Ok(parts.join("\n"))
 }
 
+/// 查询→实体匹配的单条结果。
+#[derive(Debug, Clone)]
+pub struct EntityMatch {
+    pub id: String,
+    pub name: String,
+    pub object_type: String,
+}
+
+/// 查询→实体匹配（确定性、零 LLM，实体辅助检索用）：归一化查询与
+/// canonical_name/aliases 双向包含——精确 > 查询提及实体名 > 实体名含查询
+/// （前缀输入）。归一化名 < [`MIN_ANCHOR_NAME_CHARS`] 跳过；至多 3 条。
+pub fn match_entities(
+    conn: &Connection,
+    workspace_id: &str,
+    query: &str,
+) -> Result<Vec<EntityMatch>> {
+    let qn = normalize_name(query);
+    if qn.chars().count() < MIN_ANCHOR_NAME_CHARS {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, object_type, canonical_name, aliases_json
+         FROM canonical_entities WHERE workspace_id = ?1",
+    )?;
+    let mut out: Vec<(u8, EntityMatch)> = Vec::new();
+    for row in stmt.query_map(params![workspace_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (id, object_type, name, aliases_json) = row?;
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        let best = std::iter::once(name.as_str())
+            .chain(aliases.iter().map(|s| s.as_str()))
+            .filter_map(|form| {
+                let en = normalize_name(form);
+                if en.chars().count() < MIN_ANCHOR_NAME_CHARS {
+                    return None;
+                }
+                if en == qn {
+                    Some(0u8)
+                } else if qn.contains(en.as_str()) {
+                    Some(1)
+                } else if en.contains(qn.as_str()) {
+                    Some(2)
+                } else {
+                    None
+                }
+            })
+            .min()
+            .unwrap_or(u8::MAX);
+        if best < u8::MAX {
+            out.push((
+                best,
+                EntityMatch {
+                    id,
+                    name,
+                    object_type,
+                },
+            ));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    Ok(out.into_iter().take(3).map(|(_, m)| m).collect())
+}
+
+/// 实体锚定的单元（active/draft 未静音；文档屏蔽口径与 deep 扩展一致：
+/// 明示屏蔽的废止文档 chunk 不因实体召回绕过）。按 importance 降序，
+/// 返回 (id, gist 截 200, trust_tier, lifecycle_state)。
+pub fn anchored_units(
+    conn: &Connection,
+    workspace_id: &str,
+    entity_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, String, String, String)>> {
+    let now = crate::store::actor::now_rfc3339();
+    let mut stmt = conn.prepare(
+        "SELECT s.id, substr(s.gist, 1, 200), s.trust_tier, s.lifecycle_state
+           FROM cognitive_edges e JOIN semantic_units s ON s.id = e.from_id
+          WHERE e.workspace_id = ?1 AND e.edge_family = 'ontology_anchor'
+            AND e.edge_kind = 'mentions' AND e.to_id = ?2
+            AND s.workspace_id = ?1 AND s.lifecycle_state IN ('active','draft') AND s.muted = 0
+            AND (COALESCE(json_extract(s.metadata_json, '$.document_id'), '') = ''
+                 OR NOT EXISTS (
+                      SELECT 1 FROM ingested_documents d
+                       WHERE d.id = json_extract(s.metadata_json, '$.document_id')
+                         AND (d.status <> 'active'
+                              OR (d.effective_from IS NOT NULL AND d.effective_from > ?3)
+                              OR (d.effective_to IS NOT NULL AND d.effective_to <= ?3))))
+          ORDER BY s.importance DESC, s.id LIMIT ?4",
+    )?;
+    let mut out = Vec::new();
+    for row in stmt.query_map(params![workspace_id, entity_id, now, limit as i64], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// 枚举全部已落档文档的文件名（origin `ingest://{filename}#…` 去重；Rust 侧
 /// 解析规避 `_` LIKE 通配误配，口径与抽取/锚定扫描一致：active/draft 未静音）。
 /// 供实体抽取回填（graph 管理端点）：实体特性上线前落档的文档没有实体，
@@ -451,6 +559,8 @@ mod tests {
     fn conn() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        // anchored_units 的文档屏蔽口径引用 ingested_documents（009 迁移）
+        c.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
         c
     }
 
@@ -643,6 +753,82 @@ mod tests {
 
         let rep2 = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
         assert_eq!(rep2.relation_edges, 0, "重跑幂等零新增");
+    }
+
+    #[test]
+    fn match_entities_ranks_and_caps() {
+        let c = conn();
+        for (id, name, ty) in [
+            ("e1", "伍培境", "人"),
+            ("e2", "卷屋科技", "组织"),
+            ("e3", "AI Agent", "概念"),
+            ("e4", "AI Agents", "概念"),
+            ("e5", "澜芯X1", "产品"),
+        ] {
+            c.execute(
+                "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+                 VALUES (?1, 'ws', ?2, ?3, '[]', '{}', 't')",
+                params![id, ty, name],
+            )
+            .unwrap();
+        }
+        let m = match_entities(&c, "ws", "伍培境").unwrap();
+        assert_eq!(m[0].id, "e1", "精确匹配");
+        let m = match_entities(&c, "ws", "伍培境在卷屋科技的演讲").unwrap();
+        assert_eq!(m.len(), 2, "查询提及两实体名");
+        let m = match_entities(&c, "ws", "AI").unwrap();
+        assert_eq!(m.len(), 2, "前缀输入（实体名含查询）");
+        let m = match_entities(&c, "ws", "伍培境 卷屋科技 AI Agent 澜芯").unwrap();
+        assert_eq!(m.len(), 3, "至多 3 条");
+        assert!(match_entities(&c, "ws", "卷").unwrap().is_empty(), "过短查询不匹配");
+    }
+
+    #[test]
+    fn anchored_units_order_shield_and_cap() {
+        let c = conn();
+        c.execute(
+            "INSERT INTO ingested_documents (id, workspace_id, filename, status, created_at, updated_at)
+             VALUES ('d1', 'ws', 'old.md', 'superseded', 't', 't')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO ingested_documents (id, workspace_id, filename, status, created_at, updated_at)
+             VALUES ('d2', 'ws', 'new.md', 'active', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let unit_doc = |id: &str, origin: &str, gist: &str, importance: f64, doc: &str| {
+            c.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, delta, content_sha256, origin_uri, metadata_json,
+                  importance, lifecycle_state, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'ws', 'context', ?2, '', 'x', ?3, ?4, ?5, 'active', 't', 't', 't')",
+                params![id, gist, origin, format!("{{\"document_id\":\"{doc}\"}}"), importance],
+            )
+            .unwrap();
+        };
+        unit_doc("u0", "ingest://new.md#0", "高重要度单元", 9.0, "d2");
+        unit_doc("u1", "ingest://old.md#0", "屏蔽文档单元", 8.0, "d1");
+        unit_doc("u2", "ingest://new.md#1", "低重要度单元", 1.0, "d2");
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('e1', 'ws', '概念', '伍培境', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        for (i, uid) in ["u0", "u1", "u2"].iter().enumerate() {
+            c.execute(
+                "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+                 VALUES (?1, 'ws', ?2, 'e1', 'ontology_anchor', 'mentions', 't')",
+                params![format!("ce{i}"), uid],
+            )
+            .unwrap();
+        }
+        let got = anchored_units(&c, "ws", "e1", 10).unwrap();
+        assert_eq!(got[0].0, "u0", "importance 降序");
+        assert!(!got.iter().any(|g| g.0 == "u1"), "屏蔽文档单元不召回");
+        assert_eq!(anchored_units(&c, "ws", "e1", 1).unwrap().len(), 1, "limit 封顶");
     }
 
     #[test]

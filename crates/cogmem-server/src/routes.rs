@@ -892,6 +892,7 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
                         trust_tier: r.get::<_, String>(2)?,
                         lifecycle: r.get::<_, String>(3)?,
                         via_bridge: None,
+                        via_entity: None,
                     })
                 })?
                 .filter_map(|r| r.ok())

@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::ontology::entity_resolver;
+use crate::ontology::{entity_extract, entity_resolver};
 use crate::store::{bridges, vfs::READ_BUDGET_BYTES};
 
 /// 上下文组装意图。
@@ -66,6 +66,31 @@ pub struct EntityAnchor {
     pub xrefs: Vec<entity_resolver::XrefView>,
 }
 
+/// 文档实体上下文（实体辅助检索）：查询命中的文档实体 + 关系 + top 锚定单元。
+#[derive(Debug, Clone, Serialize)]
+pub struct DocEntityContext {
+    pub canonical_entity_id: String,
+    pub object_type: String,
+    pub canonical_name: String,
+    pub relations: Vec<RelationView>,
+    pub anchored_units: Vec<AnchoredUnitRef>,
+}
+
+/// 实体间关系视图（ontology_anchor 关系边，双向均收）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RelationView {
+    pub rel: String,
+    pub peer_id: String,
+    pub peer_name: String,
+}
+
+/// 实体锚定单元引用（top N，gist 截断）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AnchoredUnitRef {
+    pub id: String,
+    pub gist: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Fence {
     /// 存在 company 级红线 → 上下文胶囊锁定不可剔除
@@ -81,6 +106,9 @@ pub struct ContextPack {
     pub policies: Vec<PolicyInjection>,
     pub memories: Vec<MemoryHit>,
     pub entities: Vec<EntityAnchor>,
+    /// 文档实体上下文（查询命中文档实体时非空；无命中不序列化）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_entities: Vec<DocEntityContext>,
     pub fence: Fence,
 }
 
@@ -155,12 +183,57 @@ pub fn assemble_with_query_embedding(
         }
     }
 
+    // ── 4) 文档实体上下文（实体辅助检索）：查询命中的文档实体 + 关系 + top 锚定单元 ──
+    let mut doc_entities = Vec::new();
+    if let Some(q) = intent.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for ent in entity_extract::match_entities(conn, &intent.workspace_id, q)? {
+            let mut rs = conn.prepare(
+                "SELECT e.edge_kind,
+                        CASE WHEN e.from_id = ?2 THEN e.to_id ELSE e.from_id END,
+                        c.canonical_name
+                   FROM cognitive_edges e
+                   JOIN canonical_entities c
+                     ON c.id = CASE WHEN e.from_id = ?2 THEN e.to_id ELSE e.from_id END
+                  WHERE e.workspace_id = ?1 AND e.edge_family = 'ontology_anchor'
+                    AND e.edge_kind <> 'mentions' AND (e.from_id = ?2 OR e.to_id = ?2)
+                  ORDER BY e.id LIMIT 8",
+            )?;
+            let relations: Vec<RelationView> = rs
+                .query_map(params![&intent.workspace_id, &ent.id], |r| {
+                    Ok(RelationView {
+                        rel: r.get::<_, String>(0)?,
+                        peer_id: r.get::<_, String>(1)?,
+                        peer_name: r.get::<_, String>(2)?,
+                    })
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            let anchored_units = entity_extract::anchored_units(
+                conn,
+                &intent.workspace_id,
+                &ent.id,
+                3,
+            )?
+            .into_iter()
+            .map(|(id, gist, _, _)| AnchoredUnitRef { id, gist })
+            .collect();
+            doc_entities.push(DocEntityContext {
+                canonical_entity_id: ent.id,
+                object_type: ent.object_type,
+                canonical_name: ent.name,
+                relations,
+                anchored_units,
+            });
+        }
+    }
+
     let trusted_policy_locked = policies.iter().any(|p| p.locked);
     Ok(ContextPack {
         mode: "ready",
         policies,
         memories,
         entities,
+        doc_entities,
         fence: Fence {
             trusted_policy_locked,
             read_budget_bytes: READ_BUDGET_BYTES,
@@ -292,5 +365,59 @@ mod tests {
         assert_eq!(pack.entities.len(), 1);
         assert_eq!(pack.entities[0].canonical_name, "鹅厂");
         assert_eq!(pack.entities[0].xrefs.len(), 1);
+    }
+
+    /// 文档实体上下文：查询命中文档实体 → doc_entities 带关系 + 锚定单元；
+    /// 无查询 → 空（不序列化）。
+    #[test]
+    fn doc_entities_populated_for_matched_query() {
+        let c = conn();
+        // 带查询的 assemble 走 BM25 检索路径 → 需要 search_fts
+        crate::store::backup::ensure_search_table(&c).unwrap();
+        c.execute(
+            "INSERT INTO semantic_units (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES ('u0', 'ws', 'context', 'ACME 发布说明', 'x', 'ingest://doc.md#0', 'active', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        for (id, name, ty) in [("e1", "ACME", "组织"), ("e2", "Beta", "组织")] {
+            c.execute(
+                "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+                 VALUES (?1, 'ws', ?2, ?3, '[]', '{}', 't')",
+                params![id, ty, name],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+             VALUES ('ce1', 'ws', 'u0', 'e1', 'ontology_anchor', 'mentions', 0.8, 't')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+             VALUES ('ce2', 'ws', 'e1', 'e2', 'ontology_anchor', '创立', 0.7, 't')",
+            [],
+        )
+        .unwrap();
+        let pack = assemble(
+            &c,
+            &Intent {
+                workspace_id: "ws".into(),
+                query: Some("ACME".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pack.doc_entities.len(), 1);
+        let de = &pack.doc_entities[0];
+        assert_eq!(de.canonical_name, "ACME");
+        assert_eq!(de.relations.len(), 1);
+        assert_eq!(de.relations[0].rel, "创立");
+        assert_eq!(de.relations[0].peer_name, "Beta");
+        assert_eq!(de.anchored_units.len(), 1);
+        assert_eq!(de.anchored_units[0].id, "u0");
+        let pack2 = assemble(&c, &Intent { workspace_id: "ws".into(), ..Default::default() }).unwrap();
+        assert!(pack2.doc_entities.is_empty(), "无查询 → 空");
     }
 }

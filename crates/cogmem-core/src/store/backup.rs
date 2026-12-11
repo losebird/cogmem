@@ -31,6 +31,9 @@ pub struct SearchHit {
     /// 经 memory_bridges 跨区桥接命中的来源工作区（自有命中为 None）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_bridge: Option<String>,
+    /// 经实体锚定辅助召回的 canonical entity 名（原生 BM25/向量命中为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_entity: Option<String>,
 }
 
 /// `raw`（UNINDEXED）存原文供 snippet 展示；`content` 存 CJK bigram 化文本供匹配。
@@ -264,6 +267,9 @@ pub fn episodic_decay_factor(created_at: &str) -> f64 {
 /// 情景命中（trace / event 型语义单元）按 30 天半衰期衰减参与排序
 /// （负 rank × decay 向 0 收缩，越旧越沉底）；语义规则不衰减。衰减只降不升，
 /// 故 SQL 侧超采后在 Rust 侧重排截断，保证 LIMIT 语义按衰减后口径。
+/// 实体辅助检索的尾部补召回上限（查询命中实体时锚定单元最多补这么多条）。
+const ENTITY_EXPANSION_CAP: usize = 10;
+
 pub fn search(
     conn: &Connection,
     workspace_id: &str,
@@ -380,11 +386,47 @@ pub fn search(
                 trust_tier,
                 lifecycle,
                 via_bridge: None,
+                via_entity: None,
             }
         })
         .collect();
     hits.sort_by(|a, b| a.rank.partial_cmp(&b.rank).unwrap_or(std::cmp::Ordering::Equal));
     hits.truncate(limit);
+    // 实体辅助检索（确定性、零 LLM）：查询命中 canonical entity 名 → 补召回
+    // 其锚定单元（via_entity 归因、尾部补入不扰动 BM25 排序；封顶
+    // ENTITY_EXPANSION_CAP）。文档屏蔽口径与 deep 扩展一致。
+    let mut added = 0usize;
+    let mut seen: std::collections::HashSet<String> =
+        hits.iter().map(|h| h.ref_id.clone()).collect();
+    for ent in crate::ontology::entity_extract::match_entities(conn, workspace_id, query)? {
+        if added >= ENTITY_EXPANSION_CAP {
+            break;
+        }
+        let units = crate::ontology::entity_extract::anchored_units(
+            conn,
+            workspace_id,
+            &ent.id,
+            ENTITY_EXPANSION_CAP - added,
+        )?;
+        for (id, gist, trust_tier, lifecycle) in units {
+            if added >= ENTITY_EXPANSION_CAP || seen.contains(&id) {
+                continue;
+            }
+            seen.insert(id.clone());
+            hits.push(SearchHit {
+                kind: "semantic",
+                snippet: gist,
+                ref_id: id,
+                workspace_id: workspace_id.to_string(),
+                rank: 0.0,
+                trust_tier,
+                lifecycle,
+                via_bridge: None,
+                via_entity: Some(ent.name.clone()),
+            });
+            added += 1;
+        }
+    }
     Ok(hits)
 }
 
@@ -448,6 +490,7 @@ pub fn search_with_query_embedding(
                     trust_tier: vh.trust_tier,
                     lifecycle: vh.lifecycle,
                     via_bridge: None,
+                    via_entity: None,
                 });
                 scores.push(add);
             }
@@ -705,5 +748,47 @@ mod decay_tests {
         let hits2 = search(&conn, "ws-decay", "松果体", Some(2)).unwrap();
         assert_eq!(hits2.len(), 2);
         assert!(hits2.iter().all(|h| h.ref_id != "tr_old"));
+    }
+
+    /// 实体辅助检索：查询命中实体名而单元词面不命中 → 锚定单元补召回
+    /// （via_entity 归因）；查询不命中实体 → 无扩展。
+    #[test]
+    fn search_expands_entity_anchored_units() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        ensure_search_table(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO semantic_units (id, workspace_id, unit_type, gist, delta, content_sha256, origin_uri, lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES ('u0', 'ws', 'context', '采购制度说明', '', 'x', 'ingest://doc.md#0', 'active', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO search_fts (kind, ref_id, workspace_id, content, raw)
+             VALUES ('semantic', 'u0', 'ws', '采购制度说明', '采购制度说明')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('e1', 'ws', '组织', 'ACME', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+             VALUES ('ce1', 'ws', 'u0', 'e1', 'ontology_anchor', 'mentions', 't')",
+            [],
+        )
+        .unwrap();
+        let hits = search(&conn, "ws", "ACME 发布", None).unwrap();
+        assert_eq!(hits.len(), 1, "锚定单元补召回（词面零重叠）");
+        assert_eq!(hits[0].ref_id, "u0");
+        assert_eq!(hits[0].via_entity.as_deref(), Some("ACME"));
+        assert!(
+            search(&conn, "ws", "毫不相关查询", None).unwrap().is_empty(),
+            "查询不命中实体 → 无扩展"
+        );
     }
 }

@@ -571,3 +571,81 @@ async fn graph_entity_nodes_and_anchor_edges() {
 
     std::fs::remove_dir_all(&env.dir).ok();
 }
+/// 存量相似扫描：相似名对 → entity_merge 提案入队（不动图）；
+/// 幂等（重跑跳过）；权限降级（read_only → 403）。
+#[tokio::test]
+async fn graph_merge_scan_queues_existing_duplicates() {
+    let env = test_env();
+    // 夹具：相似名两实体（追溯扫描为治理工具；dice 12/13 ≈ 0.92）
+    {
+        let conn = env.state.engine.read_conn().unwrap();
+        for (id, name) in [("ent_scan_a", "Agent编排"), ("ent_scan_b", "Agent编排器")] {
+            conn.execute(
+                "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+                 VALUES (?1, 'default', '产品', ?2, '[]', '{}', 't')",
+                rusqlite::params![id, name],
+            )
+            .unwrap();
+        }
+    }
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token();
+
+    // read_only 令牌 → 403（治理动作仅 admin）
+    let r = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/graph/entities/merge-scan",
+            Some(env.state.tokens.read_only_token()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // merge-scan → 1 提案（度平手 → id 小者幸存，候选 = ent_scan_b）
+    let r = app
+        .clone()
+        .oneshot(post_json("/v1/graph/entities/merge-scan", Some(admin)))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["entities_scanned"], 2, "{v}");
+    assert_eq!(v["similar_pairs"], 1, "{v}");
+    assert_eq!(v["proposed"], 1, "{v}");
+    assert_eq!(v["skipped_pending"], 0, "{v}");
+
+    // 审阅队列可见 + payload 与锚定路同形（审查 UI 直接渲染）
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/proposals", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let ps = v.as_array().unwrap();
+    assert_eq!(ps.len(), 1, "{v}");
+    assert_eq!(ps[0]["proposal_kind"], "entity_merge", "{v}");
+    assert_eq!(ps[0]["payload"]["candidate"]["entity_id"], "ent_scan_b", "{v}");
+    assert_eq!(ps[0]["payload"]["existing_entity_id"], "ent_scan_a", "{v}");
+    assert!(ps[0]["payload"]["similarity"].as_f64().unwrap() >= 0.85, "{v}");
+    // 不动图：实体仍为 2（批准才合并）
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/entities", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["entities"].as_array().unwrap().len(), 2, "{v}");
+
+    // 幂等：重扫跳过（pending 提案已覆盖）
+    let r = app
+        .clone()
+        .oneshot(post_json("/v1/graph/entities/merge-scan", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["proposed"], 0, "{v}");
+    assert_eq!(v["skipped_pending"], 1, "{v}");
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}

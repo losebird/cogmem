@@ -5,7 +5,7 @@
 //! - **仅名称相似** → 不自动合并，写 `world_proposals (kind='entity_merge')`
 //!   待人工裁决（批审中心，Phase 4 UI）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -327,9 +327,156 @@ pub fn bigram_dice(a: &str, b: &str) -> f64 {
     (2.0 * intersection as f64) / (ga.len() + gb.len()) as f64
 }
 
+/// 存量实体一次性治理扫描报告。
+#[derive(Debug, Clone, Serialize)]
+pub struct SimilarMergeScanReport {
+    /// 扫描的实体数。
+    pub entities_scanned: usize,
+    /// 相似名对数（≥ [`NAME_MERGE_PROPOSAL_THRESHOLD`]）。
+    pub similar_pairs: usize,
+    /// 本次新入队 entity_merge 提案数。
+    pub proposed: usize,
+    /// 已有 pending 提案覆盖而跳过的相似对数。
+    pub skipped_pending: usize,
+}
+
+/// 存量实体一次性治理扫描（确定性、幂等、无 LLM）：全库实体规范名两两
+/// （[`normalize_name`] 后 [`bigram_dice`] ≥ [`NAME_MERGE_PROPOSAL_THRESHOLD`]），
+/// 对无 pending entity_merge 提案的对入队一条提案（payload 与锚定 pass /
+/// register_instance 同形——candidate 经 entity_id 定位，批审中心 UI 直接渲染）。
+///
+/// **不动图**：只写审阅队列，图在批审中心批准时才变（[`crate::ontology::proposal`]
+/// 的 entity_merge 批准路：边重锚定 + 别名并集 + 候选删除）。
+/// 幸存规则（确定性）：锚定边（ontology_anchor 入+出）多者幸存；平手取
+/// id 字典序小者（先创建）。pending 提案已覆盖的对跳过（重跑幂等）。
+pub fn propose_similar_entity_merges(
+    conn: &mut Connection,
+    workspace_id: &str,
+) -> Result<SimilarMergeScanReport> {
+    // 1) 全实体 + 锚定度（id, object_type, canonical_name, degree）
+    let ents: Vec<(String, String, String, i64)> = {
+        let mut s = conn.prepare(
+            "SELECT id, object_type, canonical_name,
+                    (SELECT COUNT(*) FROM cognitive_edges e
+                      WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
+                        AND (e.from_id = c.id OR e.to_id = c.id)) AS deg
+             FROM canonical_entities c WHERE workspace_id = ?1 ORDER BY id",
+        )?;
+        let rows = s.query_map(params![workspace_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let norms: Vec<String> = ents.iter().map(|e| normalize_name(&e.2)).collect();
+    // 2) pending entity_merge 提案 → 已覆盖实体对集合（(min,max) id）；
+    //    payload 缺 entity_id（旧 xref 路提案）无法映射实体 id，不入集合
+    let mut pending: HashSet<(String, String)> = HashSet::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT payload_json FROM world_proposals
+             WHERE workspace_id = ?1 AND proposal_kind = 'entity_merge' AND status = 'pending'",
+        )?;
+        let rows = s.query_map(params![workspace_id], |r| r.get::<_, String>(0))?;
+        for pj in rows.filter_map(|r| r.ok()) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pj) {
+                if let (Some(c), Some(e)) = (
+                    v["candidate"]["entity_id"].as_str(),
+                    v["existing_entity_id"].as_str(),
+                ) {
+                    pending.insert(if c < e {
+                        (c.to_string(), e.to_string())
+                    } else {
+                        (e.to_string(), c.to_string())
+                    });
+                }
+            }
+        }
+    }
+    // 3) 两两扫描 → 入队（幸存 = 度高者；平手 id 小者）
+    let mut pairs = 0usize;
+    let mut proposed = 0usize;
+    let mut skipped = 0usize;
+    for i in 0..ents.len() {
+        for j in (i + 1)..ents.len() {
+            let sim = bigram_dice(&norms[i], &norms[j]);
+            if sim < NAME_MERGE_PROPOSAL_THRESHOLD {
+                continue;
+            }
+            pairs += 1;
+            let (a_id, a_type, a_name, a_deg) = &ents[i];
+            let (b_id, b_type, b_name, b_deg) = &ents[j];
+            let key = if a_id < b_id {
+                (a_id.clone(), b_id.clone())
+            } else {
+                (b_id.clone(), a_id.clone())
+            };
+            if pending.contains(&key) {
+                skipped += 1;
+                continue;
+            }
+            // a 幸存当且仅当：度更高，或平手且 id 更小
+            let (cand_id, cand_type, cand_name, exist_id, exist_name) =
+                if a_deg > b_deg || (a_deg == b_deg && a_id < b_id) {
+                    (b_id, b_type, b_name, a_id, a_name)
+                } else {
+                    (a_id, a_type, a_name, b_id, b_name)
+                };
+            let payload = serde_json::json!({
+                "candidate": {
+                    "entity_id": cand_id,
+                    "canonical_name": cand_name,
+                    "object_type": cand_type,
+                },
+                "existing_entity_id": exist_id,
+                "existing_name": exist_name,
+                "similarity": sim,
+                "basis": "name_similarity_only",
+            });
+            conn.execute(
+                "INSERT INTO world_proposals
+                 (id, workspace_id, proposal_kind, target_id, payload_json, reason, origin_uri, confidence, status, created_at, updated_at)
+                 VALUES (?1, ?2, 'entity_merge', ?3, ?4, ?5, 'ontology://entity-retro-scan', 0.6, 'pending', ?6, ?6)",
+                params![
+                    format!("prop_{}", ulid::Ulid::new()),
+                    workspace_id,
+                    exist_id,
+                    payload.to_string(),
+                    format!(
+                        "name similarity {sim:.2} >= {NAME_MERGE_PROPOSAL_THRESHOLD:.2} (retro scan, existing entities)"
+                    ),
+                    now(),
+                ],
+            )?;
+            pending.insert(key); // 同次扫描内同对不重复入队
+            proposed += 1;
+        }
+    }
+    Ok(SimilarMergeScanReport {
+        entities_scanned: ents.len(),
+        similar_pairs: pairs,
+        proposed,
+        skipped_pending: skipped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        c
+    }
+
+    fn ins_entity(c: &Connection, id: &str, name: &str) {
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES (?1, 'ws', '产品', ?2, '[]', '{}', 't')",
+            params![id, name],
+        )
+        .unwrap();
+    }
 
     #[test]
     fn dice_basics() {
@@ -345,5 +492,75 @@ mod tests {
     fn normalize_strips_suffix() {
         assert_eq!(normalize_name("深圳市鹅厂有限公司"), "深圳市鹅厂");
         assert_eq!(normalize_name("Acme Corp."), "acme");
+    }
+
+    #[test]
+    fn retro_scan_proposes_similar_pairs_and_is_idempotent() {
+        let mut c = conn();
+        // "Agent编排"(度1) ~ "Agent编排器"(度0)：dice 12/13 ≈ 0.92 → 候选 = 度低者
+        ins_entity(&c, "ent_a", "Agent编排");
+        ins_entity(&c, "ent_b", "Agent编排器");
+        c.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+             VALUES ('ce1', 'ws', 'u1', 'ent_a', 'ontology_anchor', 'mentions', 't')",
+            [],
+        )
+        .unwrap();
+        let rep = propose_similar_entity_merges(&mut c, "ws").unwrap();
+        assert_eq!(rep.entities_scanned, 2, "{rep:?}");
+        assert_eq!(rep.similar_pairs, 1, "{rep:?}");
+        assert_eq!(rep.proposed, 1, "{rep:?}");
+        assert_eq!(rep.skipped_pending, 0, "{rep:?}");
+        let payload: String = c
+            .query_row(
+                "SELECT payload_json FROM world_proposals WHERE proposal_kind='entity_merge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pv: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(pv["candidate"]["entity_id"], "ent_b", "度低者为候选");
+        assert_eq!(pv["existing_entity_id"], "ent_a", "度高者幸存");
+        assert_eq!(pv["candidate"]["canonical_name"], "Agent编排器");
+        assert!(pv["similarity"].as_f64().unwrap() >= 0.85, "{pv}");
+        assert_eq!(pv["basis"], "name_similarity_only");
+        // 幂等：重跑跳过（pending 提案已覆盖该对）
+        let rep2 = propose_similar_entity_merges(&mut c, "ws").unwrap();
+        assert_eq!(rep2.proposed, 0, "{rep2:?}");
+        assert_eq!(rep2.skipped_pending, 1, "{rep2:?}");
+    }
+
+    #[test]
+    fn retro_scan_tie_breaks_by_smaller_id() {
+        let mut c = conn();
+        // 度平手（均 0）：id 字典序小者（ent_a）幸存 → 候选 = ent_z
+        ins_entity(&c, "ent_z", "Claude Codes");
+        ins_entity(&c, "ent_a", "Claude Code");
+        let rep = propose_similar_entity_merges(&mut c, "ws").unwrap();
+        assert_eq!(rep.proposed, 1, "{rep:?}");
+        let payload: String = c
+            .query_row(
+                "SELECT payload_json FROM world_proposals WHERE proposal_kind='entity_merge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pv: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(pv["candidate"]["entity_id"], "ent_z");
+        assert_eq!(pv["existing_entity_id"], "ent_a");
+    }
+
+    #[test]
+    fn retro_scan_ignores_dissimilar_pairs() {
+        let mut c = conn();
+        ins_entity(&c, "ent_a", "伍培境");
+        ins_entity(&c, "ent_b", "卷屋科技");
+        let rep = propose_similar_entity_merges(&mut c, "ws").unwrap();
+        assert_eq!(rep.similar_pairs, 0, "{rep:?}");
+        assert_eq!(rep.proposed, 0, "{rep:?}");
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM world_proposals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

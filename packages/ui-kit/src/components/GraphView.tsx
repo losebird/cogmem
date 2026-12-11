@@ -1118,6 +1118,25 @@ export default function GraphView(): ReactElement {
   const countObjects = (v: any): number =>
     (v?.systems ?? []).reduce((acc: number, s: any) => acc + (s.objects ?? 0), 0);
 
+  // 存量相似合并扫描（admin 治理动作）：相似名对入队 entity_merge 提案，
+  // 不动图——提案到批审中心审查批准才改图
+  const mergeScan = () => {
+    api
+      .post("/v1/graph/entities/merge-scan", { workspace_id: getWs() })
+      .then((v) => {
+        setNotice({
+          tone: "neutral",
+          text: t("graph.mergeskan.ok", {
+            p: v?.proposed ?? 0,
+            s: v?.skipped_pending ?? 0,
+          }),
+        });
+      })
+      .catch((e) =>
+        setNotice({ tone: "danger", text: `${t("graph.mergeskan.fail")}: ${e.message ?? e}` }),
+      );
+  };
+
   const communitySizes = useMemo(() => {
     const m = new Map<number, number>();
     for (const n of ov?.nodes ?? []) {
@@ -1188,6 +1207,9 @@ export default function GraphView(): ReactElement {
           </span>
         )}
         <div className="ml-auto flex items-center gap-2">
+          <Btn variant="secondary" onClick={mergeScan}>
+            {t("graph.action.mergeskan")}
+          </Btn>
           <Btn variant="secondary" onClick={syncConnectors}>
             {t("graph.action.sync")}
           </Btn>

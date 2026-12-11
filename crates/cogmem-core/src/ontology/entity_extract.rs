@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
-use crate::ontology::entity_resolver::normalize_name;
+use crate::ontology::entity_resolver::{bigram_dice, normalize_name, NAME_MERGE_PROPOSAL_THRESHOLD};
 
 /// LLM 抽取出的单个实体（名 + 类型 + 与其他抽取实体的关系）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,14 +132,19 @@ pub struct AnchorReport {
     pub anchor_edges: usize,
     /// 新增实体↔entity 关系边数（edge_kind = 关系词）。
     pub relation_edges: usize,
-    /// 治理归并数（反义关系词双向边合并）。
+    /// 治理归并数（反义关系词双向边 + 同向同义边合并）。
     pub relations_merged: usize,
+    /// 新建的名称相似合并提案数（entity_merge 入待审队列，不自动合并）。
+    pub merge_proposals: usize,
 }
 
 /// 抽取实体去重入库 + 文档单元锚定（同步，经写者 Actor 调用）。
 ///
 /// 1. 逐实体按归一化名（canonical_name + aliases）去重：命中 → 复用；否则新建
-///    canonical_entity（object_type = LLM 类型）。
+///    canonical_entity（object_type = LLM 类型）。新建前做名称相似扫描
+///    （[`bigram_dice`] ≥ [`NAME_MERGE_PROPOSAL_THRESHOLD`]，与 resolver
+///    register_instance 同语义）→ entity_merge 提案入待审队列（不自动合并，
+///    批审中心审查；文档实体经 candidate.entity_id 定位，无 xref）。
 /// 2. 扫文档单元（origin 前缀 `ingest://{filename}#`、active/draft 未静音），
 ///    gist+delta 归一化后子串包含匹配实体归一化名（≥ [`MIN_ANCHOR_NAME_CHARS`]）
 ///    → 写 ontology_anchor 边（unit↔entity，kind='mentions'）。幂等：已存在边跳过。
@@ -153,8 +158,11 @@ pub fn anchor_document_entities(
     entities: &[ExtractedEntity],
     now: &str,
 ) -> Result<AnchorReport> {
-    // 1. 既有实体去重表：归一化名 → entity_id（canonical_name + aliases 都收）
+    // 1. 既有实体去重表：归一化名 → entity_id（canonical_name + aliases 都收）；
+    //    另收 (id, canonical_name) 列表供新建前的名称相似扫描（别名不参与——
+    //    与 resolver 同口径，避免别名误配）
     let mut by_norm: HashMap<String, String> = HashMap::new();
+    let mut existing_names: Vec<(String, String)> = Vec::new();
     {
         let mut s = conn.prepare(
             "SELECT id, canonical_name, aliases_json FROM canonical_entities WHERE workspace_id = ?1",
@@ -167,6 +175,7 @@ pub fn anchor_document_entities(
             ))
         })? {
             let (id, name, aliases_json) = row?;
+            existing_names.push((id.clone(), name.clone()));
             let aliases: Vec<String> =
                 serde_json::from_str(&aliases_json).unwrap_or_default();
             for form in std::iter::once(name).chain(aliases) {
@@ -181,6 +190,7 @@ pub fn anchor_document_entities(
     // 2. 实体去重入库 → (展示名, 归一化名, entity_id)
     let mut created = 0usize;
     let mut reused = 0usize;
+    let mut merge_proposals = 0usize;
     let mut resolved: Vec<(String, String, String)> = Vec::new();
     for e in entities {
         let norm = normalize_name(&e.name);
@@ -202,6 +212,46 @@ pub fn anchor_document_entities(
                 )?;
                 by_norm.insert(norm.clone(), new_id.clone());
                 created += 1;
+                // 名称相似合并提案（与 resolver register_instance 同语义：不自动
+                // 合并，入待审队列由批审中心人工裁决；实体仍照常入队锚定）
+                let mut best: Option<(f64, String, String)> = None;
+                for (eid, ename) in &existing_names {
+                    let sim = bigram_dice(&norm, &normalize_name(ename));
+                    if sim >= NAME_MERGE_PROPOSAL_THRESHOLD
+                        && best.as_ref().map(|(s, _, _)| sim > *s).unwrap_or(true)
+                    {
+                        best = Some((sim, eid.clone(), ename.clone()));
+                    }
+                }
+                if let Some((sim, existing_id, existing_name)) = best {
+                    let payload = serde_json::json!({
+                        "candidate": {
+                            "entity_id": new_id,
+                            "canonical_name": e.name,
+                            "object_type": e.entity_type,
+                        },
+                        "existing_entity_id": existing_id,
+                        "existing_name": existing_name,
+                        "similarity": sim,
+                        "basis": "name_similarity_only",
+                    });
+                    conn.execute(
+                        "INSERT INTO world_proposals
+                         (id, workspace_id, proposal_kind, target_id, payload_json, reason, origin_uri, confidence, status, created_at, updated_at)
+                         VALUES (?1, ?2, 'entity_merge', ?3, ?4, ?5, 'ontology://entity-extract', 0.6, 'pending', ?6, ?6)",
+                        params![
+                            format!("prop_{}", ulid::Ulid::new()),
+                            workspace_id,
+                            existing_id,
+                            payload.to_string(),
+                            format!(
+                                "name similarity {sim:.2} >= {NAME_MERGE_PROPOSAL_THRESHOLD:.2} (document entity, no exact name match)"
+                            ),
+                            now,
+                        ],
+                    )?;
+                    merge_proposals += 1;
+                }
                 new_id
             }
         };
@@ -344,6 +394,7 @@ pub fn anchor_document_entities(
         anchor_edges: edges,
         relation_edges: rel_edges,
         relations_merged: merged,
+        merge_proposals,
     })
 }
 
@@ -947,5 +998,78 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1, "归并后只剩一条");
+    }
+
+    #[test]
+    fn anchor_creates_merge_proposal_for_similar_name() {
+        let c = conn();
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_a', 'ws', '产品', 'Claude Code', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        // "Claude Codes" 归一化 "claudecodes" vs "claudecode" → dice 18/19 ≈ 0.95 ≥ 0.85
+        let ents = vec![ExtractedEntity {
+            name: "Claude Codes".into(),
+            entity_type: "产品".into(),
+            relations: vec![],
+        }];
+        let rep = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
+        assert_eq!(rep.entities_created, 1);
+        assert_eq!(rep.merge_proposals, 1, "相似名 → entity_merge 提案入队");
+        let (kind, target, payload, status): (String, String, String, String) = c
+            .query_row(
+                "SELECT proposal_kind, target_id, payload_json, status FROM world_proposals",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "entity_merge");
+        assert_eq!(target, "ent_a", "target = 既有实体");
+        assert_eq!(status, "pending");
+        let pv: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(pv["existing_entity_id"], "ent_a");
+        assert_eq!(pv["existing_name"], "Claude Code");
+        assert_eq!(pv["basis"], "name_similarity_only");
+        assert!(pv["similarity"].as_f64().unwrap() >= 0.85, "{pv}");
+        let cand_id = pv["candidate"]["entity_id"].as_str().unwrap();
+        assert!(cand_id.starts_with("ent_") && cand_id != "ent_a", "{pv}");
+        // 实体仍照常入队锚定（不自动合并）：表内 2 实体
+        let n: i64 =
+            c.query_row("SELECT COUNT(*) FROM canonical_entities", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(n, 2);
+        // 幂等：同名重锚 → 去重表命中复用，不再新增提案
+        let rep2 = anchor_document_entities(&c, "ws", "doc2.md", &ents, "t").unwrap();
+        assert_eq!(rep2.entities_reused, 1);
+        assert_eq!(rep2.merge_proposals, 0, "重跑不重复入队");
+        let np: i64 =
+            c.query_row("SELECT COUNT(*) FROM world_proposals", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(np, 1);
+    }
+
+    #[test]
+    fn anchor_no_proposal_for_dissimilar_name() {
+        let c = conn();
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_a', 'ws', '人', '伍培境', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        let ents = vec![ExtractedEntity {
+            name: "卷屋科技".into(),
+            entity_type: "组织".into(),
+            relations: vec![],
+        }];
+        let rep = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
+        assert_eq!(rep.entities_created, 1);
+        assert_eq!(rep.merge_proposals, 0, "不相似 → 不提案");
+        let n: i64 =
+            c.query_row("SELECT COUNT(*) FROM world_proposals", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(n, 0);
     }
 }

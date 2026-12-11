@@ -281,9 +281,13 @@ fn approve_link(
     ))
 }
 
-/// entity_merge 批准：候选实体（经 xref 的 system_id+external_pk 定位）
-/// 并入既有实体——xref 重锚定、别名/匹配键并集、候选实体删除。
-/// payload: {"candidate":{"system_id","external_pk",...},"existing_entity_id"}
+/// entity_merge 批准：候选实体并入既有实体——xref 与锚定边重锚定、
+/// 别名/匹配键并集、候选实体删除（删除前边已重锚定/去重，无悬空边）。
+/// 候选定位两路：`candidate.entity_id`（文档实体提案，无 xref，
+/// [`crate::ontology::entity_extract`] 锚定 pass 产生）优先；否则
+/// xref 的 system_id+external_pk（connector 注册路径）。
+/// payload: {"candidate":{"entity_id"|"system_id"+"external_pk","canonical_name",...},
+///           "existing_entity_id"}
 fn approve_entity_merge(
     conn: &mut Connection,
     workspace_id: &str,
@@ -295,12 +299,15 @@ fn approve_entity_merge(
         .as_str()
         .ok_or_else(|| CogMemError::Invalid("missing existing_entity_id".into()))?
         .to_string();
-    let system_id = v["candidate"]["system_id"]
-        .as_str()
-        .ok_or_else(|| CogMemError::Invalid("missing candidate.system_id".into()))?;
-    let external_pk = v["candidate"]["external_pk"]
-        .as_str()
-        .ok_or_else(|| CogMemError::Invalid("missing candidate.external_pk".into()))?;
+    let candidate_entity_id = v["candidate"]["entity_id"].as_str().map(str::to_string);
+    let system_id = v["candidate"]["system_id"].as_str();
+    let external_pk = v["candidate"]["external_pk"].as_str();
+    if candidate_entity_id.is_none() && (system_id.is_none() || external_pk.is_none()) {
+        return Err(CogMemError::Invalid(
+            "entity_merge payload needs candidate.entity_id or candidate.system_id + external_pk"
+                .into(),
+        ));
+    }
 
     let existing: Option<(String, String, String)> = conn
         .query_row(
@@ -316,23 +323,34 @@ fn approve_entity_merge(
         )));
     };
 
-    // 候选实体：经 xref (system_id, external_pk) 定位（register_instance 已为其建实体+xref）
-    let candidate: Option<(String, String, String, String)> = conn
-        .query_row(
-            "SELECT x.canonical_entity_id, e.canonical_name, e.aliases_json, e.match_keys_json
-             FROM entity_xref x JOIN canonical_entities e
-               ON e.id = x.canonical_entity_id AND e.workspace_id = x.workspace_id
-             WHERE x.workspace_id = ?1 AND x.system_id = ?2 AND x.external_pk = ?3
-               AND x.canonical_entity_id != ?4
-             LIMIT 1",
-            params![workspace_id, system_id, external_pk, existing_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok();
+    // 候选实体：entity_id 路直接按 id 定位（文档实体提案）；xref 路经
+    // (system_id, external_pk) 定位（register_instance 已为其建实体+xref）
+    let candidate: Option<(String, String, String, String)> = match &candidate_entity_id {
+        Some(cid) => conn
+            .query_row(
+                "SELECT id, canonical_name, aliases_json, match_keys_json FROM canonical_entities
+                 WHERE workspace_id = ?1 AND id = ?2 AND id != ?3",
+                params![workspace_id, cid, existing_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok(),
+        None => conn
+            .query_row(
+                "SELECT x.canonical_entity_id, e.canonical_name, e.aliases_json, e.match_keys_json
+                 FROM entity_xref x JOIN canonical_entities e
+                   ON e.id = x.canonical_entity_id AND e.workspace_id = x.workspace_id
+                 WHERE x.workspace_id = ?1 AND x.system_id = ?2 AND x.external_pk = ?3
+                   AND x.canonical_entity_id != ?4
+                 LIMIT 1",
+                params![workspace_id, system_id.unwrap_or(""), external_pk.unwrap_or(""), existing_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok(),
+    };
     let Some((candidate_id, candidate_name, candidate_aliases, candidate_keys)) = candidate else {
-        return Err(CogMemError::Conflict(format!(
-            "no separate candidate entity for {system_id}/{external_pk} (already merged?)"
-        )));
+        return Err(CogMemError::Conflict(
+            "candidate entity not found (already merged?)".into(),
+        ));
     };
 
     // xref 重锚定
@@ -370,7 +388,31 @@ fn approve_entity_merge(
             serde_json::to_string(&merged)?, serde_json::to_string(&keys)?, now(),
         ],
     )?;
-    // 候选实体已空 → 删除
+    // 文档实体携带锚定边：候选的 ontology_anchor 边重锚到既有实体（connector
+    // 路径候选无边 → no-op），重锚后同键边去重（保留 id 较小者），再删候选
+    // 实体——删除后无悬空边。
+    let mut edges_reanchored = conn.execute(
+        "UPDATE cognitive_edges SET from_id = ?3
+         WHERE workspace_id = ?1 AND from_id = ?2 AND edge_family = 'ontology_anchor'",
+        params![workspace_id, candidate_id, existing_id],
+    )?;
+    edges_reanchored += conn.execute(
+        "UPDATE cognitive_edges SET to_id = ?3
+         WHERE workspace_id = ?1 AND to_id = ?2 AND edge_family = 'ontology_anchor'",
+        params![workspace_id, candidate_id, existing_id],
+    )?;
+    let dupes_removed = conn.execute(
+        "DELETE FROM cognitive_edges WHERE id IN (
+           SELECT e.id FROM cognitive_edges e
+           JOIN cognitive_edges d
+             ON d.workspace_id = e.workspace_id AND d.edge_family = e.edge_family
+            AND d.from_id = e.from_id AND d.to_id = e.to_id
+            AND d.edge_kind = e.edge_kind AND d.id < e.id
+           WHERE e.workspace_id = ?1 AND (e.from_id = ?2 OR e.to_id = ?2)
+         )",
+        params![workspace_id, existing_id],
+    )?;
+    // 候选实体删除（锚定边已重锚定/去重）
     conn.execute(
         "DELETE FROM canonical_entities WHERE workspace_id = ?1 AND id = ?2",
         params![workspace_id, candidate_id],
@@ -381,6 +423,8 @@ fn approve_entity_merge(
             "merged_candidate": candidate_id,
             "into_entity": existing_id,
             "aliases": merged,
+            "edges_reanchored": edges_reanchored,
+            "dupes_removed": dupes_removed,
         }),
         existing_id,
     ))
@@ -776,6 +820,83 @@ mod tests {
             approve_proposal(&mut c, "ws", &pid2),
             Err(CogMemError::Conflict(_))
         ));
+    }
+
+    /// 文档实体提案（candidate.entity_id 路，无 xref）：锚定边重锚定 +
+    /// 同键去重后删候选——无悬空边。
+    #[test]
+    fn entity_merge_approval_reanchors_doc_entity_edges() {
+        let mut c = conn();
+        for (id, name) in [("ent_a", "Claude Code"), ("ent_b", "Claude Codes")] {
+            c.execute(
+                "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+                 VALUES (?1, 'ws', '产品', ?2, '[]', '{}', 't')",
+                params![id, name],
+            )
+            .unwrap();
+        }
+        // 锚定边：u1 同时提及两者（合并后重复），u2 仅提及候选
+        for (eid, f, t) in [
+            ("ce1", "u1", "ent_a"),
+            ("ce2", "u1", "ent_b"),
+            ("ce3", "u2", "ent_b"),
+        ] {
+            c.execute(
+                "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+                 VALUES (?1, 'ws', ?2, ?3, 'ontology_anchor', 'mentions', 0.8, 't')",
+                params![eid, f, t],
+            )
+            .unwrap();
+        }
+        let payload = serde_json::json!({
+            "candidate": {"entity_id": "ent_b", "canonical_name": "Claude Codes", "object_type": "产品"},
+            "existing_entity_id": "ent_a",
+            "existing_name": "Claude Code",
+            "similarity": 0.95,
+            "basis": "name_similarity_only",
+        });
+        let pid = insert_proposal(&mut c, "ws", "entity_merge", "ent_a", &payload, "r", "o", 0.6).unwrap();
+        let report = approve_proposal(&mut c, "ws", &pid).unwrap();
+        assert!(report.applied);
+        assert_eq!(report.result["merged_candidate"], "ent_b");
+        assert_eq!(report.result["into_entity"], "ent_a");
+        assert_eq!(report.result["edges_reanchored"], 2, "ce2/ce3 重锚");
+        assert_eq!(report.result["dupes_removed"], 1, "ce1/ce2 重复 mentions 去重");
+        // 候选实体已删、无悬空边
+        let cand: i64 = c
+            .query_row("SELECT COUNT(*) FROM canonical_entities WHERE id='ent_b'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cand, 0);
+        let dangling: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges WHERE from_id='ent_b' OR to_id='ent_b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dangling, 0);
+        // 剩余 mentions：ce1(u1→ent_a 保留)、ce3(u2→ent_a 重锚)
+        let mut left: Vec<(String, String)> = c
+            .prepare("SELECT id, from_id FROM cognitive_edges WHERE edge_kind='mentions' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                ("ce1".to_string(), "u1".to_string()),
+                ("ce3".to_string(), "u2".to_string())
+            ]
+        );
+        // 别名并集：候选规范名并入既有别名
+        let aliases: String = c
+            .query_row("SELECT aliases_json FROM canonical_entities WHERE id='ent_a'", [], |r| r.get(0))
+            .unwrap();
+        let av: Vec<String> = serde_json::from_str(&aliases).unwrap();
+        assert!(av.iter().any(|a| a == "Claude Codes"), "{aliases}");
     }
 
     #[test]

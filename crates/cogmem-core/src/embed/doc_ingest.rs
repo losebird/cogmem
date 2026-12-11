@@ -8,14 +8,16 @@
 //! - 幂等：`content_sha256` 相同即跳过（重复摄取零新增）；
 //! - RYOW：投影事件推 Outbox，摄取返回即可检索。
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-use crate::error::Result;
+use crate::error::{CogMemError, Result};
 use crate::store::projection::ProjectionEvent;
 use crate::store::redact::{redact_text, sha256_hex};
 
-use super::doc_parser::parse_document;
+use super::doc_parser::{parse_document, DocChunk};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IngestReport {
@@ -63,6 +65,15 @@ pub fn ingest_document_with_meta(
     meta: Option<&DocMeta>,
 ) -> Result<IngestReport> {
     let chunks = parse_document(filename, bytes)?;
+    // 重复语料闸门（2026-12-11 真案：整页平铺水印被解析器与正文交错抽出，
+    // 标题行塌缩到同一短词组 → 22 块重复垃圾入档）。整篇清晰拒绝而非静默
+    // 丢块：治理可见、操作者据此决定重导源（铁律 8 同律）。
+    if is_repetitive_corpus(&chunks) {
+        return Err(CogMemError::Invalid(format!(
+            "repetitive corpus: {} sections parsed but titles collapse onto a repeated short phrase (watermark/banner artifact in source); re-export without tiled banners/watermarks",
+            chunks.len()
+        )));
+    }
     let doc_id = upsert_document_registry(conn, workspace_id, filename, now, meta)?;
     let mut inserted = 0usize;
     let mut skipped = 0usize;
@@ -199,6 +210,35 @@ fn upsert_document_registry(
         params![doc_id, workspace_id, filename, from, to, sup, origin, now],
     )?;
     Ok(doc_id)
+}
+
+/// 重复语料判定（闸门单一真相）：≥3 块 且 ≥30% 块共用同一标题 且 该标题
+/// ≥6 字符 且 该标题在「标题+正文」重构源中出现 ≥3 次。四信号共同指向
+/// 一类产物：平铺水印/重复横幅被解析器当正文抽出（标题行重复 + 词组渗入
+/// 正文）。确定性、零 LLM、无随机（与底座铁律一致）。
+///
+/// 边界（如实记录）：≥30% 节共用同一 ≥6 字符标题的文档即使正文合法也
+/// 会被拒绝——拒绝是可见错误而非静默丢失，操作者据此判断；单块退化的
+/// 文档不覆盖（无逐节标题信号可依据）。
+fn is_repetitive_corpus(chunks: &[DocChunk]) -> bool {
+    if chunks.len() < 3 {
+        return false;
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in chunks {
+        *counts.entry(c.title.as_str()).or_insert(0) += 1;
+    }
+    let Some((top, n)) = counts.into_iter().max_by_key(|(_, n)| *n) else {
+        return false;
+    };
+    if n * 10 < chunks.len() * 3 || top.chars().count() < 6 {
+        return false;
+    }
+    let source: String = chunks
+        .iter()
+        .map(|c| format!("{}\n{}\n", c.title, c.text))
+        .collect();
+    source.matches(top).count() >= 3
 }
 
 /// gist = 标题 + 首行摘要（检索命中面）。
@@ -415,6 +455,54 @@ mod tests {
         }
         let hits = crate::store::backup::search(&c, "ws", "螺旋藻", None).unwrap();
         assert!(!hits.is_empty(), "mid-chunk keyword must be searchable");
+    }
+
+    /// 水印/横幅产物（2026-12-11 真案形态）：平铺词组渗入正文、标题行塌缩
+    /// 到同一短词组 → 整篇清晰拒绝，零注册、零落块、零事件。
+    #[test]
+    fn watermarked_banner_corpus_is_rejected() {
+        let mut c = conn();
+        let mut outbox = Vec::new();
+        let banner = "卷屋科技 五十倍";
+        let mut md = String::new();
+        for i in 0..6 {
+            md.push_str(&format!(
+                "## {banner}\n设计{i}卷屋科技 五十倍测试{i}倍卷屋科技 五十倍反馈{i}滞后卷屋科技\n"
+            ));
+        }
+        let e = ingest_document(&mut c, "ws", "deck.md", md.as_bytes(), "t", &mut outbox)
+            .expect_err("banner corpus must be rejected");
+        assert!(e.to_string().contains("repetitive corpus"), "{e}");
+        assert!(outbox.is_empty());
+        let units: i64 = c
+            .query_row("SELECT COUNT(*) FROM semantic_units", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(units, 0);
+        let docs: i64 = c
+            .query_row("SELECT COUNT(*) FROM ingested_documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(docs, 0, "rejected doc must not register");
+    }
+
+    /// 对照：标题各异的多节文档不受闸门影响（闸门只命中标题塌缩形态）。
+    #[test]
+    fn diverse_title_sections_still_ingest() {
+        let mut c = conn();
+        let mut outbox = Vec::new();
+        let md = "# 制度\n\n## 总则\n\n甲规则关键词甲。\n\n## 报销\n\n报销单须附发票影像。\n\n## 红线\n\n采购关键字触发预检人类兜底。\n";
+        let rep = ingest_document(&mut c, "ws", "d.md", md.as_bytes(), "t", &mut outbox).unwrap();
+        assert!(rep.inserted >= 3, "{:?}", rep);
+        assert_eq!(rep.skipped_duplicate + rep.inserted, rep.chunks);
+    }
+
+    /// 边界：仅 2 块同标题（<3）不触发闸门——短文档无逐节信号依据。
+    #[test]
+    fn two_same_title_chunks_not_gated() {
+        let mut c = conn();
+        let mut outbox = Vec::new();
+        let md = "## 卷屋科技 五十倍说明\n\n第一段内容卷屋科技 五十倍卷屋科技 五十倍。\n\n## 卷屋科技 五十倍说明\n\n第二段内容卷屋科技 五十倍卷屋科技 五十倍。\n";
+        let rep = ingest_document(&mut c, "ws", "s.md", md.as_bytes(), "t", &mut outbox).unwrap();
+        assert_eq!(rep.inserted, 2, "{:?}", rep);
     }
 
     #[test]

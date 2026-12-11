@@ -425,3 +425,71 @@ async fn parser_service_put_validation() {
     assert_eq!(v["timeout_secs"], 1);
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+/// 资料视图与清理一致（2026-12-11 水印发文清理配套）：软删后
+/// list_documents 不得再计数已removed块——否则知识库清掉了、资料
+/// 视图仍显示被清理文档的块数。
+#[tokio::test]
+async fn purged_document_drops_from_list() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let app = router(env.state.clone());
+    let md = "# 制度\n\n## 总则\n\n甲规则关键词甲。\n\n## 报销\n\n报销单须附发票影像。\n";
+    let r = app
+        .clone()
+        .oneshot(ingest_req(&admin, "purge-me.md", md, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // purge 前：资料视图在位（防末断言真空通过）
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/ingest/documents", Some(admin.as_str()), None))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let docs = v["documents"].as_array().cloned().unwrap_or_default();
+    assert_eq!(docs.len(), 1, "{docs:?}");
+    assert_eq!(docs[0]["chunks"], 2, "{docs:?}");
+
+    // 取块 id → 软删
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/memories?limit=50", Some(admin.as_str()), None))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let ids: Vec<String> = v["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/digest/cleanup/apply",
+            Some(admin.as_str()),
+            Some(json!({"ids": ids, "action": "delete", "idempotency_key": "t-purge-list"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 资料视图：整篇退出（group-by 无存活块）
+    let r = app
+        .oneshot(req("GET", "/v1/ingest/documents", Some(admin.as_str()), None))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let docs = v["documents"].as_array().cloned().unwrap_or_default();
+    assert!(
+        docs.is_empty(),
+        "purged doc must drop from materials list: {docs:?}"
+    );
+    std::fs::remove_dir_all(&env.dir).ok();
+}

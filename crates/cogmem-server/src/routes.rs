@@ -1384,6 +1384,7 @@ async fn list_documents(State(state): State<AppState>, Query(q): Query<Documents
                       ON d.workspace_id = semantic_units.workspace_id
                      AND d.filename = json_extract(semantic_units.metadata_json, '$.filename')
               WHERE semantic_units.workspace_id = ?1 AND semantic_units.unit_type = 'context'
+                AND semantic_units.lifecycle_state != 'removed'
               GROUP BY f ORDER BY last DESC",
         )?;
         let now = cogmem_core::store::actor::now_rfc3339();

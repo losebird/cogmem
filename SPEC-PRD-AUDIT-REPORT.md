@@ -185,3 +185,13 @@
 - **实现**：凭据新增 `embedding_base_url` 可选字段（serde default，旧文件兼容）——显式配置时向量档独立指向该 OpenAI 兼容服务（与 LLM 方言解耦，Messages 方言门不再约束）；未配置回落 `base_url` + 方言规则（既有行为，存量测试原样护栏）。settings API 透传，GET 只回显在位与否（`embedding_base_url_set`，与 `base_url_set` 同口径）；设置页 ProviderPanel 新增字段（zh/en 727 键完整）。
 - **验证**：embeddings 新 E2E（anthropic + 显式 base → rebuild 走通；缺 base → 方言门清晰拒绝）+ p9 透传/回显测试。core 178+24、server 全量（embeddings 4 / p9 7）全绿；tsc 干净；bundle 重焊 index-Di52YSY7.js。
 - **活体验证（2026-12-10 夜，三证收口）**：本地 Ollama v0.40.19 部署 embeddinggemma-2:740m（1.3GB，768 维，RTX 5060 Ti 16GB 与 strata 网关共存）；凭据配 `embedding_base_url=http://127.0.0.1:11434/v1` + `embedding_model=embeddinggemma-2:740m` → `POST /v1/embed/rebuild` **58/58 活跃单元向量化**（3231 tokens 计量入当日；再跑 embedded=0 幂等）；diagnostics embeddings 节在位。**A/B 活体对照**：查询「产品订阅定价策略怎么定」（与目标记忆「取消AI用量收费的商业模式设计」字面零字符重叠）——向量档 20 命中（目标第 6），临时摘除 embedding_model 的纯 BM25 对照 **0 命中**（词面检索的盲区正是向量层增量价值）；chat 消费路径 mode=llm 不降级、20 引用、答案正确引用决策。
+
+---
+
+## 摄取质量闸门（重复语料拒绝，2026-12-11）
+
+- **现象与根因**：操作者导入的「AI Agent 软件生产与组织重构_卷屋科技_0531」PDF（Docling 路径）整页平铺水印「卷屋科技 五十倍」，被解析器与正文交错抽出——重构源仅 1.3KB、22 个 `##` 标题（16 个塌缩到水印词组）、真实内容碎成语片。摄取管道**无质量闸门**，把 22 块重复垃圾原样入档为 active 记忆（知识库/检索/feed/向量预算全受染）。与波三「漏了第二条入库入口」同族缺陷：蒸馏 `extract()` 与 `surprise_gate` 有机器形态闸，文档摄取路径漏。
+- **修复**（咽喉点 `doc_ingest::ingest_document_with_meta`）：重复语料闸门 `is_repetitive_corpus`——≥3 块 且 ≥30% 块共用同一标题 且 标题 ≥6 字符 且 该标题在「标题+正文」重构源中出现 ≥3 次（确定性、零 LLM）；命中**整篇清晰拒绝**（400，治理可见、操作者据此重导源，不静默丢块）。边界如实记录：≥30% 节共用同一 ≥6 字符标题的文档即使正文合法也拒；单块退化不覆盖。
+- **度量留痕**：逐块/逐行重复密度指标实测后否决——宽列重复行合法表格 0.41 高于汤最低 0.23、短行必然膨胀比值，通用汤检测器对单样本必过拟合；文档级标题塌缩信号是稳定可分量。
+- **配套**：`list_documents` 补 `lifecycle_state != 'removed'` 过滤（否则清理后资料视图仍计数被清块）。测试：core +3（水印拒绝/标题各异对照/两块边界）、server +1（软删后资料视图整篇退出）。
+- **数据治理与活体**：22 条水印块经 `/v1/digest/cleanup/apply` 软删（幂等键 `purge-watermarked-soup-20261211`，ok=22）；隔离 home 活体：水印发文 → 400 `repetitive corpus`、正常文档 → 200 落 3 块；真实库 active 58→36、资料视图仅余 fulltest.md。

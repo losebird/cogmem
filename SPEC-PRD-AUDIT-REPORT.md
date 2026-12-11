@@ -533,3 +533,38 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   门槛）；标题变体对的幸存方按度/ id 规则可能与「更可读名」直觉相左（候选名
   经别名并集保留，不丢失）；扫描为手动触发（无周期自动扫——治理动作有意
   人控，同 backfill 先例）。
+
+---
+
+## 记忆↔文档实体桥接（记忆创建时名匹配锚定 + 回填，2026-12-12 用户拍板）
+
+最大剩余结构项收尾：记忆层（observe/propose）与文档实体层此前互不相通。
+
+- **动机**：实体层闭环刚完成（提取→锚定提案→追溯扫描→审查 UI），但记忆仍
+  不参与实体锚定——实体辅助检索不跨层，实体详情/ContextPack 只见文档单元。
+  用户拍板桥接。
+- **机制**（确定性、零 LLM、检索侧零改动）：
+  - **core**：`anchor_memory_entities`——`match_entities` 确定性名匹配 →
+    mentions 边（按对幂等；置信度与文档 mentions 同档，名包含是直接证据）。
+    两条记忆创建路径挂钩：surprise gate `learn_semantic` + `propose_memory`
+    （**fail-soft**——锚定失败不影响记忆落档，回填可补，铁律 8 降级不假装）。
+    `backfill_memory_anchors` 扫全部 learning 单元（覆盖 distill/evolves 等
+    未挂钩路径与桥接前存量；实体集增长后重跑补新命中）。
+  - **server**：`POST /v1/graph/entities/anchor-memories`（admin 档 + 断言）。
+  - **检索跨层零改动**：`anchored_units` 无 origin 过滤——记忆单元同口径进入
+    search via_entity 扩展、实体详情与 ContextPack（entity_search fixture
+    扩展证明：文档+记忆单元同经实体扩展召回，词面零重叠）。
+- **测试**：core +3（锚定幂等/回填仅扫 learning/gate 钩子），core 208+24、
+  server 22 目标全绿（graph_api +1：回填计数/图谱可见/文档单元不触碰/幂等/
+  read_only 403）。
+- **活体验证**（隔离实例全真实路径，证据
+  .verify-evidence/2026-12-12-memory-entity-bridge.md）：注册实体 → observe
+  记忆命中 → gate 学习 + **创建钩子锚定**（1 边）→ observe 记忆提及不存在
+  实体 → 学习但无锚定（诚实无悬空）→ 注册实体 → **回填补锚定旧记忆**
+  （{scanned:2, anchored:1, created:1}）→ 重跑幂等（0 新增）。真实库首跑：
+  daemon 重启（16428:60661），11 条 learning 记忆、2 条锚定（+2 边，
+  overview mentions 317→319）。
+- **边界（如实记录）**：仅 gate/propose 两条主路径挂钩——distill/evolves 等
+  路径靠手动回填（幂等可重跑）；名匹配为确定性词面口径（与文档锚定匹配同
+  基线，无 LLM 语义扩展）；记忆 gist 为锚定文本（delta 来源说明不参与）；
+  回填为手动触发（治理动作有意人控，同 merge-scan 先例）。

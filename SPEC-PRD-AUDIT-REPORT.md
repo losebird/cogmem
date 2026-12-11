@@ -424,3 +424,38 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   修复存量可见重复；同义组/反义表为代码常量（扩表需发版，无运行时配置）；治理仅在
   锚定 pass 末尾 + backfill 受理时触发（无周期清扫）；词表统计显示关系词原始形
   （规范形只用于治理决策，不在统计面呈现）。
+
+---
+
+## 实体合并提案审查（entity_merge 结构化摘要 + 详情展开，2026-12-11 用户拍板）
+
+欠账盘点表第 7 项「实体别名/合并提案审查」实施。
+
+- **动机**：entity_merge 提案的后端链路早已齐备——entity_resolver 名称相似
+  （bigram_dice ≥0.85）且无确定性键匹配时自动入队，批准按 kind 分派执行
+  （xref 重锚定 + 别名/匹配键并集 + 候选实体删除），批审端点俱在——但提案队列
+  只有通用行（reason/JSON 片段）。合并是不可逆操作（候选实体删除），审查者
+  批准前看不到「谁并入谁、依据什么」。用户拍板补审查 UI。
+- **机制**（UI 波，后端零改动）：
+  - **结构化摘要**：entity_merge 行渲染「候选 → 既有 + 相似度 chip」——payload
+    自包含双侧名（resolver 写入 candidate.canonical_name/existing_name/similarity/
+    basis），无需服务端解算；agent 手供 payload 缺字段时退回通用呈现（宽容渲染）。
+    alias 行同步结构化（alias → object_id）。
+  - **详情展开**：「详情」按钮展开双侧实体定位（object_type/system_id/external_pk、
+    existing_entity_id）、依据与批准效果不可逆警告。
+  - **core 注释纠偏**：approve_proposal 旧注释称「其余 kind 当前明确拒绝」，与
+    按 kind 分派批准的代码矛盾（Phase 4 遗留文案）。
+- **测试**：ui-kit tsc + i18n（750 键）+ vite build 全绿；core proposal 11/11
+  （注释级改动编译验证）。后端行为零改动 → 无新增后端测试。
+- **活体验证**（隔离实例全真实用户路径，证据 .verify-evidence/2026-12-11-entity-merge-review.md）：
+  POST /v1/ontology/instances 同名两注册（不同 external_pk、无确定性键）→ resolver
+  自动提案（similarity 1.00、confidence 0.6、merge_proposal_id 随响应返回）→
+  GET /v1/proposals payload 双侧名自包含（与 UI 渲染字段一一对应）→
+  POST /v1/digest/batch approve ok=1（into/merged_candidate）→ GET /v1/graph/entities：
+  候选实体已删除、双 xref（pk-001/pk-002）重锚定既有实体且 verified=1；
+  /ui 服务本波新资源（index-CcwaxVDn.js）。
+- **边界（如实记录）**：真实库待审队列当前为空（register_instance 未在真实库跑过，
+  实体全部来自文档抽取）——审查面就绪，队列随 resolver/agent 提案填充；resolver
+  提案 confidence 0.6 < 0.85 → 不进「一键批准全部低风险」（不可逆合并须逐条核对，
+  已验证为预期治理属性）；agent 手供 payload 可能缺双侧名 → 退回通用呈现；
+  MCP 进程代码冻结依旧（本波 UI+注释，MCP 面无感）。

@@ -14,6 +14,7 @@ use axum::routing::{delete, get, post};
 use axum::Json;
 use cogmem_core::embed::doc_ingest::DocMeta;
 use cogmem_core::error::CogMemError;
+use cogmem_core::ontology::entity_extract;
 use cogmem_core::ontology::proposal;
 use cogmem_core::store::actor::ObserveRequest;
 use cogmem_core::store::{backup, vfs, working_memory};
@@ -1545,13 +1546,19 @@ async fn ingest_document(
         origin: Some("local".into()),
     };
     let engine = state.engine.clone();
+    let extract_ws = ws.clone();
+    let extract_filename = filename.clone();
     let fut = tokio::task::spawn_blocking(move || {
         engine
             .writer()
             .ingest_document_with_meta(&ws, &filename, &content_base64, Some(doc_meta))
     });
     match fut.await {
-        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
+        Ok(Ok(report)) => {
+            // 摄取后后台实体抽取锚定（无 LLM 自动跳过）
+            spawn_entity_extraction(&state, &extract_ws, &extract_filename);
+            (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response()
+        }
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }
@@ -1796,6 +1803,8 @@ async fn run_markdown_ingest(
     let ws = ws.to_string();
     let md_filename = md_filename.to_string();
     let via = via.to_string();
+    let extract_ws = ws.clone();
+    let extract_filename = md_filename.clone();
     let fut = tokio::task::spawn_blocking(move || {
         engine
             .writer()
@@ -1805,11 +1814,96 @@ async fn run_markdown_ingest(
         Ok(Ok(report)) => {
             let mut v = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             v["parsed_by"] = json!(via);
+            // 摄取后后台实体抽取锚定（知识图谱实体层；无 LLM 自动跳过）
+            spawn_entity_extraction(state, &extract_ws, &extract_filename);
             Ok(v)
         }
         Ok(Err(e)) => Err(e),
         Err(join) => Err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }
+}
+
+// ── 摄取后实体抽取锚定（知识图谱实体层：LLM 抽取 + 确定性锚定） ──────────
+
+/// 文档摄取后的 fire-and-forget 后台实体抽取：无 LLM → 跳过（fail-soft，铁律
+/// 8——抽取是增强、不阻断摄取）；有 LLM → spawn 后台任务从文档单元抽实体并
+/// 锚定（ontology_anchor 边）。失败仅日志、不影响摄取结果（摄取已提交）。
+fn spawn_entity_extraction(state: &AppState, ws: &str, filename: &str) {
+    if state.llm.is_none() {
+        return;
+    }
+    let st = state.clone();
+    let ws = ws.to_string();
+    let filename = filename.to_string();
+    tokio::spawn(async move {
+        run_entity_extraction(st, ws, filename).await;
+    });
+}
+
+/// 后台执行：文档单元 gist 拼接 → `llm.complete` 抽实体 → 解析 → 写者锚定
+/// （canonical_entities 去重 + ontology_anchor 边）。逐单元全文锚定在 core
+/// （[`entity_extract::anchor_document_entities`]），此处只做异步编排。
+async fn run_entity_extraction(state: AppState, ws: String, filename: String) {
+    use std::time::Duration;
+    const EXTRACT_TIMEOUT: Duration = Duration::from_secs(90);
+    const EXTRACTION_MAX_CHARS: usize = 20_000;
+    let Some(llm) = state.llm.clone() else { return };
+
+    // 1. 抽取输入：文档单元 gist 拼接（封顶，上下文友好）
+    let (engine, ws_r, filename_r) = (state.engine.clone(), ws.clone(), filename.clone());
+    let text = match tokio::task::spawn_blocking(move || {
+        let conn = engine.read_conn()?;
+        entity_extract::document_extraction_text(&conn, &ws_r, &filename_r, EXTRACTION_MAX_CHARS)
+    })
+    .await
+    {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "entity extraction: unit read failed");
+            return;
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "entity extraction: read join failed");
+            return;
+        }
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+
+    // 2. LLM 抽取（synthesis 模型；token 计入当日计量）
+    let prompt = entity_extract::extraction_prompt(&text);
+    let reply = match tokio::time::timeout(EXTRACT_TIMEOUT, llm.complete(&prompt, true)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "entity extraction: llm failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("entity extraction: llm timeout");
+            return;
+        }
+    };
+    state.metrics.add_llm_tokens(reply.input_tokens + reply.output_tokens);
+
+    // 3. 解析 → 写者锚定（确定性名匹配，Zero-LLM）
+    let entities = entity_extract::parse_entities(&reply.text);
+    if entities.is_empty() {
+        return;
+    }
+    let engine = state.engine.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let now = cogmem_core::store::actor::now_rfc3339();
+        let result = engine.writer().write_json(move |conn| {
+            let rep = entity_extract::anchor_document_entities(conn, &ws, &filename, &entities, &now)?;
+            serde_json::to_value(rep).map_err(Into::into)
+        });
+        if let Err(e) = &result {
+            tracing::debug!(error = %e, "entity extraction: anchor write failed");
+        }
+        result
+    })
+    .await;
 }
 
 /// `POST /v1/digest/batch` — 批量裁决（admin；idempotency_key 重放返回既有结果）。

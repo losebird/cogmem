@@ -2,6 +2,7 @@
 //! 多跳查询规划、单调严格规则合并与求值、HATEOAS 可供性。
 
 pub mod affordance;
+pub mod entity_extract;
 pub mod entity_resolver;
 pub mod hop_planner;
 pub mod inspect;

@@ -1,0 +1,405 @@
+//! 文档实体抽取锚定（LLM 抽取 + 确定性锚定，知识图谱实体层）。
+//!
+//! 管道（文档摄取后，由 routes 层异步编排）：`LlmRouter::complete` 从文档抽
+//! 关键实体 → [`parse_entities`] 解析 → [`anchor_document_entities`] 按归一化
+//! 名去重写 `canonical_entities` + 逐单元名匹配写 `ontology_anchor` 边
+//! （unit↔entity）。共享同一实体的单元由此在图谱中连通（unit—entity—unit），
+//! 知识图谱实体层自然涌现，无需显式关系抽取。
+//!
+//! Zero-LLM 边界：实体「发现」依赖 LLM（routes 层）；去重 + 锚定匹配
+//! （[`anchor_document_entities`]）是确定性名匹配（[`normalize_name`] + 子串
+//! 包含），无模型依赖。LLM 不可用则跳过抽取（fail-soft，文档簇仍在，铁律 8）。
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+use crate::error::Result;
+use crate::ontology::entity_resolver::normalize_name;
+
+/// LLM 抽取出的单个实体（名 + 类型）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedEntity {
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub entity_type: String,
+}
+
+/// 实体类型兜底（LLM 未给 type 时）。
+const DEFAULT_ENTITY_TYPE: &str = "概念";
+/// 锚定/建实体用的最小归一化名长度（低于此视为噪声，不建实体、不锚定）。
+const MIN_ANCHOR_NAME_CHARS: usize = 2;
+/// ontology_anchor 边置信度（LLM 抽取 + 名精确包含的强证据）。
+const ANCHOR_CONFIDENCE: f64 = 0.8;
+
+/// 抽取提示词：从文档文本抽关键实体，输出严格 JSON 数组（无解释、无围栏）。
+pub fn extraction_prompt(document_text: &str) -> String {
+    format!(
+        "从以下文档内容抽取关键实体（人名、组织/机构、产品、技术概念、地点等）。\n\
+         要求：只输出一个 JSON 数组，每个元素为 {{\"name\": \"实体名\", \"type\": \"类型\"}}；\n\
+         类型用简练中文词（人/组织/产品/概念/地点 等）；最多 30 个、按重要性排序；\n\
+         跳过过于宽泛的常见词（如「内容」「数据」「文档」「技术」）；不要输出任何解释或 markdown 围栏。\n\n\
+         文档内容：\n{document_text}"
+    )
+}
+
+/// 解析 LLM 输出为实体列表。容忍 markdown 围栏与前后噪声：截取首个 `[` 至
+/// 末个 `]` 按 JSON 数组解析；无名元素丢弃、空 type 兜底为「概念」。
+pub fn parse_entities(llm_output: &str) -> Vec<ExtractedEntity> {
+    let s = llm_output.trim();
+    let (Some(a), Some(b)) = (s.find('['), s.rfind(']')) else {
+        return Vec::new();
+    };
+    if b <= a {
+        return Vec::new();
+    }
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&s[a..=b]).unwrap_or_default();
+    parsed
+        .into_iter()
+        .filter_map(|v| {
+            let name = v.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let entity_type = v
+                .get("type")
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(DEFAULT_ENTITY_TYPE);
+            Some(ExtractedEntity {
+                name: name.to_string(),
+                entity_type: entity_type.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// 锚定报告。
+#[derive(Debug, Clone, Serialize)]
+pub struct AnchorReport {
+    /// 新建 canonical_entities 数。
+    pub entities_created: usize,
+    /// 复用既有实体数（归一化名命中）。
+    pub entities_reused: usize,
+    /// 扫描的文档单元数。
+    pub units_scanned: usize,
+    /// 新增 ontology_anchor 边数。
+    pub anchor_edges: usize,
+}
+
+/// 抽取实体去重入库 + 文档单元锚定（同步，经写者 Actor 调用）。
+///
+/// 1. 逐实体按归一化名（canonical_name + aliases）去重：命中 → 复用；否则新建
+///    canonical_entity（object_type = LLM 类型）。
+/// 2. 扫文档单元（origin 前缀 `ingest://{filename}#`、active/draft 未静音），
+///    gist+delta 归一化后子串包含匹配实体归一化名（≥ [`MIN_ANCHOR_NAME_CHARS`]）
+///    → 写 ontology_anchor 边（unit↔entity，kind='mentions'）。幂等：已存在边跳过。
+///
+/// 单元扫描在 Rust 做前缀过滤而非 `LIKE 'ingest://{filename}%'`：文件名常含 `_`
+/// （LIKE 单字符通配）会误配（与 graph::link_document_chains 同坑）。
+pub fn anchor_document_entities(
+    conn: &Connection,
+    workspace_id: &str,
+    filename: &str,
+    entities: &[ExtractedEntity],
+    now: &str,
+) -> Result<AnchorReport> {
+    // 1. 既有实体去重表：归一化名 → entity_id（canonical_name + aliases 都收）
+    let mut by_norm: HashMap<String, String> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT id, canonical_name, aliases_json FROM canonical_entities WHERE workspace_id = ?1",
+        )?;
+        for row in s.query_map(params![workspace_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, name, aliases_json) = row?;
+            let aliases: Vec<String> =
+                serde_json::from_str(&aliases_json).unwrap_or_default();
+            for form in std::iter::once(name).chain(aliases) {
+                let n = normalize_name(&form);
+                if n.chars().count() >= MIN_ANCHOR_NAME_CHARS {
+                    by_norm.entry(n).or_insert_with(|| id.clone());
+                }
+            }
+        }
+    }
+
+    // 2. 实体去重入库 → (展示名, 归一化名, entity_id)
+    let mut created = 0usize;
+    let mut reused = 0usize;
+    let mut resolved: Vec<(String, String, String)> = Vec::new();
+    for e in entities {
+        let norm = normalize_name(&e.name);
+        if norm.chars().count() < MIN_ANCHOR_NAME_CHARS {
+            continue; // 过短名视为噪声
+        }
+        let entity_id = match by_norm.get(&norm) {
+            Some(id) => {
+                reused += 1;
+                id.clone()
+            }
+            None => {
+                let new_id = format!("ent_{}", ulid::Ulid::new());
+                conn.execute(
+                    "INSERT INTO canonical_entities
+                     (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, '[]', '{}', ?5)",
+                    params![new_id, workspace_id, e.entity_type, e.name, now],
+                )?;
+                by_norm.insert(norm.clone(), new_id.clone());
+                created += 1;
+                new_id
+            }
+        };
+        resolved.push((e.name.clone(), norm, entity_id));
+    }
+
+    // 3. 扫文档单元（Rust 前缀过滤，规避 `_` LIKE 通配误配）
+    let prefix = format!("ingest://{filename}#");
+    let mut us = conn.prepare(
+        "SELECT id, origin_uri, gist, delta FROM semantic_units
+         WHERE workspace_id = ?1 AND lifecycle_state IN ('active','draft') AND muted = 0
+           AND origin_uri LIKE 'ingest://%'",
+    )?;
+    let units: Vec<(String, String)> = us
+        .query_map(params![workspace_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .filter(|(_, origin, _, _)| origin.starts_with(&prefix))
+        .map(|(id, _, gist, delta)| (id, format!("{gist} {}", delta.unwrap_or_default())))
+        .collect();
+
+    // 4. 既有 anchor 边（幂等跳过）
+    let mut existing_edges: HashSet<(String, String)> = HashSet::new();
+    {
+        let mut es = conn.prepare(
+            "SELECT from_id, to_id FROM cognitive_edges
+             WHERE workspace_id = ?1 AND edge_family = 'ontology_anchor'",
+        )?;
+        for row in es.query_map(params![workspace_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            if let Ok(p) = row {
+                existing_edges.insert(p);
+            }
+        }
+    }
+
+    // 5. 逐单元 × 实体 名匹配 → ontology_anchor 边
+    let mut edges = 0usize;
+    for (unit_id, text) in &units {
+        let hay = normalize_name(text);
+        for (ename, enorm, entity_id) in &resolved {
+            if !hay.contains(enorm.as_str()) {
+                continue;
+            }
+            let pair = (unit_id.clone(), entity_id.clone());
+            if existing_edges.contains(&pair) {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO cognitive_edges
+                 (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'ontology_anchor', 'mentions', ?5, ?6, ?7)",
+                params![
+                    format!("ce_{}", ulid::Ulid::new()),
+                    workspace_id,
+                    unit_id,
+                    entity_id,
+                    ANCHOR_CONFIDENCE,
+                    format!("LLM抽取实体「{ename}」名匹配锚定"),
+                    now,
+                ],
+            )?;
+            existing_edges.insert(pair);
+            edges += 1;
+        }
+    }
+
+    Ok(AnchorReport {
+        entities_created: created,
+        entities_reused: reused,
+        units_scanned: units.len(),
+        anchor_edges: edges,
+    })
+}
+
+/// 拼文档单元 gist 为抽取输入（origin 前缀 `ingest://{filename}#`、按 id 序
+/// ≈ 文档序），封顶 `max_chars`（上下文友好）。抽取用 gist 控成本，锚定
+/// （[`anchor_document_entities`]）扫全文——两者口径有意不同。
+pub fn document_extraction_text(
+    conn: &Connection,
+    workspace_id: &str,
+    filename: &str,
+    max_chars: usize,
+) -> Result<String> {
+    let prefix = format!("ingest://{filename}#");
+    let mut stmt = conn.prepare(
+        "SELECT origin_uri, gist FROM semantic_units
+         WHERE workspace_id = ?1 AND lifecycle_state IN ('active','draft') AND muted = 0
+           AND origin_uri LIKE 'ingest://%' ORDER BY id",
+    )?;
+    let mut parts: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for row in stmt.query_map(params![workspace_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (origin, gist) = row?;
+        if !origin.starts_with(&prefix) {
+            continue; // Rust 前缀过滤（规避文件名 `_` 的 LIKE 通配）
+        }
+        if total >= max_chars {
+            break;
+        }
+        total += gist.chars().count();
+        parts.push(gist);
+    }
+    Ok(parts.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        c
+    }
+
+    fn unit(c: &Connection, id: &str, origin: &str, gist: &str, delta: &str) {
+        c.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, delta, content_sha256, origin_uri,
+              lifecycle_state, created_at, updated_at, last_accessed_at)
+             VALUES (?1, 'ws', 'context', ?2, ?3, 'x', ?4, 'active', 't', 't', 't')",
+            params![id, gist, delta, origin],
+        )
+        .unwrap();
+    }
+
+    fn ent(name: &str, ty: &str) -> ExtractedEntity {
+        ExtractedEntity {
+            name: name.into(),
+            entity_type: ty.into(),
+        }
+    }
+
+    #[test]
+    fn parse_entities_handles_fences_noise_and_drops_nameless() {
+        let out = "```json\n[{\"name\":\"伍培境\",\"type\":\"人\"},{\"name\":\"卷屋科技\",\"type\":\"组织\"}]\n以上";
+        let e = parse_entities(out);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].name, "伍培境");
+        assert_eq!(e[0].entity_type, "人");
+        assert_eq!(e[1].name, "卷屋科技");
+        assert!(parse_entities("没有实体").is_empty(), "无数组 → 空");
+        assert!(parse_entities("[{\"type\":\"人\"}]").is_empty(), "无名 → 丢弃");
+        assert_eq!(parse_entities("[{\"name\":\"X\"}]")[0].entity_type, "概念", "空 type 兜底");
+    }
+
+    #[test]
+    fn anchor_creates_entities_and_edges_for_matching_units() {
+        let c = conn();
+        unit(&c, "u0", "ingest://doc.md#0", "伍培境演讲", "伍培境在卷屋科技讲了AI Agent。");
+        unit(&c, "u1", "ingest://doc.md#1", "无关页", "这一页完全没提到任何实体。");
+        unit(&c, "u2", "ingest://doc.md#2", "公司背景", "卷屋科技有限公司成立于2020年。");
+
+        let rep = anchor_document_entities(
+            &c,
+            "ws",
+            "doc.md",
+            &[ent("伍培境", "人"), ent("卷屋科技", "组织")],
+            "t",
+        )
+        .unwrap();
+        assert_eq!(rep.entities_created, 2);
+        assert_eq!(rep.units_scanned, 3);
+        // u0 命中伍培境+卷屋科技(2)、u2 命中卷屋科技(1)、u1 无 → 3 条
+        assert_eq!(rep.anchor_edges, 3);
+
+        let cnt: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges WHERE workspace_id='ws'
+                   AND edge_family='ontology_anchor' AND edge_kind='mentions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 3);
+        let u1: i64 = c
+            .query_row("SELECT COUNT(*) FROM cognitive_edges WHERE from_id='u1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(u1, 0, "未提及实体的单元不建边");
+    }
+
+    #[test]
+    fn anchor_is_idempotent_and_reuses_existing_entities() {
+        let c = conn();
+        unit(&c, "u0", "ingest://doc.md#0", "伍培境", "伍培境演讲。");
+        let ents = [ent("伍培境", "人")];
+        let r1 = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
+        assert_eq!((r1.entities_created, r1.anchor_edges), (1, 1));
+        let r2 = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
+        assert_eq!(
+            (r2.entities_created, r2.entities_reused, r2.anchor_edges),
+            (0, 1, 0),
+            "二次：实体复用、边幂等零新增"
+        );
+    }
+
+    #[test]
+    fn anchor_suffix_normalized_and_min_length_guard() {
+        // 企业后缀实体名 vs 单元短名：normalize_name 剥后缀 → 匹配
+        let c = conn();
+        unit(&c, "u0", "ingest://doc.md#0", "卷屋", "卷屋科技的业务。");
+        let rep = anchor_document_entities(&c, "ws", "doc.md", &[ent("卷屋科技有限公司", "组织")], "t").unwrap();
+        assert_eq!(rep.anchor_edges, 1, "剥后缀实体名应匹配单元文本");
+
+        // 单字实体名：跳过（防噪声）
+        let c2 = conn();
+        unit(&c2, "u0", "ingest://doc.md#0", "x", "人工智能技术。");
+        let rep2 = anchor_document_entities(&c2, "ws", "doc.md", &[ent("智", "概念")], "t").unwrap();
+        assert_eq!((rep2.entities_created, rep2.anchor_edges), (0, 0), "单字名跳过");
+    }
+
+    #[test]
+    fn anchor_only_touches_own_document_units() {
+        let c = conn();
+        unit(&c, "a0", "ingest://doc-a.md#0", "伍培境", "伍培境在 a 文档。");
+        unit(&c, "b0", "ingest://doc-b.md#0", "伍培境", "伍培境也在 b 文档。");
+        let rep = anchor_document_entities(&c, "ws", "doc-a.md", &[ent("伍培境", "人")], "t").unwrap();
+        assert_eq!(rep.units_scanned, 1, "只扫本文档单元");
+        assert_eq!(rep.anchor_edges, 1);
+        // b 文档单元未被锚（但共享实体的连通在图谱层由 entity 节点体现）
+        let b_edge: i64 = c
+            .query_row("SELECT COUNT(*) FROM cognitive_edges WHERE from_id='b0'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(b_edge, 0);
+    }
+
+    #[test]
+    fn extraction_text_concatenates_doc_gists_and_caps() {
+        let c = conn();
+        unit(&c, "u0", "ingest://doc.md#0", "甲实体开头", "全文甲。");
+        unit(&c, "u1", "ingest://doc.md#1", "乙实体接续", "全文乙。");
+        unit(&c, "x0", "ingest://other.md#0", "别的文档", "无关。");
+        let text = document_extraction_text(&c, "ws", "doc.md", 1000).unwrap();
+        assert!(text.contains("甲实体开头") && text.contains("乙实体接续"));
+        assert!(!text.contains("别的文档"), "只拼本文档单元");
+        let capped = document_extraction_text(&c, "ws", "doc.md", 5).unwrap();
+        assert!(capped.contains("甲实体开头") && !capped.contains("乙实体接续"), "封顶截断");
+    }
+}

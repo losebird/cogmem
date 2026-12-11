@@ -44,7 +44,7 @@ fn test_env_with_mock_extractor() -> (AppState, std::path::PathBuf) {
             let resp = json!({
                 "id": "chatcmpl-ext", "object": "chat.completion", "created": 0, "model": "m-ext",
                 "choices": [{"index": 0, "message": {"role": "assistant",
-                    "content": "[{\"name\":\"伍培境\",\"type\":\"人\"},{\"name\":\"卷屋科技\",\"type\":\"组织\"}]"},
+                    "content": "[{\"name\":\"伍培境\",\"type\":\"人\",\"relations\":[{\"to\":\"卷屋科技\",\"type\":\"创立\"}]},{\"name\":\"卷屋科技\",\"type\":\"组织\"}]"},
                     "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
             });
@@ -148,6 +148,18 @@ async fn ingest_markdown_extracts_and_anchors_entities() {
         )
         .unwrap();
     assert!(unit_side > 0, "锚定边应连 文档单元↔实体");
+    // 实体间关系边（同一次 LLM 调用顺带产出）
+    let rel: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cognitive_edges WHERE workspace_id=?1
+               AND edge_family='ontology_anchor' AND edge_kind='创立'
+               AND from_id IN (SELECT id FROM canonical_entities)
+               AND to_id IN (SELECT id FROM canonical_entities)",
+            rusqlite::params![ws],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rel, 1, "关系边（伍培境—创立→卷屋科技）应入库");
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -227,12 +239,30 @@ async fn backfill_extracts_existing_docs_and_is_idempotent() {
     let docs = v["documents"].as_array().unwrap().clone();
     assert!(docs.contains(&json!("backfill-a.md")) && docs.contains(&json!("backfill-b.md")));
 
-    // 两文档后台抽取完成：a(u0 双实体 + u1 单实体 = 3) + b(2) = 5 条
-    let edges = wait_edges(&state, 5, 8000).await;
-    assert_eq!(edges, 5, "两文档单元全部锚定");
+    // 两文档后台抽取完成：mentions a(3) + b(2) = 5，关系边 1（跨文档幂等）= 6
+    let edges = wait_edges(&state, 6, 8000).await;
+    assert_eq!(edges, 6, "两文档单元全部锚定 + 关系边");
 
     let conn = state.engine.read_conn().unwrap();
     let ws = state.default_workspace();
+    let mentions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cognitive_edges WHERE workspace_id=?1
+               AND edge_family='ontology_anchor' AND edge_kind='mentions'",
+            rusqlite::params![ws],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mentions, 5);
+    let rels: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cognitive_edges WHERE workspace_id=?1
+               AND edge_family='ontology_anchor' AND edge_kind='创立'",
+            rusqlite::params![ws],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rels, 1, "关系边仅写一次（跨文档幂等）");
     let ents: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM canonical_entities WHERE workspace_id=?1
@@ -256,7 +286,7 @@ async fn backfill_extracts_existing_docs_and_is_idempotent() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(edges2, 5, "二次回填幂等零新增");
+    assert_eq!(edges2, 6, "二次回填幂等零新增");
     let ents2: i64 = conn
         .query_row("SELECT COUNT(*) FROM canonical_entities WHERE workspace_id=?1", rusqlite::params![ws], |r| r.get(0))
         .unwrap();

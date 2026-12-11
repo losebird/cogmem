@@ -426,6 +426,25 @@ async fn graph_entity_nodes_and_anchor_edges() {
             [],
         )
         .unwrap();
+        // 第二实体 + 其锚定边 + 实体间关系边（伍培境—创立→卷屋科技）
+        conn.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_juanwu', 'default', '组织', '卷屋科技', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+             VALUES ('ce_a2', 'default', 'u1', 'ent_juanwu', 'ontology_anchor', 'mentions', 0.8, 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+             VALUES ('ce_r1', 'default', 'ent_wupeijing', 'ent_juanwu', 'ontology_anchor', '创立', 0.7, 't')",
+            [],
+        )
+        .unwrap();
     }
 
     let app = router(env.state.clone());
@@ -448,12 +467,19 @@ async fn graph_entity_nodes_and_anchor_edges() {
     let edges = v["edges"].as_array().unwrap();
     let anchor = edges
         .iter()
-        .find(|e| e["family"] == "ontology_anchor")
+        .find(|e| e["family"] == "ontology_anchor" && e["kind"] == "mentions")
         .expect("锚定边应入总览");
     assert_eq!(anchor["source"], "u1");
     assert_eq!(anchor["target"], "ent_wupeijing");
+    // 实体↔entity 关系边（kind=关系词）同入总览
+    let rel = edges
+        .iter()
+        .find(|e| e["family"] == "ontology_anchor" && e["kind"] == "创立")
+        .expect("关系边应入总览");
+    assert_eq!(rel["source"], "ent_wupeijing");
+    assert_eq!(rel["target"], "ent_juanwu");
 
-    // 实体节点详情：入边锚定指向相连文档单元
+    // 实体节点详情：入边锚定指向相连文档单元；出边 = 关系边（对端实体）
     let r = app
         .clone()
         .oneshot(req("GET", "/v1/graph/node/ent_wupeijing", Some(admin)))
@@ -462,6 +488,11 @@ async fn graph_entity_nodes_and_anchor_edges() {
     let v = body_json(r).await;
     assert_eq!(v["node"]["unit_type"], "entity");
     assert_eq!(v["node"]["gist"], "伍培境");
+    let outgoing = v["outgoing"].as_array().unwrap();
+    assert_eq!(outgoing.len(), 1, "实体出边应只有关系边");
+    assert_eq!(outgoing[0]["peer_id"], "ent_juanwu");
+    assert_eq!(outgoing[0]["peer_type"], "entity");
+    assert_eq!(outgoing[0]["kind"], "创立");
     let incoming = v["incoming"].as_array().unwrap();
     assert_eq!(incoming.len(), 1, "实体详情应显示相连文档单元");
     assert_eq!(incoming[0]["peer_id"], "u1");

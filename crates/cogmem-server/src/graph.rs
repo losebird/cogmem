@@ -173,6 +173,41 @@ async fn overview(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
             all_edges.push(row?);
         }
 
+        // 实体↔entity 关系边（ontology_anchor、kind≠mentions）：两端都是
+        // canonical_entities，query 1/2 的 unit JOIN 接不住，单独查询合并；
+        // 仅当两端都有 active 单元锚定边（即都在本视图节点集内）才输出，
+        // 防悬空边（实体无 mentions 边时不是节点）。
+        let mut res = conn.prepare(
+            "SELECT e.from_id, e.to_id, e.edge_family, e.edge_kind, e.confidence
+             FROM cognitive_edges e
+             JOIN canonical_entities a ON a.id = e.from_id AND a.workspace_id = e.workspace_id
+             JOIN canonical_entities b ON b.id = e.to_id AND b.workspace_id = e.workspace_id
+             WHERE e.workspace_id = ?1 AND e.edge_family = 'ontology_anchor'
+               AND e.edge_kind <> 'mentions'
+               AND EXISTS (
+                 SELECT 1 FROM cognitive_edges m JOIN semantic_units u ON u.id = m.from_id
+                  WHERE m.workspace_id = e.workspace_id AND m.edge_family = 'ontology_anchor'
+                    AND m.edge_kind = 'mentions' AND m.to_id = a.id
+                    AND u.lifecycle_state IN ('active','draft') AND u.muted = 0)
+               AND EXISTS (
+                 SELECT 1 FROM cognitive_edges m JOIN semantic_units u ON u.id = m.from_id
+                  WHERE m.workspace_id = e.workspace_id AND m.edge_family = 'ontology_anchor'
+                    AND m.edge_kind = 'mentions' AND m.to_id = b.id
+                    AND u.lifecycle_state IN ('active','draft') AND u.muted = 0)
+             ORDER BY e.id",
+        )?;
+        for row in res.query_map(params![ws], |r| {
+            Ok(json!({
+                "source": r.get::<_, String>(0)?,
+                "target": r.get::<_, String>(1)?,
+                "family": r.get::<_, String>(2)?,
+                "kind": r.get::<_, String>(3)?,
+                "confidence": r.get::<_, f64>(4)?,
+            }))
+        })? {
+            all_edges.push(row?);
+        }
+
         let community_count: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT community_id) FROM graph_node_stats
              WHERE workspace_id = ?1 AND community_id >= 0",
@@ -288,15 +323,26 @@ async fn node_detail(
         // 接口允许检查任意节点，含已移除节点）。
         let edges = |filter_col: &str| -> Result<Vec<Value>> {
             let peer = if filter_col == "from" { "to" } else { "from" };
+            // UNION ALL 第二分支：实体↔entity 关系边（对端 = 实体、无生命周期
+            // 过滤）；第一分支的 unit JOIN 接不住实体端点。两分支按 kind 互斥
+            // （mentions vs 关系词），不重复计数。
             let sql = format!(
-                "SELECT e.{peer}_id, s.unit_type, substr(s.gist, 1, ?3),
-                        e.edge_family, e.edge_kind, e.confidence
-                 FROM cognitive_edges e
-                 JOIN semantic_units s ON s.id = e.{peer}_id AND s.workspace_id = e.workspace_id
-                 WHERE e.workspace_id = ?1 AND e.{filter_col}_id = ?2
-                   AND e.edge_family IN ({})
-                   AND s.lifecycle_state IN ('active','draft') AND s.muted = 0
-                 ORDER BY e.id",
+                "SELECT * FROM (
+                     SELECT e.{peer}_id, s.unit_type, substr(s.gist, 1, ?3),
+                            e.edge_family, e.edge_kind, e.confidence
+                     FROM cognitive_edges e
+                     JOIN semantic_units s ON s.id = e.{peer}_id AND s.workspace_id = e.workspace_id
+                     WHERE e.workspace_id = ?1 AND e.{filter_col}_id = ?2
+                       AND e.edge_family IN ({})
+                       AND s.lifecycle_state IN ('active','draft') AND s.muted = 0
+                     UNION ALL
+                     SELECT e.{peer}_id, 'entity', substr(c.canonical_name, 1, ?3),
+                            e.edge_family, e.edge_kind, e.confidence
+                     FROM cognitive_edges e
+                     JOIN canonical_entities c ON c.id = e.{peer}_id AND c.workspace_id = e.workspace_id
+                     WHERE e.workspace_id = ?1 AND e.{filter_col}_id = ?2
+                       AND e.edge_family = 'ontology_anchor' AND e.edge_kind <> 'mentions'
+                 ) ORDER BY edge_family, edge_kind, 1",
                 cogmem_core::store::graph::GRAPH_EDGE_FAMILIES
             );
             let mut stmt = conn.prepare(&sql)?;

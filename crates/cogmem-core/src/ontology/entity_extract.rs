@@ -3,8 +3,9 @@
 //! 管道（文档摄取后，由 routes 层异步编排）：`LlmRouter::complete` 从文档抽
 //! 关键实体 → [`parse_entities`] 解析 → [`anchor_document_entities`] 按归一化
 //! 名去重写 `canonical_entities` + 逐单元名匹配写 `ontology_anchor` 边
-//! （unit↔entity）。共享同一实体的单元由此在图谱中连通（unit—entity—unit），
-//! 知识图谱实体层自然涌现，无需显式关系抽取。
+//! （unit↔entity），同一次调用顺带抽实体间关系 → 实体↔entity 关系边
+//! （kind=关系词）。共享同一实体的单元由此在图谱中连通（unit—entity—unit），
+//! 关系边把实体枢纽织成带语义的关系网，自然涌现。
 //!
 //! Zero-LLM 边界：实体「发现」依赖 LLM（routes 层）；去重 + 锚定匹配
 //! （[`anchor_document_entities`]）是确定性名匹配（[`normalize_name`] + 子串
@@ -17,27 +18,44 @@ use std::collections::{HashMap, HashSet};
 use crate::error::Result;
 use crate::ontology::entity_resolver::normalize_name;
 
-/// LLM 抽取出的单个实体（名 + 类型）。
+/// LLM 抽取出的单个实体（名 + 类型 + 与其他抽取实体的关系）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedEntity {
     pub name: String,
     #[serde(default, rename = "type")]
     pub entity_type: String,
+    /// 实体间关系（同一次 LLM 调用顺带产出；缺省 = 无关系）。
+    #[serde(default)]
+    pub relations: Vec<ExtractedRelation>,
+}
+
+/// LLM 抽取的单条实体间关系（目标实体名 + 关系词）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedRelation {
+    pub to: String,
+    #[serde(default, rename = "type")]
+    pub rel_type: String,
 }
 
 /// 实体类型兜底（LLM 未给 type 时）。
 const DEFAULT_ENTITY_TYPE: &str = "概念";
+/// 关系词兜底（LLM 未给 type 时）。
+const DEFAULT_RELATION_TYPE: &str = "相关";
 /// 锚定/建实体用的最小归一化名长度（低于此视为噪声，不建实体、不锚定）。
 const MIN_ANCHOR_NAME_CHARS: usize = 2;
 /// ontology_anchor 边置信度（LLM 抽取 + 名精确包含的强证据）。
 const ANCHOR_CONFIDENCE: f64 = 0.8;
+/// 实体关系边置信度（LLM 语义断言 + 两端确定性解析，证据弱于名包含锚定）。
+const RELATION_CONFIDENCE: f64 = 0.7;
 
 /// 抽取提示词：从文档文本抽关键实体，输出严格 JSON 数组（无解释、无围栏）。
 pub fn extraction_prompt(document_text: &str) -> String {
     format!(
         "从以下文档内容抽取关键实体（人名、组织/机构、产品、技术概念、地点等）。\n\
-         要求：只输出一个 JSON 数组，每个元素为 {{\"name\": \"实体名\", \"type\": \"类型\"}}；\n\
+         要求：只输出一个 JSON 数组，每个元素为 {{\"name\": \"实体名\", \"type\": \"类型\", \"relations\": [{{\"to\": \"目标实体名\", \"type\": \"关系词\"}}]}}；\n\
          类型用简练中文词（人/组织/产品/概念/地点 等）；最多 30 个、按重要性排序；\n\
+         relations 写本列表实体间的关系（如 人—组织、产品—组织），关系词用简练中文动词（创立/投资/供应/所属 等）；\n\
+         只写文本明确支持的关系、没有就省略 relations；\n\
          跳过过于宽泛的常见词（如「内容」「数据」「文档」「技术」）；不要输出任何解释或 markdown 围栏。\n\n\
          文档内容：\n{document_text}"
     )
@@ -70,6 +88,10 @@ pub fn parse_entities(llm_output: &str) -> Vec<ExtractedEntity> {
             Some(ExtractedEntity {
                 name: name.to_string(),
                 entity_type: entity_type.to_string(),
+                relations: v
+                    .get("relations")
+                    .and_then(|r| serde_json::from_value::<Vec<ExtractedRelation>>(r.clone()).ok())
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -84,8 +106,10 @@ pub struct AnchorReport {
     pub entities_reused: usize,
     /// 扫描的文档单元数。
     pub units_scanned: usize,
-    /// 新增 ontology_anchor 边数。
+    /// 新增 ontology_anchor 边数（unit↔entity mentions）。
     pub anchor_edges: usize,
+    /// 新增实体↔entity 关系边数（edge_kind = 关系词）。
+    pub relation_edges: usize,
 }
 
 /// 抽取实体去重入库 + 文档单元锚定（同步，经写者 Actor 调用）。
@@ -181,18 +205,28 @@ pub fn anchor_document_entities(
         .map(|(id, _, gist, delta)| (id, format!("{gist} {}", delta.unwrap_or_default())))
         .collect();
 
-    // 4. 既有 anchor 边（幂等跳过）
-    let mut existing_edges: HashSet<(String, String)> = HashSet::new();
+    // 4. 既有 anchor 边（幂等跳过）：mentions 按 (unit,entity)、关系边按
+    //    (from,to,关系词) 分集——同对实体允许多种关系词并存。
+    let mut existing_mentions: HashSet<(String, String)> = HashSet::new();
+    let mut existing_rels: HashSet<(String, String, String)> = HashSet::new();
     {
         let mut es = conn.prepare(
-            "SELECT from_id, to_id FROM cognitive_edges
+            "SELECT from_id, to_id, edge_kind FROM cognitive_edges
              WHERE workspace_id = ?1 AND edge_family = 'ontology_anchor'",
         )?;
         for row in es.query_map(params![workspace_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })? {
-            if let Ok(p) = row {
-                existing_edges.insert(p);
+            if let Ok((f, t, k)) = row {
+                if k == "mentions" {
+                    existing_mentions.insert((f, t));
+                } else {
+                    existing_rels.insert((f, t, k));
+                }
             }
         }
     }
@@ -206,7 +240,7 @@ pub fn anchor_document_entities(
                 continue;
             }
             let pair = (unit_id.clone(), entity_id.clone());
-            if existing_edges.contains(&pair) {
+            if existing_mentions.contains(&pair) {
                 continue;
             }
             conn.execute(
@@ -223,8 +257,56 @@ pub fn anchor_document_entities(
                     now,
                 ],
             )?;
-            existing_edges.insert(pair);
+            existing_mentions.insert(pair);
             edges += 1;
+        }
+    }
+
+    // 6. 实体↔entity 关系边：两端经同一去重表（既有 + 本批新建）解析；
+    //    未解析端/自环跳过；幂等键 (from,to,关系词)，kind = 关系词。
+    let mut rel_edges = 0usize;
+    for e in entities {
+        let Some(eid) = by_norm.get(&normalize_name(&e.name)).cloned() else {
+            continue; // 过短名未建实体（步骤 2 已跳过）
+        };
+        for r in &e.relations {
+            let to_name = r.to.trim();
+            let tn = normalize_name(to_name);
+            if tn.chars().count() < MIN_ANCHOR_NAME_CHARS {
+                continue;
+            }
+            let Some(tid) = by_norm.get(&tn).cloned() else {
+                continue; // 目标未解析为实体 → 跳过（不建悬空边）
+            };
+            if tid == eid {
+                continue; // 自环
+            }
+            let rel_type = if r.rel_type.trim().is_empty() {
+                DEFAULT_RELATION_TYPE
+            } else {
+                r.rel_type.trim()
+            };
+            let key = (eid.clone(), tid.clone(), rel_type.to_string());
+            if existing_rels.contains(&key) {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO cognitive_edges
+                 (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'ontology_anchor', ?5, ?6, ?7, ?8)",
+                params![
+                    format!("ce_{}", ulid::Ulid::new()),
+                    workspace_id,
+                    eid,
+                    tid,
+                    rel_type,
+                    RELATION_CONFIDENCE,
+                    format!("LLM抽取实体关系「{}—{}—{}」", e.name, rel_type, to_name),
+                    now,
+                ],
+            )?;
+            existing_rels.insert(key);
+            rel_edges += 1;
         }
     }
 
@@ -233,6 +315,7 @@ pub fn anchor_document_entities(
         entities_reused: reused,
         units_scanned: units.len(),
         anchor_edges: edges,
+        relation_edges: rel_edges,
     })
 }
 
@@ -322,6 +405,7 @@ mod tests {
         ExtractedEntity {
             name: name.into(),
             entity_type: ty.into(),
+            relations: Vec::new(),
         }
     }
 
@@ -336,6 +420,14 @@ mod tests {
         assert!(parse_entities("没有实体").is_empty(), "无数组 → 空");
         assert!(parse_entities("[{\"type\":\"人\"}]").is_empty(), "无名 → 丢弃");
         assert_eq!(parse_entities("[{\"name\":\"X\"}]")[0].entity_type, "概念", "空 type 兜底");
+        let with_rel =
+            parse_entities("[{\"name\":\"伍培境\",\"type\":\"人\",\"relations\":[{\"to\":\"卷屋科技\",\"type\":\"创立\"}]}]");
+        assert_eq!(with_rel[0].relations.len(), 1, "relations 字段解析");
+        assert_eq!(
+            (with_rel[0].relations[0].to.as_str(), with_rel[0].relations[0].rel_type.as_str()),
+            ("卷屋科技", "创立")
+        );
+        assert!(parse_entities("[{\"name\":\"X\"}]")[0].relations.is_empty(), "缺省 relations 空");
     }
 
     #[test]
@@ -441,5 +533,51 @@ mod tests {
         let mut docs = distinct_documents(&c, "ws").unwrap();
         docs.sort();
         assert_eq!(docs, vec!["doc-a.md".to_string(), "doc_b_c.md".to_string()]);
+    }
+
+    #[test]
+    fn anchor_entity_relations_both_ends_idempotent_and_guards() {
+        let c = conn();
+        unit(&c, "u0", "ingest://doc.md#0", "伍培境创立卷屋科技", "伍培境于2020年创立卷屋科技。");
+        let ents = vec![
+            ExtractedEntity {
+                name: "伍培境".into(),
+                entity_type: "人".into(),
+                relations: vec![
+                    ExtractedRelation { to: "卷屋科技".into(), rel_type: "创立".into() },
+                    ExtractedRelation { to: "不存在公司".into(), rel_type: "投资".into() }, // 未解析端
+                    ExtractedRelation { to: "伍培境".into(), rel_type: "自环".into() },      // 自环
+                ],
+            },
+            ExtractedEntity { name: "卷屋科技".into(), entity_type: "组织".into(), relations: vec![] },
+        ];
+        let rep = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
+        assert_eq!(rep.relation_edges, 1, "仅两端都解析的关系写入；未解析端与自环跳过");
+
+        let (kind, conf, reason): (String, f64, String) = c
+            .query_row(
+                "SELECT edge_kind, confidence, reason FROM cognitive_edges
+                 WHERE workspace_id='ws' AND edge_family='ontology_anchor' AND edge_kind='创立'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "创立");
+        assert!((conf - 0.7).abs() < f64::EPSILON, "关系边置信度 0.7（弱于名包含锚定 0.8）");
+        assert!(reason.contains("伍培境—创立—卷屋科技"));
+        let ends: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges
+                 WHERE edge_kind='创立'
+                   AND from_id IN (SELECT id FROM canonical_entities)
+                   AND to_id IN (SELECT id FROM canonical_entities)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ends, 1, "关系边两端都是实体");
+
+        let rep2 = anchor_document_entities(&c, "ws", "doc.md", &ents, "t").unwrap();
+        assert_eq!(rep2.relation_edges, 0, "重跑幂等零新增");
     }
 }

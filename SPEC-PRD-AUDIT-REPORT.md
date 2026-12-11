@@ -366,3 +366,15 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
 - **测试**：desktop +1 单测（watch_action 决策表：端口变化/同端口不动/down→up 重载/状态页去抖/断连不重复导航）。cargo desktop 4/4。
 - **活体烟测**（真实 daemon 杀+重启）：桌面壳进程存活度过 daemon 真杀；新 daemon 起后 watcher 跟随新端口（20032/52250）；对照：旧版遗留桌面进程（无 watcher）卡死页如预期——佐证根因。视觉确认（用户侧窗口自动恢复）待补。
 - **边界（如实记录）**：token 再生不跟随（tokens.json 丢失再生场景，v2 候选）；daemon 崩溃自愈（壳重拉侧车）不在本波——attach 语义不变（只级联停本壳 spawn 的侧车；跟随但不接管 daemon 生命周期）；watcher 探活 1.5s 周期 + 去抖 2 次（断连→状态页延迟 ~3s，导航→新端口延迟 ≤1.5s）。
+
+---
+
+## 解析链看门狗自愈（daemon 周期探活 + 幂等重拉，2026-12-11 用户拍板）
+
+- **动机**：欠账表第二项——docling/wrapper 挂了不自愈（靠手动 `cogmem-cli parse-chain up`），视觉/PDF 摄取清晰失败直到有人介入。用户拍板监控自愈；补齐「系统自愈」三件套（视觉续跑 ✓、客户端透明 ✓、解析链自愈本波）。
+- **机制**：
+  - **共享机制下沉**：新 crate `cogmem-parse-chain`（轻依赖教条保持：仅 anyhow+serde_json，HTTP 探活手写最小 GET）承载幂等拉起/探活/配置写入同源实现（`ensure_up`/`wrapper_health`/`write_config` 等）；CLI `parse-chain up` 改委托（进度经回调打印），daemon 看门狗同源调用——两点不漂移。
+  - **daemon 看门狗**（`parse_chain_watch.rs`）：周期（默认 30s，`COGMEM_PARSE_CHAIN_WATCH_INTERVAL_SECS` 可覆盖）探 wrapper /health；断连经 `ensure_up` 幂等重拉（健康服务跳过——docling 不重拉）；门控 = parser-service 已配置才动作；**连续 3 次失败 → 暂停尝试**（last_error 如实、探测继续、手动恢复后自动续）；状态（enabled/attempts/last_ok/last_error/fail_streak）经 `GET /v1/settings/parser-service/health` 的 watchdog 块暴露。MCP stdio 模式同样 spawn（视觉摄取经 MCP 工具也走解析链）。
+- **测试**：crate +6 单测（wrapper_health 真/假、base_url_port、write_config 回环、缺 venv 清晰报错、chunked/content-length 解析）；server parser_service + watchdog 块断言（health 恒含 watchdog；测试 harness 不 spawn → enabled=false 如实）；CLI 4/4（委托后编译 + 既有探测测试）。cargo core 221、server 134、cli+crate 10 全绿。
+- **活体验证**（真实 daemon + 真实解析链）：杀 wrapper pid 19556 → t+10s wrapper_up=True（attempts=1）、t+12.5s last_ok=True；docling-serve 未被重复拉起（跳过逻辑生效）；watchdog enabled=true/interval=30 如实。
+- **边界（如实记录）**：探活周期 30s + 去抖 → 断连检测延迟 ≤30s（+ 重拉耗时）；连续 3 次失败暂停尝试（配置类问题需人修，铁律 8 不刷日志）；看门狗态内存（daemon 重启清零——态是观测不是真相源，真相 = 服务实际健康）；看门狗场景 venv/脚本解析仅 env/默认（--venv/--scripts 覆盖是 CLI 入参）。

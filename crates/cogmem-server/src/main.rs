@@ -59,6 +59,8 @@ async fn main() -> AnResult<()> {
     let engine = Engine::open(&home).context("open cogmem engine")?;
     let tokens = TokenSet::load_or_create(&home).context("load tokens")?;
     let state = Arc::new(AppState::new(engine, tokens));
+    // 解析链看门狗（断连自愈；门控/放弃姿态见 parse_chain_watch 模块文档）
+    cogmem_server::parse_chain_watch::spawn_watchdog((*state).clone());
 
     // MCP stdio 模式：不监听端口、不写 runtime.json，进程生命周期 = MCP 会话
     if args.mcp {

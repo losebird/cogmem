@@ -284,6 +284,9 @@ async fn health_endpoint_reports_healthy_chain() {
     assert_eq!(v["configured"], true, "{v}");
     assert_eq!(v["wrapper_up"], true, "{v}");
     assert_eq!(v["docling_up"], true, "{v}");
+    // 看门狗块恒在（测试 harness 不 spawn 看门狗任务 → enabled=false 如实）
+    assert!(v["watchdog"].is_object(), "{v}");
+    assert_eq!(v["watchdog"]["enabled"], false, "{v}");
     std::fs::remove_dir_all(&env.dir).ok();
 }
 

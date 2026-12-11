@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cogmem_core::error::Result;
@@ -287,6 +287,8 @@ pub struct AppState {
     /// 摄取任务注册表（视觉 OCR 异步任务模型）：内存态任务进度/结果，
     /// 客户端轮询 GET /v1/ingest/tasks/{id}。v1 内存态、重启即丢（续跑延 v2）。
     pub tasks: crate::ingest_tasks::TaskRegistry,
+    /// 解析链看门狗状态（health 端点 watchdog 块读；spawn 于 daemon 启动）。
+    pub parse_chain_watch: Arc<Mutex<crate::parse_chain_watch::WatchState>>,
 }
 
 impl AppState {
@@ -330,6 +332,7 @@ impl AppState {
             llm,
             threads_watcher,
             tasks: crate::ingest_tasks::TaskRegistry::new(),
+            parse_chain_watch: Arc::new(Mutex::new(Default::default())),
         }
     }
 

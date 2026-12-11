@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cogmem-core", "crates/cogmem-server", "crates/cogmem-cli", "apps/desktop"]
+members = ["crates/cogmem-core", "crates/cogmem-server", "crates/cogmem-cli", "crates/cogmem-parse-chain", "apps/desktop"]
 
 [workspace.package]
 version = "0.1.0"

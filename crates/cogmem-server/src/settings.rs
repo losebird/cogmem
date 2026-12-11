@@ -537,8 +537,13 @@ async fn get_parser_service(State(state): State<AppState>) -> Response {
 /// 一次报全链：wrapper_up（wrapper 可达否）/ docling_up（Docling 可达否）。
 /// 不可达/超时 = false（如实，铁律 8）；未配置 parser-service → configured=false。
 async fn get_parser_service_health(State(state): State<AppState>) -> Response {
+    // 看门狗态（enabled/attempts/last_ok/last_error/fail_streak）一并暴露
+    let watchdog = {
+        let s = crate::parse_chain_watch::lock(&state);
+        serde_json::to_value(&*s).unwrap_or(json!({}))
+    };
     let Some(c) = ParserServiceConfig::load(state.engine.home()) else {
-        return ok(json!({ "configured": false }));
+        return ok(json!({ "configured": false, "watchdog": watchdog }));
     };
     let url = format!("{}/health", c.base_url.trim_end_matches('/'));
     let (wrapper_up, docling_up) = probe_parse_chain(&url).await;
@@ -548,6 +553,7 @@ async fn get_parser_service_health(State(state): State<AppState>) -> Response {
         "base_url": c.base_url,
         "wrapper_up": wrapper_up,
         "docling_up": docling_up,
+        "watchdog": watchdog,
     }))
 }
 

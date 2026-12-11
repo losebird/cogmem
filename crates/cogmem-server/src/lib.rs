@@ -13,6 +13,7 @@ pub mod graph;
 pub mod ingest_tasks;
 pub mod mcp;
 pub mod memories;
+pub mod parse_chain_watch;
 pub mod parser_service;
 pub mod redline;
 pub mod routes;

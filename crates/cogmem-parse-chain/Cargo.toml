@@ -1,0 +1,10 @@
+[package]
+name = "cogmem-parse-chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CogMem 解析链共享机制：docling-serve + 水印过滤 wrapper 的幂等拉起/健康探活/配置写入（CLI 与 daemon 看门狗同源）"
+
+[dependencies]
+anyhow = { workspace = true }
+serde_json = { workspace = true }

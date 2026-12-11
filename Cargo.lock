@@ -909,6 +909,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "cogmem-parse-chain",
  "serde_json",
  "ulid",
 ]
@@ -957,6 +958,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogmem-parse-chain"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+]
+
+[[package]]
 name = "cogmem-server"
 version = "0.1.0"
 dependencies = [
@@ -965,6 +974,7 @@ dependencies = [
  "chrono",
  "clap",
  "cogmem-core",
+ "cogmem-parse-chain",
  "futures-core",
  "http-body-util",
  "opentelemetry",

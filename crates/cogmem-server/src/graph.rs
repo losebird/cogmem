@@ -426,8 +426,12 @@ async fn entities(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     read_task!(state, ws, |conn: &Connection, ws: &str| -> Result<Value> {
         let mut es = conn.prepare(
-            "SELECT id, object_type, canonical_name, aliases_json
-             FROM canonical_entities WHERE workspace_id = ?1 ORDER BY canonical_name",
+            "SELECT id, object_type, canonical_name, aliases_json,
+                    (SELECT COUNT(*) FROM cognitive_edges e
+                      WHERE e.workspace_id = c.workspace_id AND e.edge_family = 'ontology_anchor'
+                        AND e.edge_kind <> 'mentions'
+                        AND (e.from_id = c.id OR e.to_id = c.id))
+             FROM canonical_entities c WHERE workspace_id = ?1 ORDER BY canonical_name",
         )?;
         let ents: std::result::Result<Vec<Value>, _> = es
             .query_map(params![ws], |r| {
@@ -437,6 +441,7 @@ async fn entities(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
                     "object_type": r.get::<_, String>(1)?,
                     "canonical_name": r.get::<_, String>(2)?,
                     "aliases": serde_json::from_str::<Value>(&aliases).unwrap_or(json!([])),
+                    "relation_count": r.get::<_, i64>(4)?,
                 }))
             })?
             .collect();

@@ -83,6 +83,8 @@ interface EntityRow {
   object_type: string;
   canonical_name: string;
   aliases: string[];
+  /// 实体间关系边计数（/v1/graph/entities 返回；旧 daemon 缺省 undefined → 显 0）
+  relation_count?: number;
 }
 interface XrefRow {
   id: string;
@@ -1517,6 +1519,7 @@ export default function GraphView(): ReactElement {
                   <tr>
                     <th className="px-2 py-1.5 font-medium">{t("graph.col.entity")}</th>
                     <th className="px-2 py-1.5 font-medium">{t("graph.field.type")}</th>
+                    <th className="px-2 py-1.5 font-medium">{t("graph.col.rels")}</th>
                     <th className="px-2 py-1.5 font-medium">{t("graph.col.aliases")}</th>
                     <th className="px-2 py-1.5 font-medium">{t("graph.col.xrefs")}</th>
                     <th className="px-2 py-1.5 font-medium">{t("graph.ent.align")}</th>
@@ -1527,6 +1530,9 @@ export default function GraphView(): ReactElement {
                     <tr key={e.id}>
                       <td className="px-2 py-1.5 font-medium">{e.canonical_name}</td>
                       <td className="px-2 py-1.5 text-[var(--muted)]">{e.object_type}</td>
+                      <td className="px-2 py-1.5 text-[var(--muted)]">
+                        {e.relation_count ?? 0}
+                      </td>
                       <td className="px-2 py-1.5 text-[var(--muted)]">
                         {e.aliases.join(", ") || "—"}
                       </td>

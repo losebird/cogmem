@@ -7,6 +7,8 @@ export interface PaletteItem {
   label: string;
   icon: IconName;
   group: "pages" | "actions" | "memories" | "entities" | "policies";
+  /// 行尾徽标（如检索命中「实体辅助 · X」归因）；缺省不渲染
+  badge?: string;
   run: () => void;
 }
 
@@ -134,6 +136,11 @@ export function CommandPalette({
     >
       <Icon name={it.icon} />
       <span className="truncate">{it.label}</span>
+      {it.badge && (
+        <span className="shrink-0 rounded border border-[var(--border)] px-1 text-[10px] text-[var(--muted)]">
+          {it.badge}
+        </span>
+      )}
     </button>
   );
 

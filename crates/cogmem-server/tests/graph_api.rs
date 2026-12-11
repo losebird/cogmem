@@ -535,5 +535,24 @@ async fn graph_entity_nodes_and_anchor_edges() {
         "单元出边应含 mentions 实体对端"
     );
 
+    // entities 端点 relation_count（实体↔entity 关系边，入+出口径）
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/entities", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let ents = v["entities"].as_array().unwrap();
+    let rel_of = |name: &str| -> i64 {
+        ents.iter()
+            .find(|e| e["canonical_name"] == name)
+            .expect("实体应在列")["relation_count"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(rel_of("伍培境"), 1, "伍培境 1 条关系边（创立出）");
+    assert_eq!(rel_of("卷屋科技"), 2, "卷屋科技 2 条（创立入 + 所属出）");
+    assert_eq!(rel_of("孤实体产品"), 1, "仅关系边实体也有计数");
+
     std::fs::remove_dir_all(&env.dir).ok();
 }

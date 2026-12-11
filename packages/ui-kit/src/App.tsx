@@ -54,6 +54,7 @@ function Shell({
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number>(0);
   const [health, setHealth] = useState({ ok: false, detail: "" });
+  const [offline, setOffline] = useState(false);
   // P9 追加：首启向导门（fresh profile 且未完成 onboarding → 向导优先）
   const [onb, setOnb] = useState<{ fresh: boolean; completed: boolean } | null>(null);
 
@@ -68,24 +69,44 @@ function Shell({
     };
   }, []);
 
+  // 健康轮询（5s 周期）：TopBar 指示器活体；连续 2 次失败 → 断连横幅
+  // （浏览器侧无桌面壳 watcher：daemon 重启/端口变化时如实可见、恢复自隐）
   useEffect(() => {
     let live = true;
-    api
-      .get("/v1/health")
-      .then((h) => live && setHealth({ ok: true, detail: String(h.version) }))
-      .catch((e) =>
-        live && setHealth({ ok: false, detail: String(e.message ?? e) }),
-      );
+    let streak = 0;
+    const poll = () => {
+      if (!live) return;
+      api
+        .get("/v1/health")
+        .then((h) => {
+          if (!live) return;
+          streak = 0;
+          setOffline(false);
+          setHealth({ ok: true, detail: String(h.version) });
+        })
+        .catch((e) => {
+          if (!live) return;
+          streak += 1;
+          if (streak >= 2) setOffline(true);
+          setHealth({ ok: false, detail: String(e.message ?? e) });
+        });
+    };
+    poll();
+    const id = window.setInterval(poll, 5000);
     return () => {
       live = false;
+      window.clearInterval(id);
     };
   }, []);
 
   // ── FX wave 追加块（并发合并：新逻辑只加在本块内） ──
   // 连接自动且静默：健康检查确定失败后才弹出手动覆盖面板
-  // （初始 { ok:false, detail:"" } 是「尚未检查」，不触发）
+  // （初始 { ok:false, detail:"" } 是「尚未检查」，不触发）；
+  // 周期轮询下只在 ok→失败 转换时弹（wasOk 门），失败持续期间不反复弹
+  const wasOk = useRef(true);
   useEffect(() => {
-    if (!health.ok && health.detail) setSettingsOpen(true);
+    if (!health.ok && health.detail && wasOk.current) setSettingsOpen(true);
+    wasOk.current = health.ok;
   }, [health]);
 
   useEffect(() => {
@@ -149,11 +170,15 @@ function Shell({
       out.push(
         ...(d?.hits ?? [])
           .slice(0, 8)
-          .map((h: { ref_id: string; snippet: string }) => ({
+          .map((h: { ref_id: string; snippet: string; via_entity?: string }) => ({
             id: `mem:${h.ref_id}`,
             label: h.snippet.replace(/\s*\[".*\]$/, "").slice(0, 90),
             icon: "memory" as const,
             group: "memories" as const,
+            // 实体辅助召回归因（检索波字段）：徽标如实标注命中来源实体
+            badge: h.via_entity
+              ? t("palette.via_entity", { name: h.via_entity })
+              : undefined,
             // 精确定位：跳记忆页并直接打开该条检查器
             run: () => {
               setMemInspector(h.ref_id);
@@ -165,35 +190,24 @@ function Shell({
       /* 记忆搜索失败不阻塞实体组 */
     }
     try {
+      // 实体组源 = inspect 的 doc_entities.top（锚定度 top5）；旧代码对
+      // inspect 的计数字段 .filter 必抛错被吞（实体组从未渲染）——一并修正
       const o = await api.get(
         `/v1/ontology/inspect?workspace_id=${encodeURIComponent(getWs())}`,
       );
       const needle = q.toLowerCase();
       out.push(
-        ...(o?.canonical_entities ?? [])
+        ...((o?.doc_entities?.top ?? []) as any[])
           .filter((e: any) =>
-            JSON.stringify(e).toLowerCase().includes(needle),
+            String(e.name ?? "").toLowerCase().includes(needle),
           )
           .slice(0, 5)
           .map((e: any) => ({
             id: `ent:${e.id}`,
-            label: `${e.canonical_name ?? e.id} · ${t("palette.entities")}`,
+            label: `${e.name ?? e.id} · ${t("palette.entities")}`,
             icon: "graph" as const,
             group: "entities" as const,
             run: () => go("graph"),
-          })),
-      );
-      const needle2 = q.toLowerCase();
-      out.push(
-        ...(o?.active_policies ?? [])
-          .filter((e: any) => JSON.stringify(e).toLowerCase().includes(needle2))
-          .slice(0, 5)
-          .map((e: any) => ({
-            id: `pol:${e.id ?? JSON.stringify(e).slice(0, 24)}`,
-            label: `${e.name ?? e.title ?? e.id ?? "policy"} · ${t("palette.policies")}`,
-            icon: "shield" as const,
-            group: "policies" as const,
-            run: () => go("redline"),
           })),
       );
     } catch {
@@ -355,6 +369,11 @@ function Shell({
           onToggleRail={() => patch({ rail: !prefs.rail })}
           onOpenPalette={() => setPaletteOpen(true)}
         />
+        {offline && (
+          <div className="border-b border-[var(--danger-fg)] px-6 py-2 text-xs text-[var(--danger-fg)]">
+            {t("banner.offline")}
+          </div>
+        )}
         <main className="flex-1 overflow-auto">
           <div className={MODULE_VIEWS.includes(view) ? "p-6" : "h-full"}>
             {renderView()}

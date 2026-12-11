@@ -307,6 +307,7 @@ export const zh = {
   "graph.col.object": "对象",
   "graph.col.system": "系统",
   "graph.col.aliases": "别名",
+  "graph.col.rels": "关系",
   "graph.col.key": "主键",
   "graph.col.version": "版本",
   "graph.col.updated": "更新",
@@ -550,6 +551,7 @@ export const zh = {
   "skills.causal.go": "切片",
   "skills.causal.derived": "下游派生记忆",
   "palette.entities": "主实体",
+  "palette.via_entity": "实体辅助 · {name}",
   "palette.policies": "制度红线",
   "palette.mode.fast": "快搜",
   "palette.mode.deep": "深度推理",
@@ -660,6 +662,7 @@ export const zh = {
   "settings.provider.custom.base.hint":
     "自定义服务商需填 OpenAI 兼容 API 根地址（含 /v1），如 https://api.example.com/v1",
   "settings.connection.failed": "连接失败",
+  "banner.offline": "守护进程不可达（可能正在重启或端口已变）：恢复后本提示自动消失；持续不可达请检查 daemon 或重开客户端",
   "action.settings.advanced": "高级连接设置（覆盖自动连接）",
   "settings.advanced.note":
     "桌面端自动连接本机守护进程，正常使用无需配置；仅在连接失败或跨机部署时手动覆盖。",
@@ -1121,6 +1124,7 @@ export const en: Record<MsgKey, string> = {
   "graph.col.object": "Object",
   "graph.col.system": "System",
   "graph.col.aliases": "Aliases",
+  "graph.col.rels": "Relations",
   "graph.col.key": "Primary key",
   "graph.col.version": "Ver",
   "graph.col.updated": "Updated",
@@ -1365,6 +1369,7 @@ export const en: Record<MsgKey, string> = {
   "skills.causal.go": "Slice",
   "skills.causal.derived": "Derived memories",
   "palette.entities": "Entities",
+  "palette.via_entity": "via entity · {name}",
   "palette.policies": "Policies",
   "palette.mode.fast": "Fast",
   "palette.mode.deep": "Deep",
@@ -1475,6 +1480,7 @@ export const en: Record<MsgKey, string> = {
   "settings.provider.custom.base.hint":
     "Custom providers need an OpenAI-compatible API base URL (include /v1), e.g. https://api.example.com/v1",
   "settings.connection.failed": "Connection failed",
+  "banner.offline": "Daemon unreachable (possibly restarting or port changed): clears automatically on recovery; if it persists, check the daemon or reopen the client",
   "action.settings.advanced": "Advanced connection settings (override auto-connect)",
   "settings.advanced.note":
     "The desktop app connects to the local daemon automatically; override manually only when the connection fails or for a remote deployment.",

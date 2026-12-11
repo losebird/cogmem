@@ -554,5 +554,20 @@ async fn graph_entity_nodes_and_anchor_edges() {
     assert_eq!(rel_of("卷屋科技"), 2, "卷屋科技 2 条（创立入 + 所属出）");
     assert_eq!(rel_of("孤实体产品"), 1, "仅关系边实体也有计数");
 
+    // relation-stats 端点：关系词表计数 + 不同实体对数
+    let r = app
+        .clone()
+        .oneshot(req("GET", "/v1/graph/relation-stats", Some(admin)))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    let vocab = v["vocab"].as_array().unwrap();
+    assert_eq!(vocab.len(), 2, "两种关系词：{v}");
+    assert_eq!(vocab[0]["kind"], "创立", "{v}");
+    assert_eq!(vocab[0]["count"], 1, "{v}");
+    assert_eq!(vocab[1]["kind"], "所属", "{v}");
+    assert_eq!(vocab[1]["count"], 1, "{v}");
+    assert_eq!(v["pairs"], 2, "{v}");
+
     std::fs::remove_dir_all(&env.dir).ok();
 }

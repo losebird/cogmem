@@ -501,6 +501,8 @@ export default function GraphView(): ReactElement {
   const [objTr, setObjTr] = useState({ k: 1, x: 0, y: 0 });
   const [objFrame, setObjFrame] = useState(0); // 本体图分帧推进的渲染触发器
   const [ents, setEnts] = useState<{ entities: EntityRow[]; xrefs: XrefRow[] } | null>(null);
+  // 关系词表统计（/v1/graph/relation-stats；实体 tab 按需加载）
+  const [relStats, setRelStats] = useState<{ vocab: { kind: string; count: number }[]; pairs: number } | null>(null);
   const [size, setSize] = useState({ w: 800, h: 520 });
   const [transform, setTransform] = useState({ k: 1, x: 0, y: 0 });
   const [frame, setFrame] = useState(0); // 力导向分帧推进的渲染触发器
@@ -557,6 +559,21 @@ export default function GraphView(): ReactElement {
         .catch(() => setEnts({ entities: [], xrefs: [] }));
     }
   }, [tab, objects, ents]);
+
+  // 关系词表统计：实体 tab 按需加载（观察开放集收敛；失败留空不报错）
+  useEffect(() => {
+    if (tab === "entities" && relStats === null) {
+      api
+        .get(`/v1/graph/relation-stats?workspace_id=${encodeURIComponent(getWs())}`)
+        .then((v) =>
+          setRelStats({
+            vocab: Array.isArray(v?.vocab) ? v.vocab : [],
+            pairs: Number(v?.pairs ?? 0),
+          }),
+        )
+        .catch(() => setRelStats({ vocab: [], pairs: 0 }));
+    }
+  }, [tab, relStats]);
 
   useEffect(() => {
     if (tab !== "objects" || !selObj) {
@@ -1548,6 +1565,24 @@ export default function GraphView(): ReactElement {
               </table>
             )}
           </Card>
+          {relStats && relStats.vocab.length > 0 && (
+            <Card className="p-2">
+              <div className="flex flex-wrap items-center gap-1.5 px-1 py-1 text-xs">
+                <span className="text-[var(--muted)]">{t("graph.rels.vocab")}</span>
+                {relStats.vocab.map((v) => (
+                  <span
+                    key={v.kind}
+                    className="rounded bg-[var(--hover)] px-1.5 py-0.5 text-[var(--muted)]"
+                  >
+                    {v.kind} ×{v.count}
+                  </span>
+                ))}
+                <span className="text-[var(--muted)]">
+                  {t("graph.rels.pairs", { n: relStats.pairs })}
+                </span>
+              </div>
+            </Card>
+          )}
           {ents && ents.xrefs.length > 0 && (
             <Card className="p-2">
               <table className="w-full text-left text-xs">

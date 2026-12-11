@@ -49,11 +49,26 @@ const ANCHOR_CONFIDENCE: f64 = 0.8;
 const RELATION_CONFIDENCE: f64 = 0.7;
 /// 反义关系词对：A—r1→B 与 B—r2→A 表达同一事实的双向说法，治理时只留一条。
 /// 关系词开放集无法完全受控，curated 小表（按实观测扩展）；确定性归并、无 LLM。
+/// 表内词按 [`rel_class`] 规范化后比对（同义组头词），覆盖组内全部成员。
 const REVERSE_RELATION_WORDS: &[(&str, &str)] = &[
     ("编排", "被管理于"),
     ("所属", "包含"),
     ("组成", "结合"),
 ];
+
+/// 同义关系词组（组头为规范形）：同向同组异词 = 同义重复边，治理只留一条。
+/// curated 小表（按实观测扩展；如 所属/属于 并存观测）。
+const SYNONYM_RELATION_GROUPS: &[&[&str]] = &[&["所属", "属于"]];
+
+/// 关系词规范形（同义组头词；不在组内 = 词自身）。反义比对与同向归并
+/// 都先规范化——同义组让反义表/归并覆盖组内全部成员（属于≡所属）。
+fn rel_class(word: &str) -> &str {
+    SYNONYM_RELATION_GROUPS
+        .iter()
+        .find(|g| g.iter().any(|w| *w == word))
+        .map(|g| g[0])
+        .unwrap_or(word)
+}
 
 /// 抽取提示词：从文档文本抽关键实体，输出严格 JSON 数组（无解释、无围栏）。
 pub fn extraction_prompt(document_text: &str) -> String {
@@ -332,9 +347,12 @@ pub fn anchor_document_entities(
     })
 }
 
-/// 关系边治理：同对实体的双向边且关系词反义（[`REVERSE_RELATION_WORDS`]）
-/// 只留一条（保留 id 较小者，确定性）；非反义双向边与单向边不动。
-/// 返回归并条数；幂等（重跑零命中）。锚定 pass 末尾与回填端点调用
+/// 关系边治理（两类确定性归并，均保留 id 较小者、幂等）：
+/// 1. 双向反义边——A—r1→B 与 B—r2→A 且 [`is_reverse`]（经 [`rel_class`]
+///    规范化后查 [`REVERSE_RELATION_WORDS`]），同对实体只留一条；
+/// 2. 同向同义边——同 (from,to) 不同关系词但 [`rel_class`] 相同
+///    （如 属于/所属 并存），只留一条。
+/// 非反义双向边与单向边不动。返回归并条数。锚定 pass 末尾与回填端点调用
 /// （治理存量重复）。
 pub fn normalize_relations(conn: &Connection, workspace_id: &str) -> Result<usize> {
     let mut stmt = conn.prepare(
@@ -354,9 +372,10 @@ pub fn normalize_relations(conn: &Connection, workspace_id: &str) -> Result<usiz
         edges.push(row?);
     }
     let is_reverse = |a: &str, b: &str| -> bool {
+        let (ra, rb) = (rel_class(a), rel_class(b));
         REVERSE_RELATION_WORDS
             .iter()
-            .any(|&(x, y)| (x == a && y == b) || (x == b && y == a))
+            .any(|&(x, y)| (x == ra && y == rb) || (x == rb && y == ra))
     };
     let mut doomed: HashSet<usize> = HashSet::new();
     for i in 0..edges.len() {
@@ -369,7 +388,10 @@ pub fn normalize_relations(conn: &Connection, workspace_id: &str) -> Result<usiz
                 continue;
             }
             let (_, f2, t2, k2) = &edges[j];
-            if f2 == t1 && t2 == f1 && is_reverse(k1, k2) {
+            // 同向同义（同对实体、规范形相同、词不同）或 双向反义
+            let same_dir_synonym = f2 == f1 && t2 == t1 && k1 != k2 && rel_class(k1) == rel_class(k2);
+            let cross_dir_reverse = f2 == t1 && t2 == f1 && is_reverse(k1, k2);
+            if same_dir_synonym || cross_dir_reverse {
                 doomed.insert(j);
             }
         }
@@ -859,6 +881,41 @@ mod tests {
             left,
             vec!["投资".to_string(), "编排".to_string(), "雇佣".to_string()],
             "保留 id 较小者（编排），非反义双向不动"
+        );
+        assert_eq!(normalize_relations(&c, "ws").unwrap(), 0, "幂等");
+    }
+
+    #[test]
+    fn normalize_relations_merges_synonyms_and_class_antonyms() {
+        let c = conn();
+        let ins = |id: &str, f: &str, t: &str, k: &str| {
+            c.execute(
+                "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, created_at)
+                 VALUES (?1, 'ws', ?2, ?3, 'ontology_anchor', ?4, 0.7, 't')",
+                params![id, f, t, k],
+            )
+            .unwrap();
+        };
+        ins("r1", "e1", "e2", "属于");
+        ins("r2", "e1", "e2", "所属"); // 同向同义（属于≡所属）→ 归并
+        ins("r3", "e3", "e4", "属于");
+        ins("r4", "e4", "e3", "包含"); // 类规范化反义（属于≡所属 ↔ 包含）→ 归并
+        ins("r5", "e5", "e6", "投资");
+        ins("r6", "e6", "e5", "雇佣"); // 非反义双向 → 不动
+        assert_eq!(normalize_relations(&c, "ws").unwrap(), 2);
+        let mut left: Vec<String> = c
+            .prepare("SELECT edge_kind FROM cognitive_edges WHERE edge_family='ontology_anchor' ORDER BY edge_kind")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        left.sort();
+        // 码点序：属(U+5C5E) < 投(U+6295) < 雇(U+96C7)
+        assert_eq!(
+            left,
+            vec!["属于".to_string(), "属于".to_string(), "投资".to_string(), "雇佣".to_string()],
+            "同向同义保留 id 较小者（属于），非反义双向不动"
         );
         assert_eq!(normalize_relations(&c, "ws").unwrap(), 0, "幂等");
     }

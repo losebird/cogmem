@@ -361,6 +361,10 @@ mod tests {
         // P5 知识图谱：读 read_only 档；重算仅 admin；同步连接器为只读聚合
         assert_eq!(min_scope_for(&Method::GET, "/v1/graph/overview"), Some(Scope::ReadOnly));
         assert_eq!(
+            min_scope_for(&Method::GET, "/v1/graph/relation-stats"),
+            Some(Scope::ReadOnly)
+        );
+        assert_eq!(
             min_scope_for(&Method::POST, "/v1/graph/communities/recompute"),
             Some(Scope::Admin)
         );

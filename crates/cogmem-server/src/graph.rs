@@ -467,6 +467,32 @@ async fn entities(State(state): State<AppState>, Query(q): Query<OverviewQuery>)
     })
 }
 
+/// `GET /v1/graph/relation-stats` — 关系词表统计（read_only）：各关系词计数
+/// （entity↔entity 关系边，除 mentions）+ 不同实体对数。观察关系词开放集
+/// 收敛：词表膨胀/重复先经此可见，再进 curated 表治理。
+async fn relation_stats(State(state): State<AppState>, Query(q): Query<OverviewQuery>) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    read_task!(state, ws, |conn: &Connection, ws: &str| -> Result<Value> {
+        let mut vs = conn.prepare(
+            "SELECT edge_kind, COUNT(*) FROM cognitive_edges
+             WHERE workspace_id = ?1 AND edge_family = 'ontology_anchor' AND edge_kind <> 'mentions'
+             GROUP BY edge_kind ORDER BY COUNT(*) DESC, edge_kind",
+        )?;
+        let vocab: std::result::Result<Vec<Value>, _> = vs
+            .query_map(params![ws], |r| {
+                Ok(json!({ "kind": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)? }))
+            })?
+            .collect();
+        let pairs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT from_id, to_id FROM cognitive_edges
+              WHERE workspace_id = ?1 AND edge_family = 'ontology_anchor' AND edge_kind <> 'mentions')",
+            params![ws],
+            |r| r.get(0),
+        )?;
+        Ok(json!({ "vocab": vocab?, "pairs": pairs }))
+    })
+}
+
 // ── 动作触发器 ────────────────────────────────────────────────────────
 
 /// `POST /v1/graph/communities/recompute` — 先回填关联边再重算社区聚类 +
@@ -498,7 +524,7 @@ async fn recompute_communities(
 /// 逐文档 fire-and-forget 后台抽取 + 锚定（复用摄取钩子的
 /// [`crate::routes::spawn_entity_extraction`]；实体名去重 + 边幂等，可重复跑）。
 /// 受理前先做关系边治理（[`entity_extract::normalize_relations`]：反义关系词
-/// 双向边归并，确定性幂等）。无 LLM → 明确 400 拒绝（铁律 8：抽取依赖 LLM、
+/// 双向边归并 + 同向同义关系词归并，确定性幂等）。无 LLM → 明确 400 拒绝（铁律 8：抽取依赖 LLM、
 /// 零 LLM 模式无法回填；与摄取钩子的 fail-soft 静默跳过不同——回填是显式
 /// 管理动作，必须如实告知做不了）。
 async fn backfill_entities(
@@ -591,6 +617,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/graph/node/{id}", get(node_detail))
         .route("/v1/graph/objects", get(objects))
         .route("/v1/graph/entities", get(entities))
+        .route("/v1/graph/relation-stats", get(relation_stats))
         .route("/v1/graph/communities/recompute", post(recompute_communities))
         .route("/v1/graph/entities/backfill", post(backfill_entities))
         .route("/v1/graph/sync-connectors", post(sync_connectors))

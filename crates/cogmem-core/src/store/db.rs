@@ -52,6 +52,8 @@ pub const MIGRATIONS_VISION: &str =
     include_str!("../../../../migrations/011_vision_tasks.sql");
 pub const MIGRATIONS_INPUT_ARTIFACT: &str =
     include_str!("../../../../migrations/012_input_artifact.sql");
+pub const MIGRATIONS_SKILL_TRIGGER_EMB: &str =
+    include_str!("../../../../migrations/013_skill_trigger_embedding.sql");
 
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
@@ -96,6 +98,15 @@ impl Engine {
             )?;
             if has_input_artifact == 0 {
                 conn.execute_batch(MIGRATIONS_INPUT_ARTIFACT)?;
+            }
+            let has_skill_emb: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('procedural_skills')
+                 WHERE name = 'trigger_embedding_json'",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_skill_emb == 0 {
+                conn.execute_batch(MIGRATIONS_SKILL_TRIGGER_EMB)?;
             }
             super::backup::ensure_search_table(&conn)?;
         }

@@ -187,6 +187,52 @@ fn resolve_base(c: &Credentials) -> Option<String> {
 /// 查询向量（检索热路径）：无配置/不可用/失败/超时 → None（纯 BM25，
 /// 铁律 8 静默降级——热路径不为向量档等待；显式错误可见面在 rebuild）。
 /// token 消耗计入当日计量。
+/// C4：技能触发向量幂等回填（只embed空列；fail-soft：无 embeddings 服务
+/// → 返回 0 不报错，铁律 8——skill_match 自动降 Dice 路径）。返回本次回填数。
+pub async fn ensure_skill_trigger_embeddings(state: &AppState, ws: &str) -> usize {
+    let missing: Vec<(String, String)> = state
+        .engine
+        .read_conn()
+        .and_then(|conn| {
+            let mut st = conn.prepare(
+                "SELECT id, trigger_description FROM procedural_skills
+                 WHERE workspace_id = ?1 AND state IN ('verified','draft')
+                   AND trigger_embedding_json = ''",
+            )?;
+            Ok(st
+                .query_map(rusqlite::params![ws], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect())
+        })
+        .unwrap_or_default();
+    let mut done = 0usize;
+    for (id, trigger) in missing {
+        let Some(q) = query_embedding(state, &trigger).await else {
+            continue;
+        };
+        let payload = serde_json::to_string(&q.vec).unwrap_or_default();
+        if payload.is_empty() {
+            continue;
+        }
+        let engine = state.engine.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            engine.writer().write_json(move |conn| {
+                conn.execute(
+                    "UPDATE procedural_skills SET trigger_embedding_json = ?2 WHERE id = ?1",
+                    rusqlite::params![id, payload],
+                )?;
+                Ok(serde_json::json!({}))
+            })
+        })
+        .await;
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "skill trigger embedding write failed");
+        }
+        done += 1;
+    }
+    done
+}
+
 pub async fn query_embedding(state: &AppState, text: &str) -> Option<QueryEmbedding> {
     let creds = Credentials::load(state.engine.home())?;
     let client = EmbeddingClient::with_timeout(&creds, QUERY_TIMEOUT)?;

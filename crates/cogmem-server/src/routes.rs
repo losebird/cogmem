@@ -616,9 +616,15 @@ async fn cognition_skill_match(
     Json(req): Json<cogmem_core::cognition::arbiter::SkillMatchRequest>,
 ) -> Response {
     let engine = state.engine.clone();
+    // C4 向量路径：查询向量 + 触发向量幂等回填（fail-soft：无服务 → Dice）
+    let qemb = crate::embed_api::query_embedding(&state, &req.query).await;
+    crate::embed_api::ensure_skill_trigger_embeddings(&state, &req.workspace_id).await;
+    let qvec = qemb.map(|q| q.vec);
     let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
         let conn = engine.read_conn()?;
-        let resp = cogmem_core::cognition::arbiter::skill_match(&conn, &req)?;
+        let resp = cogmem_core::cognition::arbiter::skill_match_with_query_embedding(
+            &conn, &req, qvec.as_deref(),
+        )?;
         serde_json::to_value(resp).map_err(Into::into)
     });
     match fut.await {

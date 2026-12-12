@@ -10,6 +10,7 @@
 
 use cogmem_core::cognition::arbiter::{
     PrecheckRequest, SkillMatchRequest, precheck, skill_match,
+    skill_match_with_query_embedding,
 };
 use cogmem_core::cognition::context_assembler::{Intent, assemble_with_query_embedding};
 use cogmem_core::error::CogMemError;
@@ -303,14 +304,18 @@ impl CogmemMcp {
         let ws = self.ws(p.workspace_id);
         let req = SkillMatchRequest {
             workspace_id: ws.clone(),
-            query: p.query,
+            query: p.query.clone(),
             object_id: p.object_id,
             action_id: p.action_id,
             params: p.params,
         };
+        // C4 向量路径（fail-soft：无 embeddings 服务 → Dice 原口径）
+        let qemb = crate::embed_api::query_embedding(&self.state, &req.query).await;
+        crate::embed_api::ensure_skill_trigger_embeddings(&self.state, &ws).await;
+        let qvec = qemb.map(|q| q.vec);
         let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
             let conn = engine.read_conn()?;
-            let resp = skill_match(&conn, &req)?;
+            let resp = skill_match_with_query_embedding(&conn, &req, qvec.as_deref())?;
             let mut v = serde_json::to_value(&resp)?;
             v["ok"] = json!(true);
             Ok(v)

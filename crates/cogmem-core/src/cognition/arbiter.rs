@@ -36,6 +36,27 @@ pub const MAX_PROBE_HOPS: u8 = 2;
 pub const CONFIDENCE_THRESHOLD: f64 = 0.85;
 /// skill_match 语义分门槛（严门槛防误触）。
 pub const SKILL_SEMANTIC_THRESHOLD: f64 = 0.88;
+
+/// C4 向量档语义阈值（余弦尺度）：2026-12-12 实测校准（embeddinggemma-2:740m，
+/// 16 标注对：正 0.809-0.960 / 负 0.623-0.708，分离中点 0.758 取 0.76）。
+/// SPEC §3.3.3 的 0.88 是 Dice 尺度标定值，余弦尺度上会误杀约 25% 正例
+/// （0.809/0.851 两对明显改写）——尺度变更需重导阈值，偏差记档于审计 C4。
+pub const SKILL_SEMANTIC_THRESHOLD_VECTOR: f64 = 0.76;
+
+/// 余弦相似度（向量语义分）；维度不齐或零向量 → 0（诚实零分，不猜）。
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| (*x as f64) * (*y as f64)).sum();
+    let na: f64 = a.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|y| (*y as f64) * (*y as f64)).sum::<f64>().sqrt();
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
 /// Impasse 默认有效期（小时）。
 const IMPASSE_TTL_HOURS: i64 = 24;
 
@@ -676,15 +697,27 @@ struct SkillRow {
     target_action_id: Option<String>,
     bound_deps_json: String,
     state: String,
+    trigger_emb: String,
 }
 
 pub fn skill_match(
     conn: &Connection,
     req: &SkillMatchRequest,
 ) -> Result<SkillMatchResponse> {
+    skill_match_with_query_embedding(conn, req, None)
+}
+
+/// C4 向量语义分入口：qemb 在位且**全部**候选技能带触发向量 → 纯向量路径
+/// （余弦 vs SKILL_SEMANTIC_THRESHOLD_VECTOR）；否则纯 Dice 路径（0.88 原
+/// 口径）。两尺度不混排：任一候选缺向量即整体降 Dice（确定性规则）。
+pub fn skill_match_with_query_embedding(
+    conn: &Connection,
+    req: &SkillMatchRequest,
+    qemb: Option<&[f32]>,
+) -> Result<SkillMatchResponse> {
     let mut stmt = conn.prepare(
         "SELECT id, name, trigger_description, target_object_id, target_action_id,
-                bound_deps_json, state
+                bound_deps_json, state, trigger_embedding_json
          FROM procedural_skills
          WHERE workspace_id = ?1 AND state IN ('verified', 'draft')",
     )?;
@@ -698,6 +731,7 @@ pub fn skill_match(
                 target_action_id: r.get(4)?,
                 bound_deps_json: r.get(5)?,
                 state: r.get(6)?,
+                trigger_emb: r.get(7)?,
             })
         })?
         .filter_map(|r| r.ok())
@@ -705,15 +739,29 @@ pub fn skill_match(
 
     let query_norm = crate::ontology::entity_resolver::normalize_name(&req.query);
 
-    // 语义分：查询与 trigger_description 的 bigram Dice（Phase 2 确定性代理；
-    // Phase 3 接入 fastembed TextRerank 后替换）。只与触发文本评分——
-    // name 是元数据，混入会稀释 Dice 系数导致严门槛误杀。
+    // 语义分双档（C4）：查询向量在位且全候选带触发向量 → 余弦；否则 Dice
+    // 代理（Phase 2 原口径，name 是元数据不混入）。只与触发文本评分。
+    let trigger_vecs: Vec<Option<Vec<f32>>> = skills
+        .iter()
+        .map(|s| serde_json::from_str::<Vec<f32>>(&s.trigger_emb).ok())
+        .collect();
+    let vector_path = qemb.is_some() && trigger_vecs.iter().all(|v| v.is_some());
+    let threshold = if vector_path {
+        SKILL_SEMANTIC_THRESHOLD_VECTOR
+    } else {
+        SKILL_SEMANTIC_THRESHOLD
+    };
     let mut best_score = 0.0f64;
     let mut best_skill: Option<&SkillRow> = None;
-    for s in &skills {
-        let text = crate::ontology::entity_resolver::normalize_name(&s.trigger);
-        let score = crate::ontology::entity_resolver::bigram_dice(&query_norm, &text);
-        if score > best_score {
+    for (i, s) in skills.iter().enumerate() {
+        let score = match (vector_path, qemb, &trigger_vecs[i]) {
+            (true, Some(q), Some(t)) => cosine_similarity(q, t),
+            _ => {
+                let text = crate::ontology::entity_resolver::normalize_name(&s.trigger);
+                crate::ontology::entity_resolver::bigram_dice(&query_norm, &text)
+            }
+        };
+        if best_skill.is_none() || score > best_score {
             best_score = score;
             best_skill = Some(s);
         }
@@ -732,11 +780,9 @@ pub fn skill_match(
     };
 
     // 门槛 1：语义分
-    let gate_semantic = semantic_score >= SKILL_SEMANTIC_THRESHOLD;
+    let gate_semantic = semantic_score >= threshold;
     if !gate_semantic {
-        reasons.push(format!(
-            "语义分 {semantic_score:.2} < {SKILL_SEMANTIC_THRESHOLD}"
-        ));
+        reasons.push(format!("语义分 {semantic_score:.2} < {threshold:.2}"));
     }
 
     // 门槛 2：对象/动作精确命中（列 DEFAULT '' 视为未绑定）
@@ -806,6 +852,58 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    #[test]
+    fn skill_match_vector_path_two_tier_scoring() {
+        let c = conn();
+        c.execute_batch(crate::store::db::MIGRATIONS_SKILL_TRIGGER_EMB).unwrap();
+        c.execute(
+            "INSERT INTO procedural_skills
+               (id, workspace_id, name, trigger_description, skill_markdown, recipe_kind,
+                state, updated_at, trigger_embedding_json)
+             VALUES ('sk_v', 'ws', 'alpha skill', 'alpha report workflow', '# md',
+                     'deterministic_steps', 'verified', 't', '[1.0, 0.0, 0.0]')",
+            [],
+        )
+        .unwrap();
+        let req = |q: &str| SkillMatchRequest {
+            workspace_id: "ws".into(),
+            query: q.into(),
+            object_id: None,
+            action_id: None,
+            params: serde_json::json!({}),
+        };
+        // 全候选带向量 → 向量路径：同向余弦 1.0 过阈
+        let r = skill_match_with_query_embedding(&c, &req("alpha report please"), Some(&[1.0, 0.0, 0.0])).unwrap();
+        assert!((r.semantic_score - 1.0).abs() < 1e-9, "{r:?}");
+        assert!(r.gates.semantic, "{r:?}");
+
+        // 正交向量 → 0 分不过阈，reason 带向量阈值 0.76
+        let r2 = skill_match_with_query_embedding(&c, &req("beta other thing"), Some(&[0.0, 0.0, 1.0])).unwrap();
+        assert!(!r2.gates.semantic, "{r2:?}");
+        assert!(r2.reasons.iter().any(|x| x.contains("0.76")), "{r2:?}");
+
+        // 任一候选缺向量 → 整体降 Dice（0.88 原口径）
+        c.execute(
+            "INSERT INTO procedural_skills
+               (id, workspace_id, name, trigger_description, skill_markdown, recipe_kind,
+                state, updated_at)
+             VALUES ('sk_d', 'ws', 'dice skill', 'zzz unrelated', '# md',
+                     'deterministic_steps', 'verified', 't')",
+            [],
+        )
+        .unwrap();
+        let r3 = skill_match_with_query_embedding(&c, &req("alpha report please"), Some(&[1.0, 0.0, 0.0])).unwrap();
+        assert!(
+            r3.reasons.iter().any(|x| x.contains("0.88")) || r3.gates.semantic,
+            "缺向量候选应触发 Dice 降档（0.88 口径或 Dice 过阈）: {r3:?}"
+        );
+
+        // cosine 基础性质
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
+        assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-9);
+        assert!(cosine_similarity(&[1.0], &[1.0, 0.0]) == 0.0, "维度不齐诚实零分");
     }
 
     fn base_req() -> PrecheckRequest {

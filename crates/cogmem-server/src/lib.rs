@@ -19,6 +19,7 @@ pub mod redline;
 pub mod routes;
 pub mod settings;
 pub mod skills;
+pub mod sleep_sched;
 pub mod state;
 pub mod stats;
 pub mod telemetry;

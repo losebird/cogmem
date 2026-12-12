@@ -127,38 +127,9 @@ fn spawn_sleep_worker(state: Arc<AppState>, cancel: CancellationToken) {
                     break;
                 }
                 _ = ticker.tick() => {
-                    match state.sleep_gate.check() {
-                        GateCheck::Allowed => {}
-                        GateCheck::ForegroundActive => {
-                            tracing::debug!("sleep yield: foreground session active");
-                            continue;
-                        }
-                        GateCheck::TooRecentActivity => {
-                            tracing::debug!("sleep yield: recent foreground activity");
-                            continue;
-                        }
-                        GateCheck::DailyBudgetExhausted => {
-                            tracing::debug!("sleep yield: daily budget exhausted");
-                            continue;
-                        }
-                    }
-                    let engine = state.engine.clone();
-                    let gate = state.sleep_gate.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        let reports = engine.writer().consolidate(None)?;
-                        gate.record_cycle();
-                        Ok::<_, cogmem_core::error::CogMemError>(reports)
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(reports)) => {
-                            let crystals: usize = reports.iter().map(|r| r.crystals_created).sum();
-                            let promoted: usize = reports.iter().map(|r| r.skills_promoted.len()).sum();
-                            tracing::info!(crystals, promoted, "sleep consolidation cycle done");
-                        }
-                        Ok(Err(e)) => tracing::warn!(error = %e, "sleep consolidation failed"),
-                        Err(join) => tracing::warn!(error = %join, "sleep worker task join failed"),
-                    }
+                    // 门决策/巩固/记账/SSE 发帧收口在 sleep_sched::run_sleep_cycle
+                    // （与集成测试共用同一真相路径；C10 清零）
+                    cogmem_server::sleep_sched::run_sleep_cycle(&state).await;
                 }
             }
         }

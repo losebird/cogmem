@@ -51,3 +51,7 @@ anyhow = "1"
 strip = true
 lto = "fat" # issue: CI 体积门禁——rig-core+reqwest 链接后 thin 在 Linux 上越线 50MiB
 codegen-units = 1
+# 体积门禁第二轮（2026-12-13）：Linux 裁剪 hawdb 特性后仍越线 0.66MiB
+# （53,122,864 vs 52,428,800）。opt-level="s" 预期再降 2.5-5MiB；性能
+# 代价以 scale-probe 稳态表对照验证（SQLite C 侧不受 cargo opt-level 影响）。
+opt-level = "s"

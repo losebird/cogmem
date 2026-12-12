@@ -175,6 +175,9 @@ pub struct FsCatParams {
     pub path: String,
     #[schemars(description = "行数上限（<=200）")]
     pub lines: Option<usize>,
+    #[schemars(description = "分页起始行（0 基，C20）")]
+    #[serde(default)]
+    pub offset: Option<usize>,
     pub workspace_id: Option<String>,
 }
 
@@ -371,7 +374,7 @@ impl CogmemMcp {
         let ws = self.ws(p.workspace_id);
         let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
             let conn = engine.read_conn()?;
-            let text = vfs::cat(&conn, &ws, &p.path, p.lines, engine.artifacts_dir())?;
+            let text = vfs::cat_page(&conn, &ws, &p.path, p.lines, p.offset, engine.artifacts_dir())?;
             Ok(json!({ "ok": true, "path": p.path, "content": text }))
         });
         envelope(fut).await

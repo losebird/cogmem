@@ -60,6 +60,7 @@ pub fn ls(conn: &Connection, workspace_id: &str, path: &str) -> Result<Vec<VfsEn
             VfsEntry { name: "working".into(), kind: "dir", size: 0, ..Default::default() },
             VfsEntry { name: "traces".into(), kind: "dir", size: 0, ..Default::default() },
             VfsEntry { name: "beliefs".into(), kind: "dir", size: 0, ..Default::default() },
+            VfsEntry { name: "entities".into(), kind: "dir", size: 0, ..Default::default() },
             VfsEntry { name: "world".into(), kind: "dir", size: 0, ..Default::default() },
             VfsEntry { name: "skills".into(), kind: "dir", size: 0, ..Default::default() },
         ]),
@@ -93,6 +94,29 @@ pub fn ls(conn: &Connection, workspace_id: &str, path: &str) -> Result<Vec<VfsEn
                         "{n} · {}",
                         latest.chars().take(10).collect::<String>()
                     )),
+                })
+                .collect();
+            Ok(rows)
+        }
+        "/entities" | "/entities/" => {
+            let mut stmt = conn.prepare(
+                "SELECT id, canonical_name, object_type FROM canonical_entities
+                 WHERE workspace_id = ?1 ORDER BY canonical_name",
+            )?;
+            let rows = stmt
+                .query_map(params![workspace_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .filter_map(|r| r.ok())
+                .map(|(id, name, ot)| VfsEntry {
+                    name: format!("{id}.md"),
+                    kind: "file",
+                    size: 0,
+                    preview: Some(format!("{name} · {ot}")),
                 })
                 .collect();
             Ok(rows)
@@ -214,13 +238,40 @@ pub fn cat(
     lines: Option<usize>,
     artifacts_dir: &Path,
 ) -> Result<String> {
+    cat_window(conn, workspace_id, path, lines, None, artifacts_dir)
+}
+
+/// C20：fs_cat 分页读——offset 起始行 + lines 窗口（单页仍 ≤200 行 /
+/// 24KB ReadBudget 硬顶，SPEC §3.1.4 保护不变）。
+pub fn cat_page(
+    conn: &Connection,
+    workspace_id: &str,
+    path: &str,
+    lines: Option<usize>,
+    offset: Option<usize>,
+    artifacts_dir: &Path,
+) -> Result<String> {
+    cat_window(conn, workspace_id, path, lines, offset, artifacts_dir)
+}
+
+fn cat_window(
+    conn: &Connection,
+    workspace_id: &str,
+    path: &str,
+    lines: Option<usize>,
+    offset: Option<usize>,
+    artifacts_dir: &Path,
+) -> Result<String> {
     let max_lines = lines.unwrap_or(MAX_CAT_LINES).min(MAX_CAT_LINES);
+    let start = offset.unwrap_or(0);
     let path = path.trim();
 
     let content = if path == "/working/today.md" {
         render_today(conn, workspace_id, "default")?
     } else if let Some(rest) = path.strip_prefix("/traces/") {
         render_trace(conn, workspace_id, rest, artifacts_dir)?
+    } else if let Some(id) = path.strip_prefix("/entities/").map(|s| s.trim_end_matches(".md")) {
+        render_entity(conn, workspace_id, id)?
     } else if let Some(id) = path.strip_prefix("/beliefs/").map(|s| s.trim_end_matches(".md")) {
         render_belief(conn, workspace_id, id)?
     } else if let Some(id) = path.strip_prefix("/skills/").map(|s| s.trim_end_matches(".md")) {
@@ -232,8 +283,11 @@ pub fn cat(
     let escaped = html_escape(&content);
     let mut out = String::new();
     for (i, line) in escaped.lines().enumerate() {
-        if i >= max_lines {
-            out.push_str(&format!("\n... [truncated at {max_lines} lines]"));
+        if i < start {
+            continue;
+        }
+        if i >= start + max_lines {
+            out.push_str(&format!("\n... [truncated at page line {}]", start + max_lines));
             break;
         }
         out.push_str(line);
@@ -351,6 +405,78 @@ fn render_trace(
                 }
                 other => other.into(),
             })?;
+    }
+    Ok(out)
+}
+
+/// 渲染 `/entities/<id>.md`：规范实体 + 别名 + 跨系统 xref（SPEC §3.1.4
+/// /entities/ 投影；C5 字面缺口清零）。
+fn render_entity(conn: &Connection, workspace_id: &str, id: &str) -> Result<String> {
+    let row = conn.query_row(
+        "SELECT canonical_name, object_type, aliases_json, match_keys_json FROM canonical_entities
+         WHERE workspace_id = ?1 AND id = ?2",
+        params![workspace_id, id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => CogMemError::NotFound(format!("/entities/{id}.md")),
+        other => other.into(),
+    })?;
+    let mut out = format!("# {}
+
+type: {}
+
+## aliases
+", row.0, row.1);
+    let aliases: Vec<String> = serde_json::from_str(&row.2).unwrap_or_default();
+    for a in &aliases {
+        out.push_str(&format!("- {a}
+"));
+    }
+    if aliases.is_empty() {
+        out.push_str("- （无）
+");
+    }
+    out.push_str("
+## match_keys
+");
+    let keys: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&row.3).unwrap_or_default();
+    if keys.is_empty() {
+        out.push_str("- （无）
+");
+    } else {
+        for (k, v) in &keys {
+            // 字符串值取内层（Value 的 Display 带 JSON 引号，cat 面还会转义）
+            let vs = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            out.push_str(&format!("- {k}: {vs}
+"));
+        }
+    }
+    out.push_str("
+## xref
+");
+    let mut stmt = conn.prepare(
+        "SELECT system_id, object_id, external_pk, verified FROM entity_xref
+         WHERE workspace_id = ?1 AND canonical_entity_id = ?2 ORDER BY system_id",
+    )?;
+    let xrefs: Vec<(String, String, String, i64)> = stmt
+        .query_map(params![workspace_id, id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    if xrefs.is_empty() {
+        out.push_str("- （无）
+");
+    } else {
+        for (sys, obj, pk, ver) in &xrefs {
+            out.push_str(&format!("- {sys} · {obj} · pk={pk} · verified={}
+", *ver != 0));
+        }
     }
     Ok(out)
 }
@@ -534,5 +660,76 @@ mod tests {
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
         let out = cat(&conn, "ws", "/working/today.md", Some(9999), Path::new(".")).unwrap();
         assert!(out.contains("truncated at 200 lines") || out.lines().count() <= 201);
+    }
+
+    /// C5：VFS /entities/ 投影（SPEC §3.1.4 字面缺口清零）——列表 +
+    /// 渲染（别名/match_keys/xref verified 态）+ 未知实体 NotFound。
+    #[test]
+    fn vfs_entities_projection() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute(
+            "INSERT INTO canonical_entities
+               (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_1', 'ws', 'company', '腾讯科技', '[\"鹅厂\", \"Tencent\"]', '{\"tax_id\": \"9144\"}', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity_xref
+               (id, workspace_id, canonical_entity_id, system_id, object_id, external_pk, verified)
+             VALUES ('x1', 'ws', 'ent_1', 'crm', 'obj_881', '881', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity_xref
+               (id, workspace_id, canonical_entity_id, system_id, object_id, external_pk, verified)
+             VALUES ('x2', 'ws', 'ent_1', 'erp', 'obj_204', '204', 0)",
+            [],
+        )
+        .unwrap();
+
+        let entries = ls(&conn, "ws", "/entities").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "ent_1.md");
+        assert!(entries[0].preview.as_deref().unwrap().contains("腾讯科技"));
+
+        let md = cat(&conn, "ws", "/entities/ent_1.md", None, Path::new(".")).unwrap();
+        assert!(md.contains("腾讯科技") && md.contains("鹅厂"), "{md}");
+        assert!(md.contains("tax_id: 9144"), "{md}");
+        assert!(md.contains("crm · obj_881 · pk=881 · verified=true"), "{md}");
+        assert!(md.contains("erp · obj_204 · pk=204 · verified=false"), "{md}");
+
+        assert!(cat(&conn, "ws", "/entities/ent_nope.md", None, Path::new(".")).is_err());
+        // 根列表含 entities 目录
+        let root = ls(&conn, "ws", "/").unwrap();
+        assert!(root.iter().any(|e| e.name == "entities" && e.kind == "dir"));
+    }
+
+    /// C20：cat_page 分页窗口——offset 起始行切片 + 分页截断标记。
+    #[test]
+    fn cat_page_offset_window() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute(
+            "INSERT INTO canonical_entities
+               (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_1', 'ws', 'company', '腾讯科技', '[\"鹅厂\"]', '{\"tax_id\": \"9144\"}', 't')",
+            [],
+        )
+        .unwrap();
+        // 实体渲染行数确定：13 行（头/类型/别名/keys/xref 各节）
+        let p0 = cat_page(&conn, "ws", "/entities/ent_1.md", Some(5), Some(0), Path::new(".")).unwrap();
+        assert!(p0.contains("# 腾讯科技") && p0.contains("## aliases"), "{p0}");
+        assert!(!p0.contains("鹅厂"), "{p0}");
+        assert!(p0.contains("truncated at page line 5"), "{p0}");
+        let p5 = cat_page(&conn, "ws", "/entities/ent_1.md", Some(5), Some(5), Path::new(".")).unwrap();
+        assert!(p5.contains("鹅厂") && p5.contains("tax_id: 9144"), "{p5}");
+        assert!(!p5.contains("# 腾讯科技"), "{p5}");
+        // 尾页无截断标记
+        let p11 = cat_page(&conn, "ws", "/entities/ent_1.md", Some(5), Some(10), Path::new(".")).unwrap();
+        assert!(p11.contains("## xref"), "{p11}");
+        assert!(!p11.contains("truncated at page line"), "{p11}");
     }
 }

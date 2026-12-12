@@ -58,6 +58,8 @@ async fn health_is_public() {
     // 无凭据环境：zero_llm 与 llm.configured 同口径（铁律 8 降级态如实暴露）
     assert_eq!(v["zero_llm"], json!(true), "{v}");
     assert_eq!(v["llm"]["configured"], json!(false), "{v}");
+    // C19：无凭据 → embedding 档如实 off
+    assert_eq!(v["embedding"]["configured"], json!(false), "{v}");
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
@@ -73,7 +75,8 @@ async fn health_zero_llm_reflects_credentials() {
             "provider": "deepseek",
             "api_key": "sk-health-test",
             "reflex_model": "m-reflex",
-            "synthesis_model": "m-synthesis"
+            "synthesis_model": "m-synthesis",
+            "embedding_model": "emb-1"
         })
         .to_string(),
     )
@@ -88,6 +91,9 @@ async fn health_zero_llm_reflects_credentials() {
     let v = body_json(resp).await;
     assert_eq!(v["zero_llm"], json!(false), "{v}");
     assert_eq!(v["llm"]["configured"], json!(true), "{v}");
+    // C19：embedding 档在位如实暴露模型名
+    assert_eq!(v["embedding"]["configured"], json!(true), "{v}");
+    assert_eq!(v["embedding"]["model"], json!("emb-1"), "{v}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

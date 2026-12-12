@@ -1003,7 +1003,10 @@ export default function SkillWorldPanel({
         <SectionHeader title="降级状态 & 指标" />
         {health && (
           <div className="mb-1 text-xs text-[var(--muted)]">
-            Zero-LLM: {String(health.zero_llm)} · v{health.version} · uptime{" "}
+            Zero-LLM: {String(health.zero_llm)} · Embedding: {health.embedding?.configured
+              ? health.embedding.model
+              : "off (BM25)"}{" "}
+            · v{health.version} · uptime{" "}
             {health.uptime_secs}s
           </div>
         )}

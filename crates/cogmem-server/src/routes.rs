@@ -653,6 +653,16 @@ async fn health(State(state): State<AppState>) -> Response {
         }),
         None => json!({"configured": false}),
     };
+    // C19：Embedding 档降级指示（审计 C19 清零）——只暴露模型名不暴露 key/base
+    let embedding = cogmem_core::config::credentials::Credentials::load(&state.engine.home())
+        .map(|c| {
+            let model = c.embedding_model.as_deref().unwrap_or("").to_string();
+            json!({
+                "configured": !model.trim().is_empty(),
+                "model": model,
+            })
+        })
+        .unwrap_or(json!({"configured": false, "model": ""}));
     (
         StatusCode::OK,
         Json(json!({
@@ -664,6 +674,7 @@ async fn health(State(state): State<AppState>) -> Response {
             // 响应的 degraded/llm_error）。修复前为硬编码 true（占位残余）。
             "zero_llm": state.llm.is_none(),
             "llm": llm,
+            "embedding": embedding,
         })),
     )
         .into_response()
@@ -1004,6 +1015,9 @@ struct FsCatQuery {
     path: String,
     #[serde(default)]
     lines: Option<usize>,
+    /// C20 分页：起始行（0 基）
+    #[serde(default)]
+    offset: Option<usize>,
     #[serde(default)]
     workspace_id: Option<String>,
 }
@@ -1039,10 +1053,11 @@ async fn fs_cat(State(state): State<AppState>, Query(q): Query<FsCatQuery>) -> R
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let path = q.path;
     let lines = q.lines;
+    let offset = q.offset;
     let path_resp = path.clone();
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
-        vfs::cat(&conn, &ws, &path, lines, engine.artifacts_dir())
+        vfs::cat_page(&conn, &ws, &path, lines, offset, engine.artifacts_dir())
     });
     match fut.await {
         Ok(Ok(text)) => (

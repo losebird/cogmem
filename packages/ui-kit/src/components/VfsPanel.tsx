@@ -3,7 +3,8 @@ import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { Card, SectionHeader } from "../shell/ui";
 
-const PATHS = ["/working", "/traces", "/beliefs", "/skills"] as const;
+const PATHS = ["/working", "/traces", "/beliefs", "/entities", "/skills"] as const;
+const PAGE_LINES = 40;
 
 /** VFS 透视：目录列表（人读预览）+ 点开读预览（行窗口）。记忆金库子 tab 复用。 */
 export default function VfsPanel(): ReactElement {
@@ -12,6 +13,7 @@ export default function VfsPanel(): ReactElement {
   const [entries, setEntries] = useState<any[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [content, setContent] = useState("");
+  const [offset, setOffset] = useState(0);
 
   useEffect(() => {
     setOpen(null);
@@ -23,15 +25,27 @@ export default function VfsPanel(): ReactElement {
       .catch(() => setEntries([]));
   }, [path]);
 
-  const openFile = (name: string) => {
-    const p = path === "/" ? `/${name}` : `${path}/${name}`;
-    setOpen(p);
+  const fetchCat = (p: string, off: number) => {
     api
       .get(
-        `/v1/fs/cat?path=${encodeURIComponent(p)}&lines=40&workspace_id=${encodeURIComponent(getWs())}`,
+        `/v1/fs/cat?path=${encodeURIComponent(p)}&lines=${PAGE_LINES}&offset=${off}&workspace_id=${encodeURIComponent(getWs())}`,
       )
       .then((v: any) => setContent(String(v?.content ?? "")))
       .catch((e: any) => setContent(String(e.message ?? e)));
+  };
+
+  const openFile = (name: string) => {
+    const p = path === "/" ? `/${name}` : `${path}/${name}`;
+    setOpen(p);
+    setOffset(0);
+    fetchCat(p, 0);
+  };
+
+  // C20 分页：内容带分页截断标记时才出现翻页条
+  const truncated = content.includes("[truncated at page line");
+  const gotoPage = (off: number) => {
+    setOffset(off);
+    if (open) fetchCat(open, off);
   };
 
   return (
@@ -78,6 +92,23 @@ export default function VfsPanel(): ReactElement {
           <pre className="whitespace-pre-wrap font-mono text-[11px] leading-5 text-[var(--fg)]/90">
             {content}
           </pre>
+          {truncated && (
+            <div className="flex gap-2 border-t border-[var(--border)] pt-1 text-xs">
+              <button
+                disabled={offset === 0}
+                onClick={() => gotoPage(Math.max(0, offset - PAGE_LINES))}
+                className="text-[var(--accent-fg)] hover:underline disabled:opacity-40"
+              >
+                {t("memories.page.prev")}
+              </button>
+              <button
+                onClick={() => gotoPage(offset + PAGE_LINES)}
+                className="text-[var(--accent-fg)] hover:underline"
+              >
+                {t("memories.page.next")}
+              </button>
+            </div>
+          )}
         </Card>
       )}
     </div>

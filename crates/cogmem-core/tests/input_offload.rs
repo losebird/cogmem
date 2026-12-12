@@ -137,3 +137,85 @@ fn okf_export(conn: &Connection, dir: &std::path::Path) -> cogmem_core::store::o
     )
     .unwrap()
 }
+#[test]
+fn vfs_readback_surface_for_offloaded_payloads() {
+    let dir = std::env::temp_dir().join(format!("cogmem-offload-vfs-{}", ulid::Ulid::new()));
+    let engine = Engine::open(&dir).unwrap();
+    // input 与 output 双侧 >8KB → 双卸载
+    let blob = "y".repeat(8 * 1024 + 100);
+    engine
+        .writer()
+        .observe(ObserveRequest {
+            workspace_id: "ws-off".into(),
+            stream_id: "s-vfs".into(),
+            caller_id: String::new(),
+            event_type: "turn".into(),
+            actor: String::new(),
+            input_json: json!({"payload": blob.clone()}),
+            expected_outcome: String::new(),
+            actual_outcome: blob.clone(),
+            origin_uri: "test://vfs".into(),
+            surprise_score: 0.0,
+            novelty_flag: false,
+            tool_chain_sig: String::new(),
+            causal_parents: Vec::new(),
+        })
+        .unwrap();
+    let conn = Connection::open(dir.join("cogmem.db")).unwrap();
+    let arts = dir.join("artifacts");
+
+    let entries = cogmem_core::store::vfs::ls(&conn, "ws-off", "/traces/s-vfs").unwrap();
+    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+    assert!(names.contains(&"000001.txt".to_string()), "{names:?}");
+    assert!(names.contains(&"000001.input.artifact".to_string()), "{names:?}");
+    assert!(names.contains(&"000001.output.artifact".to_string()), "{names:?}");
+
+    // 回读内容等于脱敏后载荷的 VFS 显示形态（cat 面 HTML 转义是既有 XSS
+    // 防护，artifact 继承；转义等价即内容同一）
+    let expect_in = serde_json::to_string(&json!({"payload": blob.clone()})).unwrap();
+    let expect_in_escaped = expect_in
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let got_in = cogmem_core::store::vfs::cat(
+        &conn, "ws-off", "/traces/s-vfs/000001.input.artifact", None, &arts,
+    )
+    .unwrap();
+    // 渲染窗口逐行补换行 → 按行比较（内容同一性不受尾换行语义影响）
+    assert_eq!(
+        got_in.lines().collect::<Vec<_>>(),
+        expect_in_escaped.lines().collect::<Vec<_>>()
+    );
+    let got_out = cogmem_core::store::vfs::cat(
+        &conn, "ws-off", "/traces/s-vfs/000001.output.artifact", None, &arts,
+    )
+    .unwrap();
+    assert_eq!(
+        got_out.lines().collect::<Vec<_>>(),
+        blob.lines().collect::<Vec<_>>()
+    );
+
+    // 事件视图 marker 是指针不是死胡同
+    let evt = cogmem_core::store::vfs::cat(
+        &conn, "ws-off", "/traces/s-vfs/000001.txt", None, &arts,
+    )
+    .unwrap();
+    assert!(
+        evt.contains("→ /traces/s-vfs/000001.output.artifact"),
+        "事件视图应带指针: {evt}"
+    );
+
+    // 未卸载侧 → NotFound（诚实，不造空内容）
+    engine
+        .writer()
+        .observe(observe_req("s-vfs-small", json!({"payload": "tiny"})))
+        .unwrap();
+    let err = cogmem_core::store::vfs::cat(
+        &conn, "ws-off", "/traces/s-vfs-small/000001.input.artifact", None, &arts,
+    );
+    assert!(err.is_err(), "未卸载侧不得造内容");
+
+    drop(engine);
+    std::fs::remove_dir_all(&dir).ok();
+}

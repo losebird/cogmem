@@ -366,7 +366,7 @@ impl CogmemMcp {
         let ws = self.ws(p.workspace_id);
         let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
             let conn = engine.read_conn()?;
-            let text = vfs::cat(&conn, &ws, &p.path, p.lines)?;
+            let text = vfs::cat(&conn, &ws, &p.path, p.lines, engine.artifacts_dir())?;
             Ok(json!({ "ok": true, "path": p.path, "content": text }))
         });
         envelope(fut).await
@@ -379,7 +379,7 @@ impl CogmemMcp {
         let prefix = p.prefix.unwrap_or_default();
         let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
             let conn = engine.read_conn()?;
-            let hits = vfs::grep(&conn, &ws, &p.q, &prefix, p.limit)?;
+            let hits = vfs::grep(&conn, &ws, &p.q, &prefix, p.limit, engine.artifacts_dir())?;
             Ok(json!({ "ok": true, "hits": hits }))
         });
         envelope(fut).await
@@ -391,7 +391,7 @@ impl CogmemMcp {
         let ws = self.ws(p.workspace_id);
         let fut = tokio::task::spawn_blocking(move || -> Result<Value, CogMemError> {
             let conn = engine.read_conn()?;
-            let text = vfs::cat(&conn, &ws, "/working/today.md", None)?;
+            let text = vfs::cat(&conn, &ws, "/working/today.md", None, engine.artifacts_dir())?;
             Ok(json!({ "ok": true, "path": "/working/today.md", "content": text }))
         });
         envelope(fut).await

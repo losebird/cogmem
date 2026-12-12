@@ -1036,7 +1036,7 @@ async fn fs_cat(State(state): State<AppState>, Query(q): Query<FsCatQuery>) -> R
     let path_resp = path.clone();
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
-        vfs::cat(&conn, &ws, &path, lines)
+        vfs::cat(&conn, &ws, &path, lines, engine.artifacts_dir())
     });
     match fut.await {
         Ok(Ok(text)) => (
@@ -1057,7 +1057,7 @@ async fn fs_grep(State(state): State<AppState>, Query(q): Query<FsGrepQuery>) ->
     let limit = q.limit;
     let fut = tokio::task::spawn_blocking(move || {
         let conn = engine.read_conn()?;
-        vfs::grep(&conn, &ws, &pattern, &prefix, limit)
+        vfs::grep(&conn, &ws, &pattern, &prefix, limit, engine.artifacts_dir())
     });
     match fut.await {
         Ok(Ok(hits)) => (StatusCode::OK, Json(json!({ "hits": hits }))).into_response(),

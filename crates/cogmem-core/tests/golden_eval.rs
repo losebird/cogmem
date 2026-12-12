@@ -528,9 +528,9 @@ fn golden_zero_llm_mode_full_path() {
     let conn = engine.read_conn().unwrap();
     let entries = vfs::ls(&conn, "ws-golden", "/").unwrap();
     assert!(entries.iter().any(|e| e.name == "working"));
-    let today = vfs::cat(&conn, "ws-golden", "/working/today.md", None).unwrap();
+    let today = vfs::cat(&conn, "ws-golden", "/working/today.md", None, &engine.artifacts_dir().to_path_buf()).unwrap();
     assert!(today.contains("今日工作记忆"));
-    let trace = vfs::cat(&conn, "ws-golden", &format!("/traces/stream-z/{:06}.txt", obs.seq), None).unwrap();
+    let trace = vfs::cat(&conn, "ws-golden", &format!("/traces/stream-z/{:06}.txt", obs.seq), None, &engine.artifacts_dir().to_path_buf()).unwrap();
     assert!(trace.contains("hello"));
 
     drop(engine);

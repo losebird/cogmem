@@ -3,12 +3,14 @@
 //!
 //! 保护：`fs_cat` 单次最多 200 行；输出强制 HTML 转义（禁 raw HTML 防 XSS）。
 
+use std::path::Path;
+
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::error::{CogMemError, Result};
 
-use super::working_memory;
+use super::{redact, working_memory};
 
 /// `fs_cat` 单次返回行数上限（SPEC §3.1.4）。
 pub const MAX_CAT_LINES: usize = 200;
@@ -142,20 +144,46 @@ pub fn ls(conn: &Connection, workspace_id: &str, path: &str) -> Result<Vec<VfsEn
                 let rest = rest.trim_matches('/');
                 if !rest.contains('/') && !rest.is_empty() {
                     let mut stmt = conn.prepare(
-                        "SELECT seq FROM event_traces
+                        "SELECT seq, input_artifact_sha256, artifact_sha256 FROM event_traces
                          WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type != 'tombstone'
                          ORDER BY seq",
                     )?;
                     let rows = stmt
-                        .query_map(params![workspace_id, rest], |r| r.get::<_, i64>(0))?
+                        .query_map(params![workspace_id, rest], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })?
                         .filter_map(|r| r.ok())
-                        .map(|seq| VfsEntry {
-                            name: format!("{seq:06}.txt"),
-                            kind: "file",
-                            size: 0,
-                            ..Default::default()
+                        .flat_map(|(seq, in_sha, out_sha)| {
+                            let mut v = vec![VfsEntry {
+                                name: format!("{seq:06}.txt"),
+                                kind: "file",
+                                size: 0,
+                                ..Default::default()
+                            }];
+                            // C7 回读闭环：卸载侧列为可 cat 的 artifact 节点
+                            if !in_sha.is_empty() {
+                                v.push(VfsEntry {
+                                    name: format!("{seq:06}.input.artifact"),
+                                    kind: "file",
+                                    size: 0,
+                                    preview: Some("offloaded input payload".into()),
+                                });
+                            }
+                            if !out_sha.is_empty() {
+                                v.push(VfsEntry {
+                                    name: format!("{seq:06}.output.artifact"),
+                                    kind: "file",
+                                    size: 0,
+                                    preview: Some("offloaded output payload".into()),
+                                });
+                            }
+                            v
                         })
-                        .collect();
+                        .collect::<Vec<_>>();
                     return Ok(rows);
                 }
             }
@@ -184,6 +212,7 @@ pub fn cat(
     workspace_id: &str,
     path: &str,
     lines: Option<usize>,
+    artifacts_dir: &Path,
 ) -> Result<String> {
     let max_lines = lines.unwrap_or(MAX_CAT_LINES).min(MAX_CAT_LINES);
     let path = path.trim();
@@ -191,7 +220,7 @@ pub fn cat(
     let content = if path == "/working/today.md" {
         render_today(conn, workspace_id, "default")?
     } else if let Some(rest) = path.strip_prefix("/traces/") {
-        render_trace(conn, workspace_id, rest)?
+        render_trace(conn, workspace_id, rest, artifacts_dir)?
     } else if let Some(id) = path.strip_prefix("/beliefs/").map(|s| s.trim_end_matches(".md")) {
         render_belief(conn, workspace_id, id)?
     } else if let Some(id) = path.strip_prefix("/skills/").map(|s| s.trim_end_matches(".md")) {
@@ -218,10 +247,54 @@ pub fn cat(
     Ok(out)
 }
 
-fn render_trace(conn: &Connection, workspace_id: &str, rest: &str) -> Result<String> {
-    // 形式：<stream_id>/<seq>.txt 或 <stream_id>/
+fn render_trace(
+    conn: &Connection,
+    workspace_id: &str,
+    rest: &str,
+    artifacts_dir: &Path,
+) -> Result<String> {
+    // 形式：<stream_id>/<seq>.txt、<stream_id>/<seq>.{input,output}.artifact
+    // （C7 回读闭环：卸载 payload 的 VFS 读取面）或 <stream_id>/
     let (stream, seq_part) = rest.split_once('/').unwrap_or((rest, ""));
     let seq_part = seq_part.trim_end_matches(".txt");
+    let (seq_part, artifact_side) = if let Some(p) = seq_part.strip_suffix(".input.artifact") {
+        (p, Some("input"))
+    } else if let Some(p) = seq_part.strip_suffix(".output.artifact") {
+        (p, Some("output"))
+    } else {
+        (seq_part, None)
+    };
+    if let Some(side) = artifact_side {
+        let seq: i64 = seq_part
+            .parse()
+            .map_err(|_| CogMemError::Invalid(format!("bad seq: {seq_part}")))?;
+        let col = if side == "input" {
+            "input_artifact_sha256"
+        } else {
+            "artifact_sha256"
+        };
+        let sha: String = conn
+            .query_row(
+                &format!(
+                    "SELECT {col} FROM event_traces WHERE workspace_id = ?1 AND stream_id = ?2 AND seq = ?3"
+                ),
+                params![workspace_id, stream, seq],
+                |r| r.get(0),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    CogMemError::NotFound(format!("/traces/{rest}"))
+                }
+                other => other.into(),
+            })?;
+        if sha.is_empty() {
+            return Err(CogMemError::NotFound(format!(
+                "/traces/{rest}（该侧未卸载）"
+            )));
+        }
+        let bytes = redact::load_artifact(artifacts_dir, &sha)?;
+        return Ok(String::from_utf8_lossy(&bytes).to_string());
+    }
     let mut out = String::new();
     if seq_part.is_empty() {
         let mut stmt = conn.prepare(
@@ -254,7 +327,10 @@ fn render_trace(conn: &Connection, workspace_id: &str, rest: &str) -> Result<Str
                     let actual_shown = if artifact.is_empty() {
                         actual
                     } else {
-                        format!("[offloaded:sha256:{artifact}]")
+                        // 指针指向回读节点（C7 回读闭环）：marker 不再是死胡同
+                        format!(
+                            "[offloaded:sha256:{artifact} → /traces/{stream}/{seq:06}.output.artifact]"
+                        )
                     };
                     Ok(format!(
                         "event: {}\nactor: {}\ncreated_at: {}\nsurprise: {:.2}\nnovelty: {}\n\n--- input ---\n{}\n\n--- expected ---\n{}\n\n--- actual ---\n{}\n",
@@ -332,6 +408,7 @@ pub fn grep(
     pattern: &str,
     prefix: &str,
     limit: Option<usize>,
+    artifacts_dir: &Path,
 ) -> Result<Vec<VfsHit>> {
     if pattern.is_empty() {
         return Err(CogMemError::Invalid("pattern is required".into()));
@@ -355,6 +432,27 @@ pub fn grep(
             .collect();
         for s in streams {
             paths.push(format!("/traces/{s}/"));
+            // C7 回读闭环：卸载 artifact 节点纳入搜索面
+            let mut stmt = conn.prepare(
+                "SELECT seq, input_artifact_sha256, artifact_sha256 FROM event_traces
+                 WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type != 'tombstone'
+                   AND (input_artifact_sha256 != '' OR artifact_sha256 != '')
+                 ORDER BY seq",
+            )?;
+            let rows: Vec<(i64, String, String)> = stmt
+                .query_map(params![workspace_id, s], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (seq, in_sha, out_sha) in rows {
+                if !in_sha.is_empty() {
+                    paths.push(format!("/traces/{s}/{seq:06}.input.artifact"));
+                }
+                if !out_sha.is_empty() {
+                    paths.push(format!("/traces/{s}/{seq:06}.output.artifact"));
+                }
+            }
         }
     }
     if prefix.is_empty() || prefix.starts_with("/beliefs") {
@@ -372,7 +470,7 @@ pub fn grep(
     }
 
     'outer: for p in &paths {
-        let content = match cat(conn, workspace_id, p, Some(MAX_CAT_LINES)) {
+        let content = match cat(conn, workspace_id, p, Some(MAX_CAT_LINES), artifacts_dir) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -425,7 +523,7 @@ mod tests {
             },
         )
         .unwrap();
-        let out = cat(&conn, "ws", "/working/today.md", None).unwrap();
+        let out = cat(&conn, "ws", "/working/today.md", None, Path::new(".")).unwrap();
         assert!(!out.contains("<script>"));
         assert!(out.contains("&lt;script&gt;"));
     }
@@ -434,7 +532,7 @@ mod tests {
     fn cat_clamps_lines() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
-        let out = cat(&conn, "ws", "/working/today.md", Some(9999)).unwrap();
+        let out = cat(&conn, "ws", "/working/today.md", Some(9999), Path::new(".")).unwrap();
         assert!(out.contains("truncated at 200 lines") || out.lines().count() <= 201);
     }
 }

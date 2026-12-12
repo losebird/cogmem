@@ -1084,3 +1084,23 @@ Antigravity 侧协议级 + paste-ready 工件。**
   `working_memory.ai_brief_md`（99 字）而 `human_pinned_md` 零改动
   （旅程 4「人工置顶区 AI 禁改」同证）；部署 daemon 22436:61570。
 - 核心/服务端套件全绿（server 25 测试二进制）。
+
+### C7 回读闭环（2026-12-12 用户拍板：「C7 回读闭环（推荐）」）
+
+补 C7 波留尾：卸载 payload 此前「只写不可读」（VFS 只显 marker、
+load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相路径。
+
+- **VFS 回读面**：`/traces/<stream>` 列表增 `<seq>.input.artifact` /
+  `<seq>.output.artifact` 节点；cat 经 load_artifact 回读（继承 cat 面既有
+  HTML 转义与 200 行/24KB 窗口）；事件视图 marker 改为指针
+  （`→ /traces/<stream>/<seq>.output.artifact`）不再是死胡同；grep 搜索面
+  同步纳入 artifact 节点。
+- **签名收口**：vfs::cat / vfs::grep 增 `artifacts_dir` 参数（调用点
+  routes/mcp/golden 同步）；Engine::artifacts_dir() 既有访问器复用。
+- **测试**：`vfs_readback_surface_for_offloaded_payloads`（节点存在 + 转义
+  等价回读 + 事件指针 + 未卸载侧 NotFound 诚实）；core 215+24、server 25
+  测试二进制全绿。
+- **活体**：隔离 daemon fs_ls 三节点 / fs_cat 9001 字 payload / 事件指针
+  全 PASS；部署 daemon 40808:55579。
+- **口径记档**：cat 面 HTML 转义是既有 XSS 防护（cat_escapes_html 测试锁定），
+  artifact 继承显示层转义——回读同一性按转义等价验证，非缺陷。

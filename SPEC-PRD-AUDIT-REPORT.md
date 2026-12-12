@@ -814,3 +814,38 @@ SPEC 429 混合检索口径审查发现潜在泄漏：`vector_recall` 的 lifecy
   转正到下次重建之间存在向量盲区（真实库现 0 draft；运维注：embed/rebuild
   重跑可补）。
 - 测试基线：core 211 lib + 24 集成全绿。
+
+## supersede 治理端点 + ArcTable 张力收口 + bulk 路径缺口发现（2026-12-12 用户拍板）
+
+治理工具箱补齐：mute = 可逆隐藏（无链），supersede = 带链留痕的状态迁移。
+supersede 机制经上波向量过滤修复已端到端 SPEC 合规，本波补上直接入口。
+
+- **机制**：`POST /v1/memories/{id}/supersede` body `{superseded_by}`（admin，
+  `/v1/memories/` 前缀规则自动覆盖 + auth 断言）。core
+  `retrieval::supersede_semantic`：校验（旧必须 active、新必须存在且
+  active/draft、自取代拒绝）→ 委托 `evolves::supersede`（状态迁移 +
+  superseded_by 指针 + evolves/replaces 边 + RYOW SemanticRemove）；Writer
+  Actor `MemorySupersede` 命令（单写者铁律）。
+- **测试**：core +2（链留痕 + rebuild 口径 / 校验矩阵）、server +1 端点测试
+  （403/400/200/RYOW/409）+ auth 断言；core 213 lib + 24 集成、server 全套全绿。
+- **部署**：daemon 39064:63629 → **27016:63492**。真实库无害探针：不存在 id
+  404、无 token 401（零状态变化）。
+- **隔离活体**（run-superapi-verify.sh，零 LLM observe 路径）：取代 200 报告
+  ✓、RYOW 旧退出/新在册 ✓、409/400/404 ✓、隔离库直查 superseded + 指针 +
+  evolves/replaces 边 ×1 ✓。脚本自查两次翻车均为已记录坑（中文 body argv
+  内联 GBK 转码 → 改 @文件；/tmp home 原生 python 不可见 → 改仓库路径）。
+- **ArcTable ⚑ 张力收口**：用户确认「仅离线签名授权」决策仍有效（#27 与
+  #35 RSA 私钥丢失不矛盾——离线签名可用新密钥对实现）。两条记忆保留，
+  拖三轮的张力项关闭。
+- **#31 控制台删除发现 + bulk 路径两个投影卫生缺口（如实记录，未修）**：
+  台账实证 06:23:20Z `bulkmem:...` op=delete 删除了分诊 #31（「CogMem 美食
+  平台构想」⚑ 命名冲突项）——**用户经桌面控制台手动删除，非系统异常**。
+  核查引出：① bulk commit 走 `WriteCmd::Closure`（闭包只拿 conn，结构上推
+  不了投影事件）→ 批删/归档后 FTS 行残留，删除的记忆到下次投影重建前仍可
+  被 BM25 检索（#31 残留行恰被 06:43 重启重建清掉——巧合而非设计）；
+  ② 批删不清理 cognitive_edges → #31 留 3 条悬空边死行（overview/search/
+  anchored_units 均按活跃节点集过滤，无功能泄漏，但表内死行存在）。
+  **建议独立修复波**：bulk commit 升格一等 WriteCmd（带 outbox）+ 悬空边
+  清理策略（删 vs 留审计，需拍板）。
+- 证据：`.verify-evidence/2026-12-12-supersede-endpoint.md`、
+  `run-superapi-verify.sh`（gitignore 内）。

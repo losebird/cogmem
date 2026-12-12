@@ -849,3 +849,33 @@ supersede 机制经上波向量过滤修复已端到端 SPEC 合规，本波补�
   清理策略（删 vs 留审计，需拍板）。
 - 证据：`.verify-evidence/2026-12-12-supersede-endpoint.md`、
   `run-superapi-verify.sh`（gitignore 内）。
+
+## bulk 路径投影完整性修复（bulk RYOW）+ 悬空边量化（2026-12-12 用户拍板）
+
+收口 #31 控制台删除调查看出的缺口①：bulk commit 走 `WriteCmd::Closure`，
+闭包结构上推不了投影事件 → 批删/归档后 FTS 行残留（BM25 可见性 = FTS 行
+存在），被删记忆到下次投影重建前仍可检索——#31 的残留行恰被当日重启重建
+清掉，巧合而非设计。
+
+- **机制**：core 新增一等命令 `WriteCmd::ClosureWithEvents` +
+  `write_json_with_events`（闭包收 (连接, outbox)，Actor 同命令 drain——
+  复用一等命令 RYOW 管线）；memories.rs bulk commit 切换，`commit()` 落库后
+  按目标态推事件：removed/archived → SemanticRemove（即刻退出检索），
+  active → SemanticUpsert（复活重索引；draft→active 幂等重投）；校验循环
+  扩取原文供 Upsert。write_json 既有使用方（auth/chat/distill 等）不受扰。
+- **测试**：server +1 `memories_bulk_commit_ryow_projection`（三轮：
+  delete→退出 / archive→退出 / move-active→复活恢复；observe 门控种子带
+  FTS 行）；core 213+24、server 全套全绿，既有 bulk 测试无回归。
+- **部署**：daemon 27016:63492 → **36920:51833**。真实库探针：空 expected
+  → 400（校验先于台账，零状态变化）。
+- **隔离活体**（run-bulkry-verify.sh，坑位防护全带上）：delete→即刻退出 ✓、
+  archive→退出 ✓、复活→恢复 ✓、隔离库 FTS 直查（removed 0 行 / active
+  1 行）✓。
+- **缺口②量化（策略未动，待拍板）**：真实库 cognitive_edges 847 行，真死行
+  **5**（from=removed：associate×2 + evolves×1 + mentions×2，含 #31 的 3
+  条）；表面孤儿均合法（lineage×21 from event_traces、ontology_anchor×31
+  实体→实体关系边）。无功能泄漏（检索面全按活跃集过滤），纯卫生问题；且
+  **所有删除路径**（redact/digest/machine_scan/bulk）都不清边——清理策略
+  （删 vs 留审计 vs 复活代价）是跨路径决策，留用户拍板。
+- 证据：`.verify-evidence/2026-12-12-bulk-ryow-fix.md`、
+  `run-bulkry-verify.sh`（gitignore 内）。

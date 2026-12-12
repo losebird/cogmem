@@ -593,3 +593,44 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   （llm wiki 对话 → LLM 实体），图谱中可见可审；与文档锚定匹配同基线，非缺陷。
   search 命中中 via_entity 仅兜底补召回（锚定单元多已词面命中，扩展去重跳过），
   与 entity_search 测试的零词面场景互补。
+
+---
+
+## 竞品实证：Nowledge Mem 会话提取 vs CogMem（2026-12-12 只读对比，零代码改动）
+
+**背景**：用户问「CogMem 会话提取是否和 Nowledge Mem 一样、是否也提取一堆垃圾」。
+实测对比（Nowledge 真机数据只读访问；按用户约束 SPEC/PRD 定下的功能零改动——
+纯观察记录）。快照存 `.verify-evidence/nwldg-copy/all-memories.json`（gitignore 内）。
+
+- **Nowledge Mem 现状（0.10.130→0.10.136 升级中实测，数据无损）**：10 会话
+  （1721 消息，content.db SQLite 可读）→ 36 条记忆；全 active、**36/36 带
+  source_thread 溯源**、六类分型（fact 9/context 8/learning 8/decision 5/
+  procedure 4/event 2）、平均 387 字蒸馏段落 + LLM 摘要标题；metadata 带
+  source_grounding/claim_status/memory_policy/源线程标题与时间窗——**记忆体内
+  含认识论标注**（实例：「该结论由助手报告，无用户裁定或采纳，属技术观察而非
+  用户确立的长期规则」）。访问面：本地 nmem-server :14242 `/memories`
+  （offset/limit 分页、本机无鉴权）；主库 nowledge_graph_v2.db 为 **HawDB 原生
+  格式非 SQLite**（sqlite3 直读报 file is not a database，esentutl 复制亦不可读）。
+- **同源对照（最锋利证据）**：同一条报销审批对话——Nowledge 提取为
+  [procedure]「报销审批规则：超过 5000 元需总监审批」+ 归属标注（用户本人提出）；
+  CogMem thread 记忆为消息级原始片段（规则与用户元问题混杂：「……必须要这样才会
+  生成记忆吗？记忆不应该是自动生成的吗？」）。单条质量 Nowledge 明显更高。
+- **Nowledge 的垃圾形态（36 条中约 25%）——「提多了」**：琐碎事件（git 首次提交、
+  安装包 247MB）、重复提取（同一 workspace 骨架事实从两会话各提一次，提取时
+  不去重）、过期事实（「CogMem 尚无代码」已成假话、记忆不自我过期）、会话态
+  噪音（「本会话未加载 MCP」）；靠 cleanup 管线兜底（API 面有 memory-cleanup
+  archive/compaction/keep/provenance 触发器）。成本：10 会话 286+ 次 LLM 调用、
+  1 小时+（02-07 实测记录）。
+- **CogMem 现状（复盘真实库）**：33 条 learning——21 条机器形态（原始工具 stdout，
+  词面门控误判「报错事件」学入）**全部 removed**（machine_scan 清理面兜底实证，
+  库内留有清理运行证据）；11 条活跃 thread 记忆为消息级捕获：高价值 ~3（产品核心
+  出发点/任意 harness 适配/codex 换皮指令）、填充 ~4（「或者你看看这个项目呢」类
+  纯对话应答）。垃圾形态是「没提炼」——填充物直接进库，无蒸馏层。
+- **结构对比**：提取方式（LLM 蒸馏 vs 门控优先+消息级捕获）；成本（286+ 调用/
+  小时级 vs 零 LLM 瞬时确定性）；单条质量（高 vs 原始）；垃圾形态（提多了事后
+  清理 vs 没提炼+机器形态漏进）；门控对琐碎事件的过滤（Nowledge 无——git 提交
+  也提取；CogMem 有——routine → skip_known 零新增）。
+- **观察（不动 SPEC/PRD 功能，仅记录）**：Nowledge 的语义级认识论标注（谁说的/
+  采纳没有/能否断言）是 CogMem 当前没有的层——CogMem 溯源是结构化的
+  （lineage 边/trust_tier/metadata_json），非语义标注。thread 提取若要对齐
+  Nowledge 单条质量需蒸馏层，属功能边界议题，留待用户拍板，本记录不实施。

@@ -1104,3 +1104,31 @@ load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相�
   全 PASS；部署 daemon 40808:55579。
 - **口径记档**：cat 面 HTML 转义是既有 XSS 防护（cat_escapes_html 测试锁定），
   artifact 继承显示层转义——回读同一性按转义等价验证，非缺陷。
+
+### C4 skill_match 向量语义分（2026-12-12 用户拍板：「C4 skill_match 向量语义分（推荐）」）
+
+严门槛语义分从 bigram Dice 代理（arbiter 自注 Phase 3 换）升级向量余弦，
+双档确定性规则 + 实测校准阈值。
+
+- **双档评分**：查询向量在位且**全部**候选技能带触发向量 → 纯向量路径
+  （余弦 vs `SKILL_SEMANTIC_THRESHOLD_VECTOR=0.76`）；否则纯 Dice 路径
+  （0.88 原口径）。任一候选缺向量即整体降 Dice——两尺度不混排。
+- **阈值校准（关键设计点）**：SPEC §3.3.3 的 0.88 是 Dice 尺度标定值；
+  `scripts/skill-threshold-calib.py` 以真实 Ollama embeddinggemma-2:740m
+  16 标注对实测：正例 0.809-0.960 / 负例 0.623-0.708，分离中点 0.758 →
+  取 0.76。余弦尺度上 0.88 会误杀约 25% 正例（明显改写对）——尺度变更
+  重导阈值，偏差记档于此（门槛机制本身保留，双尺度双阈值）。
+- **触发向量幂等回填**：`ensure_skill_trigger_embeddings`（只 embed 空列；
+  fail-soft 无服务 → 0 不报错，铁律 8；写失败 tracing warn——本波即靠
+  warn 思路复查抓住一处 `?3` 占位符静默失败并修复）。
+- **顺带修既有小缺陷**：argmax 语义——全零分取首候选，门槛 reason 不再
+  被「无候选技能」吞掉（Dice 路径既有行为，向量档正交查询暴露）。
+- **接线**：routes `/v1/cognition/skill-match` 与 MCP skill_match 增查询
+  向量 + 回填编排；旧 `skill_match(conn, req)` 签名不变委托新入口
+  （golden 6 调用点零改动）。
+- **测试**：core `skill_match_vector_path_two_tier_scoring`（双档门 +
+  cosine 性质）；server `skill_match_vector_path_end_to_end`（mock
+  embeddings：ready_to_hand + 回填落库 / 正交 0.76 reason / 无凭据 0.88
+  Dice 降档）；core 216+24+3、server 26 二进制全绿。
+- **活体**：部署 38468:61469；端点 200 形状正确（真库 0 技能——向量路径
+  由集成测试背书；不为演示往真库写测试技能，回填落库由测试断言）。

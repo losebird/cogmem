@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cogmem": {
+      "command": "E:/memory/target/release/cogmem.exe",
+      "args": ["--mcp"]
+    }
+  }
+}

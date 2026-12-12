@@ -52,3 +52,14 @@ hook 静默跳过（fail-open），绝不阻塞会话。
   `caller_id` 用 `claude-code`。
 - 高风险动作先 `precheck_action`；返回 `breakdown` 时把 `impasse_id`
   呈现给用户，裁决走 admin 面（`/v1/cognition/interventions/:id/resolve`）。
+## 活体验证记录（2026-12-12）
+
+- 本会话挂载形态：`~/.claude.json` mcpServers.cogmem = stdio
+  `E:/memory/target/release/cogmem.exe --mcp`；守护进程两次重启后 MCP 工具
+  持续可用（发现经 runtime.json，重启透明）。
+- 工具面活体 11 项 == SPEC §4.2 清单（含 context_pack）。
+- observe_hook E2E（`scripts/host-adapters-e2e.py`）：UserPromptSubmit →
+  event_type=turn、PostToolUse → tool_result 落档（caller_id=claude-code）；
+  fail-open 两路（home 缺失/空载荷）exit 0 不阻塞宿主。
+- 跨宿主共享（PRD 旅程 5）：两个独立 MCP 客户端对同一隔离真相源，
+  A `memory_propose` → B `memory_search` 即刻命中（RYOW）。

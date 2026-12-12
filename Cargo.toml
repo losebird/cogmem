@@ -13,7 +13,12 @@ tokio-util = "0.7"
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 rmcp = { version = "3.12", features = ["server", "transport-io", "transport-streamable-http-server"] }
-hawdb = "0.44"
+# 体积瘦身（2026-12-13，Linux 50MiB 门禁越线 1.29MiB）：cogmem 只用基础
+# Cypher 查询（Database::query/query_with_params/checkpoint + Value），
+# default 的 full-text-search（自带 SQLite FTS5 投影，不用）、graph-analytics、
+# vector-search、background-maintenance（config 显式关闭 + 自驱 checkpoint
+# 线程）全部裁掉；tokio-runtime 视编译结果保留。
+hawdb = { version = "0.44", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] } # bundled 编译已含 -DSQLITE_ENABLE_FTS5（libsqlite3-sys build.rs:129）
 # sqlx = { version = "0.8", features = ["runtime-tokio", "postgres"] } # server-pg feature 按需启用
 rig-core = "0.47"

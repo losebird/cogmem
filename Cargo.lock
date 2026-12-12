@@ -2585,14 +2585,12 @@ dependencies = [
  "hawdb-relational",
  "hawdb-resource-profile",
  "hawdb-route-ownership",
- "hawdb-runtime-tokio",
  "hawdb-scheduler",
  "hawdb-search",
  "hawdb-sql",
  "hawdb-storage",
  "hawdb-system-sql",
  "hawdb-telemetry",
- "hawdb-vector-projection",
  "serde",
  "serde_json",
  "unicode-width",
@@ -2928,19 +2926,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hawdb-runtime-tokio"
-version = "0.44.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f471ffe0b642e8f5924fb64814fa9f535e893a5ceb9c29f8d93990576860f667"
-dependencies = [
- "hawdb-core",
- "hawdb-qos",
- "hawdb-scheduler",
- "hawdb-storage",
- "tokio",
-]
-
-[[package]]
 name = "hawdb-scheduler"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2964,7 +2949,6 @@ dependencies = [
  "hawdb-storage",
  "hawdb-telemetry",
  "hawdb-vector-planning",
- "hawdb-vector-projection",
  "jieba-rs",
  "regex",
  "regex-automata",
@@ -3007,7 +2991,6 @@ dependencies = [
  "hawdb-qos",
  "hawdb-telemetry",
  "libc",
- "memmap2",
  "rayon",
  "roaring",
  "serde",
@@ -3052,21 +3035,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56002bc9f970bcab74530f43b7092a2bb459ab955ac259bc4fdc39da2f760602"
 dependencies = [
  "hawdb-cascades",
-]
-
-[[package]]
-name = "hawdb-vector-projection"
-version = "0.44.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5aaa371ec360b98bd9855583d7fe6f428b6aad9a9923fa6211d967b4245bc14d"
-dependencies = [
- "crc32fast",
- "hawdb-core",
- "hawdb-integrity",
- "hawdb-storage",
- "memmap2",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4110,15 +4078,6 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
-
-[[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "memoffset"

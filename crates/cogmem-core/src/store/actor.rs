@@ -208,6 +208,16 @@ enum WriteCmd {
         f: Box<dyn FnOnce(&mut Connection) -> Result<serde_json::Value> + Send>,
         resp: Sender<Result<serde_json::Value>>,
     },
+    /// 通用串行写（带 outbox）：闭包可推 ProjectionEvent，执行后 Actor 统一
+    /// drain（RYOW）——供改变记忆生命周期的治理路径（bulk 归档/删除/移回）；
+    /// 不涉投影的纯写用 [`WriterHandle::write_json`]。
+    ClosureWithEvents {
+        f: Box<
+            dyn FnOnce(&mut Connection, &mut Vec<ProjectionEvent>) -> Result<serde_json::Value>
+                + Send,
+        >,
+        resp: Sender<Result<serde_json::Value>>,
+    },
     Shutdown,
 }
 
@@ -418,6 +428,20 @@ impl ActorHandle {
         F: FnOnce(&mut Connection) -> Result<serde_json::Value> + Send + 'static,
     {
         self.call(|resp| WriteCmd::Closure {
+            f: Box::new(f),
+            resp,
+        })
+    }
+
+    /// 通用串行写（带投影事件）：闭包收 (连接, outbox)，推入的
+    /// `ProjectionEvent` 由 Actor 执行后 drain（RYOW：检索即刻生效）。
+    pub fn write_json_with_events<F>(&self, f: F) -> Result<serde_json::Value>
+    where
+        F: FnOnce(&mut Connection, &mut Vec<ProjectionEvent>) -> Result<serde_json::Value>
+            + Send
+            + 'static,
+    {
+        self.call(|resp| WriteCmd::ClosureWithEvents {
             f: Box::new(f),
             resp,
         })
@@ -718,6 +742,11 @@ fn actor_loop(
             }
             WriteCmd::Closure { f, resp } => {
                 let _ = resp.send(f(&mut conn));
+            }
+            WriteCmd::ClosureWithEvents { f, resp } => {
+                let r = f(&mut conn, &mut outbox);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
             }
             WriteCmd::Shutdown => break,
         }

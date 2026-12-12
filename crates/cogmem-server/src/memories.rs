@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use cogmem_core::error::{CogMemError, Result};
+use cogmem_core::store::projection::ProjectionEvent;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -327,6 +328,9 @@ struct BulkCommitBody {
 /// `POST /v1/memories/bulk/commit` — 批量提交（admin）。
 /// 幂等：同 (workspace, idempotency_key) 重放返回既有结果（replayed=true）；
 /// revision 陈旧或行缺失 → 409，前端刷新后重试。
+/// RYOW：生命周期迁移推投影事件（removed/archived → SemanticRemove 即刻退出
+/// 检索；active 复活 → SemanticUpsert 重索引），经 `write_json_with_events`
+/// 在同一写者命令内 drain。
 async fn bulk_commit(State(state): State<AppState>, Json(body): Json<BulkCommitBody>) -> Response {
     let engine = state.engine.clone();
     let ws = body
@@ -334,7 +338,9 @@ async fn bulk_commit(State(state): State<AppState>, Json(body): Json<BulkCommitB
         .clone()
         .unwrap_or_else(|| state.default_workspace());
     let fut = tokio::task::spawn_blocking(move || {
-        engine.writer().write_json(move |conn| commit(conn, &ws, &body))
+        engine
+            .writer()
+            .write_json_with_events(move |conn, outbox| commit(conn, &ws, &body, outbox))
     });
     match fut.await {
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
@@ -343,7 +349,12 @@ async fn bulk_commit(State(state): State<AppState>, Json(body): Json<BulkCommitB
     }
 }
 
-fn commit(conn: &mut Connection, ws: &str, body: &BulkCommitBody) -> Result<Value> {
+fn commit(
+    conn: &mut Connection,
+    ws: &str,
+    body: &BulkCommitBody,
+    outbox: &mut Vec<ProjectionEvent>,
+) -> Result<Value> {
     validate_op(&body.op, body.target_state.as_deref())?;
     if body.idempotency_key.trim().is_empty() {
         return Err(CogMemError::Invalid("idempotency_key is required".into()));
@@ -372,16 +383,23 @@ fn commit(conn: &mut Connection, ws: &str, body: &BulkCommitBody) -> Result<Valu
     // 乐观并发：全部行先校验（missing / revision 不匹配 → 409），再一次性落库
     let mut stale = Vec::new();
     let mut ids = Vec::with_capacity(body.expected.len());
+    // (id, gist, delta, labels_json)：落库后推投影事件用（SemanticUpsert 需原文；
+    // commit 只改 lifecycle_state/updated_at，原文即事件所需）
+    let mut rows = Vec::with_capacity(body.expected.len());
     for e in &body.expected {
-        let cur: Option<String> = conn
+        let cur: Option<(String, String, String, String)> = conn
             .query_row(
-                "SELECT updated_at FROM semantic_units WHERE id = ?1 AND workspace_id = ?2",
+                "SELECT updated_at, gist, delta, labels_json
+                   FROM semantic_units WHERE id = ?1 AND workspace_id = ?2",
                 params![e.id, ws],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
         match cur {
-            Some(rev) if rev == e.revision => ids.push(e.id.clone()),
+            Some((rev, gist, delta, labels)) if rev == e.revision => {
+                ids.push(e.id.clone());
+                rows.push((e.id.clone(), gist, delta, labels));
+            }
             _ => stale.push(e.id.clone()),
         }
     }
@@ -420,6 +438,26 @@ fn commit(conn: &mut Connection, ws: &str, body: &BulkCommitBody) -> Result<Valu
         );
         tx.execute(&sql, rusqlite::params_from_iter(pv.iter()))?;
         tx.commit()?;
+    }
+
+    // 投影事件（RYOW）：removed/archived 即刻退出检索（SemanticRemove）；
+    // active 重索引（SemanticUpsert——archived/removed 复活依赖，draft→active
+    // 幂等重投）。drain 由 Writer Actor 命令（ClosureWithEvents）负责。
+    for (id, gist, delta, labels) in &rows {
+        if new_state == "removed" || new_state == "archived" {
+            outbox.push(ProjectionEvent::SemanticRemove {
+                workspace_id: ws.to_string(),
+                id: id.clone(),
+            });
+        } else {
+            outbox.push(ProjectionEvent::SemanticUpsert {
+                workspace_id: ws.to_string(),
+                id: id.clone(),
+                gist: gist.clone(),
+                delta: delta.clone(),
+                labels_json: labels.clone(),
+            });
+        }
     }
 
     let report = json!({

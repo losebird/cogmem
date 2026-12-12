@@ -1792,6 +1792,186 @@ async fn memories_list_bulk_flow_and_conflict() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// bulk 生命周期 RYOW：delete/archive 即刻退出检索、move→active 复活即刻恢复
+/// （bulk commit 经 ClosureWithEvents 推投影事件同命令 drain——泄漏修复：
+/// 此前 Closure 推不了事件，批删后 FTS 行残留，被删记忆仍可被 BM25 检索）。
+#[tokio::test]
+async fn memories_bulk_commit_ryow_projection() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token();
+    let ro = env.state.tokens.read_only_token();
+    let app = router(env.state.clone());
+
+    // 种子：两条带 FTS 行的 active 记忆（observe 确定性门控；主题远离）
+    let r1 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-bulkry", "stream_id": "s1", "caller_id": "t",
+                "event_type": "human_edit", "actual_outcome": "客户偏好 PDF 报表格式",
+                "surprise_score": 0.9
+            })),
+        ))
+        .await
+        .unwrap();
+    let id_a = body_json(r1).await["gate"]["semantic_unit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r2 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-bulkry", "stream_id": "s1", "caller_id": "t",
+                "event_type": "human_edit", "actual_outcome": "仓库温湿度每日记录两次",
+                "surprise_score": 0.9
+            })),
+        ))
+        .await
+        .unwrap();
+    let id_b = body_json(r2).await["gate"]["semantic_unit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id_a, id_b);
+
+    // 检索基线：双在册
+    let hits = |q: String| {
+        let app = app.clone();
+        let ro = ro.clone();
+        async move {
+            let r = app
+                .oneshot(req("GET", &format!("/v1/search?q={q}&workspace_id=ws-bulkry"), Some(&ro), None, None))
+                .await
+                .unwrap();
+            body_json(r).await.to_string()
+        }
+    };
+    assert!(hits("PDF".into()).await.contains(&id_a));
+    assert!(hits("温湿度".into()).await.contains(&id_b));
+
+    // 轮次 1：delete id_a → RYOW 即刻退出检索
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/preview",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-bulkry", "op": "delete", "ids": [id_a]})),
+        ))
+        .await
+        .unwrap();
+    let pv = body_json(r).await;
+    let rev_a = pv["items"][0]["revision"].as_str().unwrap().to_string();
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/commit",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-bulkry", "op": "delete", "idempotency_key": "k-ry-1",
+                "expected": [{"id": id_a, "revision": rev_a}]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await["ok"], 1);
+    assert!(
+        !hits("PDF".into()).await.contains(&id_a),
+        "批删后 RYOW 即刻退出检索"
+    );
+
+    // 轮次 2：move id_b → archived → 同样退出检索
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/preview",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-bulkry", "op": "move", "target_state": "archived",
+                "ids": [id_b]
+            })),
+        ))
+        .await
+        .unwrap();
+    let pv = body_json(r).await;
+    let rev_b = pv["items"][0]["revision"].as_str().unwrap().to_string();
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/commit",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-bulkry", "op": "move", "target_state": "archived",
+                "idempotency_key": "k-ry-2",
+                "expected": [{"id": id_b, "revision": rev_b}]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(
+        !hits("温湿度".into()).await.contains(&id_b),
+        "归档后 RYOW 即刻退出检索"
+    );
+
+    // 轮次 3：move id_b → active（复活）→ SemanticUpsert 重索引，恢复可检索
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/preview",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-bulkry", "op": "move", "target_state": "active",
+                "ids": [id_b]
+            })),
+        ))
+        .await
+        .unwrap();
+    let pv = body_json(r).await;
+    let rev_b2 = pv["items"][0]["revision"].as_str().unwrap().to_string();
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/bulk/commit",
+            Some(&admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-bulkry", "op": "move", "target_state": "active",
+                "idempotency_key": "k-ry-3",
+                "expected": [{"id": id_b, "revision": rev_b2}]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(
+        hits("温湿度".into()).await.contains(&id_b),
+        "复活后 SemanticUpsert 恢复检索"
+    );
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 /// 性能门禁：10k 行种子下列表 p95 < 100ms（PARITY-PLAN P2 验收）。
 #[tokio::test]
 async fn memories_list_p95_below_100ms_at_10k_rows() {

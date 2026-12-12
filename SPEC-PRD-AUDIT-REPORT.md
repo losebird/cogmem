@@ -640,3 +640,29 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   但自带垃圾：CRM/ERP/OA 事实近重复 ×3、混入 2 条其他 agent 会话的系统提示词
   片段——三选一分诊闸门正是为此设。前文「原始片段」是活跃记忆层（消息级捕获），
   非蒸馏层产物。**下一步 = 分诊消费 32 条 pending（既有功能，零改动）**。
+
+## 蒸馏候选分诊执行（32 pending → 19 accept/13 reject + RYOW 核验，2026-12-12 用户拍板）
+
+收口「竞品实证」勘误所记「32 pending 待分诊」。零代码改动（分诊/decide/检索
+均为既有 SPEC/PARITY P4 功能）。
+
+- **审阅与执行**：审阅单逐条 32 项（`.verify-evidence/triage-review-sheet.md`：
+  19 accept / 13 reject 及理由），用户「按建议执行」拍板。REST
+  `POST /v1/distill/candidates/{id}/decide` ×32（逐条新鲜 revision + 幂等键
+  `triage-20261212-NN`）→ ok=32 fail=0；候选终态 **accepted 56 / rejected 13 /
+  pending 0**。
+- **计数核验**：thread-origin 活跃记忆 35 → **54**（+19：preference +13 /
+  fact +3 / learning +3），与审阅单 accept 清单一致。
+- **RYOW 核验（accept 即可检索）**：新记忆 `su_01M9MAEDYRH0JA1R9SAPT7ZF50`
+  （「倾向让 Agent 通过 OSSIE 实时直接操作业务系统数据，而非自建数据池同步」）
+  在 `/v1/search` 以查询「OSSIE 实时直接操作」与独特 bigram「时同」均排
+  **#1**（BM25 -40.08，RRF 融合居首）；`q=OSSIE` 排 #5（BM25 ∪ 向量 36 条）。
+  search_fts 投影行同刻确认在库（bigram 预分词 content + raw 原文）。
+- **核验链坑（重要运维教训，已入环境记忆）**：核验中段曾现「0 命中/缺席」
+  假障——根因是 Git Bash 向原生 curl.exe 传非 ASCII argv 经系统代码页 936
+  (GBK) 转码，服务端按 UTF-8 解 GBK 字节 → 乱码 → BM25 恒空、检索退化为纯
+  向量通道（恒 36 条，貌似「检索不工作」）；ASCII 查询（OSSIE）始终正常。
+  修正姿势：预百分号编码 URL 或 `q@file`（Windows 形态路径）。MCP
+  memory_search 走 stdio JSON-RPC 不受影响。**非服务端缺陷**。
+- 证据：`.verify-evidence/2026-12-12-triage-execution.md`（gitignore 内）；
+  分诊数据快照 `triage-data.json`。

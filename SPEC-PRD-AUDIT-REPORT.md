@@ -1158,3 +1158,72 @@ load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相�
   字面量/仓库路径）。两坑均已有记忆条目，属脚本撰写疏忽非新坑。
 - 验证：core 218+24+3、server 26 二进制全绿；i18n 763 键对称；tsc 0；
   vite 新 bundle；部署 20556:64094 活体全过。
+
+### 规模化观察复核（2026-12-12 用户指示：「用实测数据复核规模化观察」）
+
+四个在册规模化项 + 一条误归因旧档的实测复核。`scripts/scale-probe.py`：
+双隔离 home（复制真库；基线 294 单元/75 实体，扩量 10k 单元/300 实体/
+20k 边离线注入），顺序隔离 daemon 计时；首写单独成行（吸收启动投影
+守卫），守卫后 25s 冷却再进稳态表（每项热态 max 2 次）。
+
+**实测表（ms，warm）**：
+
+| 端点 | base(294) | scale(10k) | x |
+|---|---|---|---|
+| first-write（启动守卫） | 1849.5 | 149983.6 | 81.1 |
+| backfill-rerun | 15.7 | 45.8 | 2.9 |
+| anchor | 17.6 | 1660.8 | 94.4 |
+| merge-scan | 9.3 | 759.2 | 82.0 |
+| overview | 31.7 | 676.1 | 21.3 |
+| list-50 | 28.1 | 37.8 | 1.3 |
+| search | 15.5 | 26.4 | 1.7 |
+
+**归因修正（本波关键发现）**：此前记档的「backfill 10k 单元 ≈160s」
+系误归因——大头不是 backfill 本体，而是写者 Actor 进入命令循环前的
+**启动投影守卫**。证据链：① core 级直调同文件库：扫描 14ms + 7765 行
+单事务写 176ms + commit 9ms ≈ 200ms；② daemon 内插桩：闭包内合计
+258ms vs HTTP 往返 153.6s；③ t=0 判别：读端点 13/31ms 正常、首写
+155s（读路径不经 Actor）；④ CPU 采样 ~1%（I/O 等待非计算）；⑤ python
+对照：7765 UPDATE 单事务 0.1s。守卫两成分：HawDB 全新库全量同步
+（逐行 Cypher ≈5ms/写，30k 节点/边 ≈145s）+ FTS 全量重投——且
+`FtsProjection::new()` 版本恒 0，**每次 daemon 启动都无谓全量重建**
+（release 10k 秒级、debug 23.9s）。
+
+**本波修复**：
+- **FTS 版本持久化**：`PRAGMA user_version` 作版本锚——
+  `rebuild_from_truth` 重建后置位、`ensure_search_table` v1 降级重建
+  路径复位归零（保证守卫照常重投）、`FtsProjection::open` 启动读取。
+  已最新库跳过全量重投；导出/导入库（user_version=0）照常重建（派生
+  数据本就不入导出清单，语义自洽）。测试
+  `fts_version_persists_across_restart` /
+  `ensure_search_table_v1_reset_version_anchor`。
+- **backfill 单事务**（保留，注释归因已修正）：扫描/推导在事务外，
+  7765 行写入收进单事务（免 autocommit 风暴 + 全有或全无原子）。
+- **anchor 增量跳过**（保留）：`NOT IN mentions` 边，重跑只扫未锚定。
+
+**逐项复核结论**：
+- backfill 节流（v2 欠账 #4）：**实测清零**——稳态重跑 45.8ms@10k、
+  全量写 ≈260ms，无需节流。
+- match_entities 索引化（#5）：anchor 首跑 1.66s@10k（全扫 + 300 实体
+  名匹配），重跑增量跳过降至基线水平。触发器不变：实体千级时索引化。
+- overview LIMIT（#6）：676ms@20.8k 边（21x）。触发器：边 > ~50k 时
+  批量/索引化。
+- merge-scan 批量：759ms@300 实体，O(n²)——触发器：实体 > ~1k 时批量
+  （外推 1k ≈ 8s、10k ≈ 13min）。
+- list/search 1.3-1.7x 平坦：KPI-02（分页 + FTS 规模化）成立。
+
+**新观察记档**：
+- 睡眠巩固 @10k ≈ 11s/周期（Actor 串行命令；排队最多延迟管理写 ~11s
+  ——门控让路前台是设计行为，数字记档备容量规划）。
+- HawDB 全量同步 ≈5ms/写（逐行 Cypher）：全新投影 + 10k 单元 ≈145s。
+  修复方向：hawdb 0.44 若支持批量 Cypher（UNWIND/参数）则改批量，或
+  守卫异步化 + 幂等 upsert 收敛。触发器：大库版本迁移 / 首次大库安装。
+  真库 hawdb 版本一致 → 常规启动不同步（此代价仅全新/过期投影）。
+- 探针方法学教训：「启动后首写」≠ 稳态——守卫与睡眠巩固都会伪装成
+  端点耗时；计时必须分离 warmup + 冷却（探针已内置）。
+- 验证：workspace 34 测试二进制 409 通过 / 0 失败（core lib 220 含
+  两个新投影测试）；探针 #5 表见上。
+- **部署活体**：41556:60604（重启载新二进制）；health 4ms ok +
+  embedding configured；backfill 稳态 3/22ms@294；真库 user_version=2
+  落位（一次性 FTS 重锚由启动守卫吸收，未及首写）；search 暖态
+  31-49ms（冷启 3.1s 为 Ollama 模型载入，与规模化无关）。

@@ -616,6 +616,128 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].ref_id, "su_1");
     }
+
+    /// 检索口径一致性网（SPEC 429：过滤 muted/superseded）：五种生命周期
+    /// 状态各一条记忆，embedding/mentions 边全量种入（状态迁移不删这两类
+    /// 行——向量/实体扩展泄漏场景），FTS 按投影语义（upsert 后对
+    /// superseded/muted/removed 推 SemanticRemove）。一面测试钉死四个召回
+    /// 面 + find_similar 的可见性集，防口径漂移（superseded 向量泄漏即此
+    /// 类问题的实例）。
+    #[test]
+    fn recall_surfaces_share_lifecycle_criteria() {
+        use crate::store::projection::{FtsProjection, ProjectionEngine as _, ProjectionEvent};
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_EMBED).unwrap();
+        ensure_search_table(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO canonical_entities
+               (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_x', 'ws', '组织', '测试实体', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        let states = [
+            ("su_act", "active", 0i64),   // 可见
+            ("su_drf", "draft", 0),       // 可见（设计：待审入档同权索引，宿主带徽标提示）
+            ("su_sup", "superseded", 0),  // 排除
+            ("su_mut", "active", 1),      // 排除
+            ("su_rem", "removed", 0),     // 排除
+        ];
+        let mut outbox = Vec::new();
+        for (id, lc, muted) in &states {
+            conn.execute(
+                "INSERT INTO semantic_units
+                   (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state, muted,
+                    created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'ws', 'fact', '口径一致测试', 'x', 't', ?2, ?3, 't', 't', 't')",
+                params![id, lc, muted],
+            )
+            .unwrap();
+            // 嵌入全量种入：supersede/mute 不删 embedding 行（泄漏场景本体）
+            crate::embed::embedder::upsert_embedding(&conn, id, "ws", "m1", &[1.0, 0.0], "t").unwrap();
+            // mentions 边全量种入：边不随状态迁移删除（扩展面泄漏场景本体）
+            conn.execute(
+                "INSERT INTO cognitive_edges
+                   (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, reason, created_at)
+                 VALUES (?1, 'ws', ?2, 'ent_x', 'ontology_anchor', 'mentions', 0.8, 't', 't')",
+                params![format!("ce_{id}"), id],
+            )
+            .unwrap();
+            // FTS：先全量 upsert，再对排除态推 SemanticRemove（如实模拟
+            // supersede/mute/remove 的投影事件序列）
+            outbox.push(ProjectionEvent::SemanticUpsert {
+                workspace_id: "ws".into(),
+                id: (*id).into(),
+                gist: "口径一致测试".into(),
+                delta: String::new(),
+                labels_json: "[]".into(),
+            });
+            // 推 SemanticRemove 的三态（与真实路径一致）：supersede / mute /
+            // remove；draft 不推（待审入档同权索引，检索可见带徽标）
+            if *lc == "superseded" || *lc == "removed" || *muted != 0 {
+                outbox.push(ProjectionEvent::SemanticRemove {
+                    workspace_id: "ws".into(),
+                    id: (*id).into(),
+                });
+            }
+        }
+        for ev in &outbox {
+            FtsProjection::new().apply(&conn, ev).unwrap();
+        }
+
+        let want_visible = vec!["su_act".to_string(), "su_drf".to_string()];
+        let sort = |v: &mut Vec<String>| {
+            v.sort();
+            v.clone()
+        };
+
+        // 1) BM25（FTS 投影口径）：查询词命中全部五条的 gist，可见性只剩投影存留者
+        let mut got: Vec<String> = search(&conn, "ws", "口径", None)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.ref_id)
+            .collect();
+        assert_eq!(sort(&mut got), want_visible, "BM25 可见性集");
+
+        // 2) 向量召回：superseded/muted/removed 排除（本波修复钉死处）
+        let q = crate::embed::embedder::QueryEmbedding {
+            vec: vec![1.0, 0.0],
+            model_id: "m1".into(),
+        };
+        let mut got: Vec<String> = crate::embed::embedder::vector_recall(
+            &conn,
+            "ws",
+            &q,
+            "2026-12-12T00:00:00.000Z",
+            10,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|h| h.unit_id)
+        .collect();
+        assert_eq!(sort(&mut got), want_visible, "向量召回可见性集");
+
+        // 3) 实体扩展（anchored_units）：边全在，可见性由 lifecycle/muted 滤出
+        let mut got: Vec<String> = crate::ontology::entity_extract::anchored_units(&conn, "ws", "ent_x", 10)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, _, _)| id)
+            .collect();
+        assert_eq!(sort(&mut got), want_visible, "实体扩展可见性集");
+
+        // 4) find_similar（演化同主题判定）：仅 active——draft 排除是设计
+        // 一致（supersede WHERE 只作用 active；draft 冲突经 digest adopt_new
+        // 转正时消解），不是缺口
+        let mut got: Vec<String> = crate::memory::evolves::find_similar(&conn, "ws", "口径一致测试", None)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(sort(&mut got), vec!["su_act".to_string()], "find_similar 可见性集（仅 active）");
+    }
 }
 #[cfg(test)]
 mod cjk_tests {

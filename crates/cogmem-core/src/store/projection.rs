@@ -229,6 +229,7 @@ pub mod hawdb {
     //! 持久库关闭 hawdb 的后台维护能力，改由本模块自己起一条 checkpoint 线程
     //! （原因见 [`HawdbProjection::open`] 处的注释）。
 
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::JoinHandle;
@@ -276,6 +277,37 @@ pub mod hawdb {
         out
     }
 
+    /// 参数值净化（UNWIND 批量路径）：去控制字符 + 截断。与字面量路径的
+    /// sanitize 之差：参数化不经 Cypher 词法，转义反而会把反斜杠存成数据。
+    fn sanitize_param(s: &str, max_chars: usize) -> String {
+        let mut out = String::with_capacity(max_chars.min(s.len()));
+        for c in s.chars() {
+            if out.chars().count() >= max_chars {
+                break;
+            }
+            match c {
+                '\n' | '\r' | '\t' => out.push(' '),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// 批量行数：单条 UNWIND 参数化投影。规模化复核（2026-12-12）：逐行
+    /// Cypher ≈5ms/写（解析+计划占大头），10k 单元 + 20k 边 ≈145s 阻塞
+    /// 写者 Actor 命令循环；批量后全量重投降为秒级。
+    const REBUILD_BATCH: usize = 1000;
+
+    const NODES_BATCH_CYPHER: &str =
+        "UNWIND $rows AS r CREATE (:SemanticUnit {id: r.id, workspace_id: r.ws, gist: r.gist})";
+    const EDGE_LINEAGE_CYPHER: &str = "UNWIND $rows AS r \
+         MATCH (a:SemanticUnit {id: r.from}), (b:SemanticUnit {id: r.to}) \
+         CREATE (a)-[:LINEAGE {kind: r.kind, workspace_id: r.ws}]->(b)";
+    const EDGE_EVOLVES_CYPHER: &str = "UNWIND $rows AS r \
+         MATCH (a:SemanticUnit {id: r.from}), (b:SemanticUnit {id: r.to}) \
+         CREATE (a)-[:EVOLVES {kind: r.kind, workspace_id: r.ws}]->(b)";
+
     impl HawdbProjection {
         /// 打开 `<home>/hawdb/cogmem.hawdb`；版本低于当前 schema 时自动全量重建。
         pub fn open(path: &std::path::Path, conn: &Connection) -> Result<Self> {
@@ -322,6 +354,33 @@ pub mod hawdb {
                 .query(cypher)
                 .map_err(|e| CogMemError::Invalid(format!("hawdb query failed: {e:?}")))?;
             Ok(())
+        }
+
+        /// UNWIND 批量写：`$rows` = 行 map 列表（列名即 map 键）。
+        fn query_batch(&mut self, cypher: &str, rows: &[hawdb::Value]) -> Result<()> {
+            let mut params = BTreeMap::new();
+            params.insert("rows".to_string(), hawdb::Value::List(rows.to_vec()));
+            lock_db(&self.db)
+                .query_with_params(cypher, &params)
+                .map_err(|e| CogMemError::Invalid(format!("hawdb batch query failed: {e:?}")))?;
+            Ok(())
+        }
+
+        /// 验证用：图内关系总数（LINEAGE + EVOLVES，测试专用）。
+        #[cfg(test)]
+        pub fn rel_count(&mut self) -> Result<i64> {
+            let rows = lock_db(&self.db)
+                .query("MATCH ()-[r]->() RETURN count(r) AS c")
+                .map_err(|e| CogMemError::Invalid(format!("hawdb count failed: {e:?}")))?
+                .rows;
+            if rows.is_empty() {
+                return Ok(0);
+            }
+            match &rows[0]["c"] {
+                hawdb::Value::Int(v) => Ok(*v),
+                hawdb::Value::Float(f) => Ok(*f as i64),
+                _ => Ok(0),
+            }
         }
 
         /// 验证用：图内 SemanticUnit 节点计数。
@@ -456,7 +515,8 @@ pub mod hawdb {
             // 清空旧投影节点
             self.query("MATCH (n) DETACH DELETE n")?;
 
-            // 重投 semantic_units
+            // 重投 semantic_units（UNWIND 批量——逐行 Cypher 是规模化陷阱，
+            // 见 REBUILD_BATCH；参数化路径用 sanitize_param，免字面量转义）
             let mut stmt = conn.prepare(
                 "SELECT workspace_id, id, gist FROM semantic_units
                  WHERE lifecycle_state IN ('active','draft') AND muted = 0",
@@ -465,18 +525,26 @@ pub mod hawdb {
             let rows = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
             })?;
+            let mut batch: Vec<hawdb::Value> = Vec::with_capacity(REBUILD_BATCH);
             for row in rows {
                 let (ws, id, gist) = row?;
-                self.query(&format!(
-                    "CREATE (:SemanticUnit {{id: '{}', workspace_id: '{}', gist: '{}'}})",
-                    sanitize(&id, 64),
-                    sanitize(&ws, 64),
-                    sanitize(&gist, 120),
-                ))?;
+                let mut m = BTreeMap::new();
+                m.insert("id".to_string(), hawdb::Value::String(sanitize_param(&id, 64)));
+                m.insert("ws".to_string(), hawdb::Value::String(sanitize_param(&ws, 64)));
+                m.insert("gist".to_string(), hawdb::Value::String(sanitize_param(&gist, 120)));
+                batch.push(hawdb::Value::Map(m));
                 count += 1;
+                if batch.len() == REBUILD_BATCH {
+                    self.query_batch(NODES_BATCH_CYPHER, &batch)?;
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                self.query_batch(NODES_BATCH_CYPHER, &batch)?;
             }
 
             // 重投 cognitive_edges（仅 lineage/evolves 家族，Phase 1 图遍历基础）
+            // ——按关系类型分批（关系类型不可参数化），跨批行各自凑满才刷
             let mut stmt = conn.prepare(
                 "SELECT workspace_id, from_id, to_id, edge_family, edge_kind
                  FROM cognitive_edges
@@ -491,20 +559,31 @@ pub mod hawdb {
                     r.get::<_, String>(4)?,
                 ))
             })?;
+            let mut lineage: Vec<hawdb::Value> = Vec::with_capacity(REBUILD_BATCH);
+            let mut evolves: Vec<hawdb::Value> = Vec::with_capacity(REBUILD_BATCH);
             for row in edges {
                 let (ws, from, to, family, kind) = row?;
-                let rel = match family.as_str() {
-                    "evolves" => "EVOLVES",
-                    _ => "LINEAGE",
+                let mut m = BTreeMap::new();
+                m.insert("from".to_string(), hawdb::Value::String(sanitize_param(&from, 64)));
+                m.insert("to".to_string(), hawdb::Value::String(sanitize_param(&to, 64)));
+                m.insert("kind".to_string(), hawdb::Value::String(sanitize_param(&kind, 32)));
+                m.insert("ws".to_string(), hawdb::Value::String(sanitize_param(&ws, 64)));
+                let (target, cypher) = if family == "evolves" {
+                    (&mut evolves, EDGE_EVOLVES_CYPHER)
+                } else {
+                    (&mut lineage, EDGE_LINEAGE_CYPHER)
                 };
-                self.query(&format!(
-                    "MATCH (a:SemanticUnit {{id: '{}'}}), (b:SemanticUnit {{id: '{}'}}) \
-                     CREATE (a)-[:{rel} {{kind: '{}', workspace_id: '{}'}}]->(b)",
-                    sanitize(&from, 64),
-                    sanitize(&to, 64),
-                    sanitize(&kind, 32),
-                    sanitize(&ws, 64),
-                ))?;
+                target.push(hawdb::Value::Map(m));
+                if target.len() == REBUILD_BATCH {
+                    self.query_batch(cypher, target)?;
+                    target.clear();
+                }
+            }
+            if !lineage.is_empty() {
+                self.query_batch(EDGE_LINEAGE_CYPHER, &lineage)?;
+            }
+            if !evolves.is_empty() {
+                self.query_batch(EDGE_EVOLVES_CYPHER, &evolves)?;
             }
 
             write_version(&mut self.db, PROJECTION_SCHEMA_VERSION)?;
@@ -672,5 +751,45 @@ mod tests {
         // 重建幂等
         p.rebuild_from_truth(&conn).unwrap();
         assert_eq!(p.semantic_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn hawdb_rebuild_batched_multi_chunk() {
+        let conn = mem_conn_with_schema();
+        // 2500 单元（> REBUILD_BATCH，跨多批）
+        for i in 0..2500 {
+            conn.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'ws', 'fact', '批量 节点', 'x', 't', 't', 't', 't')",
+                params![format!("su_b{i}")],
+            )
+            .unwrap();
+        }
+        // 1500 边：两家族混合 + 目标跨批界（i 与 i+1200 取模回绕，含自环）
+        for i in 0..1500 {
+            let family = if i % 3 == 0 { "evolves" } else { "lineage" };
+            conn.execute(
+                "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+                 VALUES (?1, 'ws', ?2, ?3, ?4, 'confirms', 't')",
+                params![
+                    format!("ce_b{i}"),
+                    format!("su_b{i}"),
+                    format!("su_b{}", (i + 1200) % 2500),
+                    family,
+                ],
+            )
+            .unwrap();
+        }
+
+        let mut p = hawdb::HawdbProjection::open_in_memory(&conn).unwrap();
+        assert_eq!(p.version(), PROJECTION_SCHEMA_VERSION);
+        assert_eq!(p.semantic_count().unwrap(), 2500);
+        assert_eq!(p.rel_count().unwrap(), 1500);
+
+        // 重建幂等（清空 + 再批量重投）
+        p.rebuild_from_truth(&conn).unwrap();
+        assert_eq!(p.semantic_count().unwrap(), 2500);
+        assert_eq!(p.rel_count().unwrap(), 1500);
     }
 }

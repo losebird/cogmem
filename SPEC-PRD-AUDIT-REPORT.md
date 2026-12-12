@@ -1065,3 +1065,22 @@ Antigravity 侧协议级 + paste-ready 工件。**
 - **验证**：core 215+24+2 全绿（新 `tests/input_offload.rs` 两例：卸载 +
   UTF-8 边界 + roundtrip）；隔离活体 9KB input observe → sha 列 + artifact
   落盘 + 标记 + 文件名==sha 全 PASS；部署 daemon 20272:61869。
+
+### 睡眠巩固：C10 清零 + 自主性证明（2026-12-12 用户拍板「睡眠巩固自主调度」）
+
+- **前提更正（诚实记档）**：本波菜单选项前提「无自主触发」**系误报**——自主
+  循环一直在位（main.rs `spawn_sleep_worker`：60s tick + SleepGate 三门 +
+  writer consolidate + record_cycle，启动时 spawn）；先前 grep 只扫
+  sleep_worker.rs 模块漏了 main.rs。PRD 旅程 4 清晨自动化与 SPEC §3.4
+  让路/预算机器均早已实现。
+- **真缺口 = C10**：自主周期完成只写 tracing，`cognition.digest_ready` SSE
+  帧仅手动 `/v1/sleep/run` 发——夜间自主巩固对 SSE 订阅者静默。
+- **修复**：周期入口抽 lib 模块 `sleep_sched::run_sleep_cycle`（tick 循环与
+  集成测试共用同一真相路径）：门决策 → writer consolidate → 预算记账 →
+  每工作区发一帧 DigestReady（与手动端点同口径）；main 循环改调共用入口。
+- **自主性证明** `tests/sleep_sched.rs`：门允许→周期执行+发帧；静默期/日
+  预算/前台让路三门各验证空转不发帧（新门首跑发帧、二次 Exhausted）。
+- **活体**：隔离 daemon observe 后无人按键，~60s tick 窗口自主周期更新
+  `working_memory.ai_brief_md`（99 字）而 `human_pinned_md` 零改动
+  （旅程 4「人工置顶区 AI 禁改」同证）；部署 daemon 22436:61570。
+- 核心/服务端套件全绿（server 25 测试二进制）。

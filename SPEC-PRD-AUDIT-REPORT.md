@@ -776,3 +776,41 @@ SPEC 429 混合检索口径审查发现潜在泄漏：`vector_recall` 的 lifecy
   活体 E2E 需 merge 路径 + 隔离实例嵌入凭据，由单测覆盖；268 总行含
   muted/removed 旧向量（PK 有界覆盖，召回侧已滤，无影响）。
 - 证据：`.verify-evidence/2026-12-12-superseded-vector-fix.md`（gitignore 内）。
+
+## 检索口径一致性扫（SPEC 429 审计 + 一致性网测试，2026-12-12 用户拍板）
+
+起点：superseded 向量泄漏是「口径漂移」类问题的实例——系统扫全部检索面，
+产出口径矩阵，一致性网测试钉死结论。纯测试波次，零生产行为变化，无部署。
+
+**口径矩阵（检索面；SPEC 429：muted/superseded 排除、文档屏蔽、情景衰减）**：
+
+| 面 | muted | superseded | draft | 文档屏蔽 | 衰减 | 结论 |
+|---|---|---|---|---|---|---|
+| search() BM25 | FTS 行 SemanticRemove 已删 ✓ | 同左 ✓ | 可见（设计：同权索引+宿主徽标）✓ | 宽容 SQL ✓ | 情景 ✓ | 一致 |
+| 融合层 search_with_query_embedding | 双通道 ✓ | 双 ✓ | ✓ | ✓ | ✓ | 一致 |
+| 深路径 LIKE（routes deep） | muted=0 ✓ | active/draft 滤除 ✓ | ✓ | ✓ | —（补召回） | 一致 |
+| 实体扩展 anchored_units | muted=0 ✓ | 滤除 ✓ | ✓ | ✓ | 无（观察①） | 一致 |
+| 向量召回 vector_recall | muted=0 ✓ | **本波修复** ✓ | ✓ | ✓ | ✓ | 一致（修后） |
+| ContextPack | 经 search_bridged 单路径 ✓ | ✓ | ✓ | ✓ | ✓ | 一致 |
+| find_similar（写侧同主题判定） | muted=0 ✓ | 滤除 ✓ | **仅 active** | N/A | N/A | 设计一致（下） |
+
+- chat/digest/skill_match **无独立检索 SQL**（grep 确认），ContextPack 唯一
+  入口经 search_bridged。
+- **find_similar 排除 draft 不是缺口**：`supersede()` WHERE 子句本就只作用
+  active（传入 draft 也不会动）；draft 冲突经 digest `adopt_new` 转正时
+  find_similar 消解（找冲突 → supersede → promote）——写侧与检索侧各自
+  内部一致。
+- **治理/展示面口径不同属正当**：memories.rs 治理列表（除 removed 全显 +
+  状态徽标，供用户裁决）；graph overview/node_detail（active/draft +
+  muted=0，与检索面对齐）。
+- **一致性网测试** `recall_surfaces_share_lifecycle_criteria`（backup.rs）：
+  五态夹具（active/draft/superseded/muted/removed），embedding 与 mentions
+  边全量种入（状态迁移不删这两类行 = 泄漏场景本体），FTS 按真实投影事件
+  序列种入（SemanticUpsert + 三态 SemanticRemove）；一面钉死 BM25/向量/
+  实体扩展/find_similar 四可见性集。编写中自证投影语义：draft 不推
+  Remove（同权索引），superseded/muted/removed 推。
+- **观察（如实记录，未修）**：① 实体扩展尾部补入无情景衰减（rank 0.0 尾加
+  + cap 封顶，影响可忽略）；② `units_missing_vectors` 只嵌 active——draft
+  转正到下次重建之间存在向量盲区（真实库现 0 draft；运维注：embed/rebuild
+  重跑可补）。
+- 测试基线：core 211 lib + 24 集成全绿。

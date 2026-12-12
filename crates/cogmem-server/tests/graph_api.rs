@@ -650,12 +650,12 @@ async fn graph_merge_scan_queues_existing_duplicates() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
-/// 记忆锚定回填：learning 单元名匹配 → mentions 边（不动实体图）；
-/// 幂等重跑；权限降级（read_only → 403）。
+/// 记忆锚定回填：记忆类单元（fact/preference/learning）名匹配 → mentions 边
+/// （文档块 context 不扫、不动实体图）；幂等重跑；权限降级（read_only → 403）。
 #[tokio::test]
-async fn graph_anchor_memories_backfills_learning_units() {
+async fn graph_anchor_memories_backfills_memory_units() {
     let env = test_env();
-    // 夹具：实体 + 记忆单元（learning，名命中）+ 文档单元（context，不扫）
+    // 夹具：实体 + 记忆单元（learning/fact，名命中）+ 文档单元（context，不扫）
     {
         let conn = env.state.engine.read_conn().unwrap();
         conn.execute(
@@ -666,6 +666,7 @@ async fn graph_anchor_memories_backfills_learning_units() {
         .unwrap();
         for (id, utype, gist) in [
             ("su_m1", "learning", "卷屋科技 的报表格式偏好"),
+            ("su_m2", "fact", "卷屋科技 的报表口径"),
             ("su_d1", "context", "卷屋科技 出现在文档里"),
         ] {
             conn.execute(
@@ -692,7 +693,7 @@ async fn graph_anchor_memories_backfills_learning_units() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
-    // anchor-memories → 1 记忆单元锚定，文档单元不扫
+    // anchor-memories → 2 记忆单元锚定（learning+fact），文档单元不扫
     let r = app
         .clone()
         .oneshot(post_json("/v1/graph/entities/anchor-memories", Some(admin)))
@@ -700,9 +701,9 @@ async fn graph_anchor_memories_backfills_learning_units() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let v = body_json(r).await;
-    assert_eq!(v["units_scanned"], 1, "{v}");
-    assert_eq!(v["units_anchored"], 1, "{v}");
-    assert_eq!(v["edges_created"], 1, "{v}");
+    assert_eq!(v["units_scanned"], 2, "{v}");
+    assert_eq!(v["units_anchored"], 2, "{v}");
+    assert_eq!(v["edges_created"], 2, "{v}");
 
     // 图谱可见：mentions 边 su_m1 → ent_juanwu（记忆↔文档实体桥接）
     let r = app
@@ -717,7 +718,14 @@ async fn graph_anchor_memories_backfills_learning_units() {
             && e["kind"] == "mentions"
             && e["source"] == "su_m1"
             && e["target"] == "ent_juanwu"),
-        "记忆 mentions 边应入总览：{v}"
+        "learning 记忆 mentions 边应入总览：{v}"
+    );
+    assert!(
+        edges.iter().any(|e| e["family"] == "ontology_anchor"
+            && e["kind"] == "mentions"
+            && e["source"] == "su_m2"
+            && e["target"] == "ent_juanwu"),
+        "fact 记忆 mentions 边应入总览：{v}"
     );
     assert!(
         !edges.iter().any(|e| e["source"] == "su_d1"),
@@ -731,7 +739,7 @@ async fn graph_anchor_memories_backfills_learning_units() {
         .await
         .unwrap();
     let v = body_json(r).await;
-    assert_eq!(v["units_scanned"], 1, "{v}");
+    assert_eq!(v["units_scanned"], 2, "{v}");
     assert_eq!(v["units_anchored"], 0, "{v}");
     assert_eq!(v["edges_created"], 0, "{v}");
 

@@ -520,9 +520,11 @@ async fn merge_scan_entities(
 }
 
 /// `POST /v1/graph/entities/anchor-memories` — 存量记忆实体锚定回填（admin）：
-/// learning 单元确定性名匹配锚定（零 LLM、幂等）。gate/propose 路径创建的记忆
-/// 已在创建时锚定；本端点覆盖其他路径（distill 晋升/evolves 等）与桥接上线前
-/// 的存量，实体集增长后重跑可补新命中。不动实体图（只增 mentions 边）。
+/// 记忆类单元（fact/preference/learning）确定性名匹配锚定（零 LLM、幂等）。
+/// gate/propose/distill 路径创建的记忆已在创建时锚定；本端点覆盖其他路径
+/// （evolves 等）、钩子上线前的 distill 存量与桥接上线前的存量，实体集增长后
+/// 重跑可补新命中。不动实体图（只增 mentions 边）；文档块（context）由文档
+/// 路径自管，不扫。
 async fn anchor_memories(
     State(state): State<AppState>,
     Json(body): Json<Option<OverviewQuery>>,

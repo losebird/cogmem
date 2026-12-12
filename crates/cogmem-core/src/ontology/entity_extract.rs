@@ -643,7 +643,7 @@ pub fn anchor_memory_entities(
 /// 存量记忆实体锚定回填报告。
 #[derive(Debug, Clone, Serialize)]
 pub struct MemoryAnchorReport {
-    /// 扫描的 learning 单元数（active/draft 未静音）。
+    /// 扫描的记忆类单元数（fact/preference/learning，active/draft 未静音）。
     pub units_scanned: usize,
     /// 本次新建 ≥1 条锚定边的单元数。
     pub units_anchored: usize,
@@ -651,10 +651,12 @@ pub struct MemoryAnchorReport {
     pub edges_created: usize,
 }
 
-/// 存量记忆锚定回填（确定性、幂等、零 LLM）：扫描全部 learning 单元逐一名
+/// 存量记忆锚定回填（确定性、幂等、零 LLM）：扫描全部记忆类单元
+/// （fact/preference/learning；文档块 context 由文档路径自管，不扫）逐一名
 /// 匹配锚定（[`anchor_memory_entities`] 按对幂等）。覆盖非 gate/propose 路径
-/// 创建的记忆（distill 晋升 / evolves 等）与桥接上线前的存量；实体集增长后
-/// 重跑可补新命中。不动实体图（只增 mentions 边）。
+/// 创建的记忆（distill 晋升已有创建时钩子，本回填负责钩子上线前的存量；
+/// evolves 等）与桥接上线前的存量；实体集增长后重跑可补新命中。不动实体图
+/// （只增 mentions 边）。
 pub fn backfill_memory_anchors(
     conn: &Connection,
     workspace_id: &str,
@@ -662,7 +664,7 @@ pub fn backfill_memory_anchors(
 ) -> Result<MemoryAnchorReport> {
     let mut stmt = conn.prepare(
         "SELECT id, gist FROM semantic_units
-         WHERE workspace_id = ?1 AND unit_type = 'learning'
+         WHERE workspace_id = ?1 AND unit_type IN ('fact','preference','learning')
            AND lifecycle_state IN ('active','draft') AND muted = 0
          ORDER BY id",
     )?;
@@ -1198,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn backfill_memory_anchors_scans_learning_units_only() {
+    fn backfill_memory_anchors_scans_memory_types_excluding_docs() {
         let c = conn();
         c.execute(
             "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
@@ -1206,30 +1208,37 @@ mod tests {
             [],
         )
         .unwrap();
-        for (id, utype, gist) in [
-            ("su_m1", "learning", "卷屋科技 的格式偏好"),
-            ("su_m2", "learning", "毫不相关"),
-            ("su_d1", "context", "卷屋科技 出现在文档"), // 文档单元：backfill 不扫（文档路径自管）
+        for (id, utype, gist, muted) in [
+            ("su_m1", "learning", "卷屋科技 的格式偏好", 0),
+            ("su_m2", "fact", "卷屋科技 的报表口径", 0),
+            ("su_m3", "preference", "毫不相关", 0),
+            // 文档单元：backfill 不扫（文档路径自管）
+            ("su_d1", "context", "卷屋科技 出现在文档", 0),
+            // 静音单元：不扫
+            ("su_m4", "fact", "卷屋科技 的格式偏好", 1),
         ] {
             c.execute(
                 "INSERT INTO semantic_units
-                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state, created_at, updated_at, last_accessed_at)
-                 VALUES (?1, 'ws', ?2, ?3, 'x', 't', 'active', 't', 't', 't')",
-                params![id, utype, gist],
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state, muted, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'ws', ?2, ?3, 'x', 't', 'active', ?4, 't', 't', 't')",
+                params![id, utype, gist, muted],
             )
             .unwrap();
         }
         let rep = backfill_memory_anchors(&c, "ws", "t").unwrap();
-        assert_eq!(rep.units_scanned, 2, "仅 learning 单元");
-        assert_eq!(rep.units_anchored, 1, "{rep:?}");
-        assert_eq!(rep.edges_created, 1, "{rep:?}");
+        assert_eq!(
+            rep.units_scanned, 3,
+            "fact/preference/learning 全扫；context 与静音不扫"
+        );
+        assert_eq!(rep.units_anchored, 2, "{rep:?}");
+        assert_eq!(rep.edges_created, 2, "{rep:?}");
         let ctx_edges: i64 = c
             .query_row("SELECT COUNT(*) FROM cognitive_edges WHERE from_id='su_d1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ctx_edges, 0, "文档单元不被回填触碰");
         // 幂等重跑
         let rep2 = backfill_memory_anchors(&c, "ws", "t").unwrap();
-        assert_eq!(rep2.units_scanned, 2);
+        assert_eq!(rep2.units_scanned, 3);
         assert_eq!(rep2.units_anchored, 0);
         assert_eq!(rep2.edges_created, 0);
     }

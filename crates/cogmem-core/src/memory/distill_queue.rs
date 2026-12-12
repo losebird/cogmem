@@ -1035,6 +1035,13 @@ pub fn decide(
             // 关联边：同会话 / gist 相似的存活记忆建 unit↔unit 联结
             //（merge 之后：被取代单位已退出存活集，不会留悬边）。
             crate::store::graph::link_unit(conn, ws, &memory_id, &now)?;
+            // 记忆↔文档实体桥接：确定性名匹配锚定（零 LLM，与 gate/回填同实现；
+            // fail-soft——锚定失败不影响记忆落档，anchor-memories 回填可补）
+            if let Err(e) =
+                crate::ontology::entity_extract::anchor_memory_entities(conn, ws, &memory_id, &gist, &now)
+            {
+                tracing::warn!("memory entity anchoring failed (fail-soft): {e}");
+            }
         }
         let state = if merged.is_empty() {
             "accepted"
@@ -1413,6 +1420,40 @@ mod tests {
             .unwrap();
         assert_eq!(st, "superseded");
         assert!(outbox.iter().any(|e| matches!(e, ProjectionEvent::SemanticRemove { .. })));
+    }
+
+    /// distill accept 落档钩子：gist 名命中既有实体 → mentions 边
+    /// （与 gate/回填同实现，fail-soft）。
+    #[test]
+    fn decide_accept_anchors_entities_by_name() {
+        let mut c = conn();
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('ent_juanwu', 'ws', '组织', '卷屋科技', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO distill_candidates
+             (id, workspace_id, queue_id, thread_id, msg_seq, role, content_sha256, source_text,
+              gist, unit_type, confidence, state, memory_id, revision, created_at, updated_at)
+             VALUES ('dc_anchor1', 'ws', 'dq_x', 'thr_x', 1, 'user', 'sha-anchor-1', '摘录',
+                     '我偏好卷屋科技的报表格式', 'preference', 0.9, 'pending', '', 1, 't', 't')",
+            [],
+        )
+        .unwrap();
+        let mut outbox = Vec::new();
+        let rep = decide(&c, "ws", "dc_anchor1", "accept", "key-anchor", 1, &mut outbox).unwrap();
+        assert!(!rep.memory_id.is_empty());
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM cognitive_edges
+                  WHERE from_id = ?1 AND edge_kind = 'mentions' AND to_id = 'ent_juanwu'",
+                params![&rep.memory_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "accept 落档钩子应名匹配锚定实体");
     }
 
     /// judgeable_messages 与 process_item 同过滤口径：整会话只看 user、

@@ -945,3 +945,23 @@ EPISTEMIC-LAYER-PROPOSAL L1 落地波次（9 文件 +415/-5，零迁移零 LLM�
   （assert 已过但退出码非零）——验证脚本一律 ASCII 标记；已并入记忆 #6。
 - 证据：`.verify-evidence/2026-12-12-l1-epistemics.md`、
   `run-epistemics-verify.sh`（gitignore 内）。L2/L3 维持搁置（触发条件见提案）。
+
+### 控制台归因显示（2026-12-12 用户拍板：「控制台归因标签显示」）
+
+L1 用户可见闭环（ui-kit 4 文件 + 焊入产物）：
+
+- **列表行**：speaker 徽章（muted 样式与既有徽章族一致；悬停 tooltip =
+  speaker · adoption · basis 键值全链）；无标注诚实不渲染。
+- **检查器**：「归因」行（`memories.f.epistemics`）同 tooltip 内容，治理一眼可读。
+- **i18n/映射**：tokens.ts 闭合集合 `epistemicsSpeakerLabel`/
+  `epistemicsAdoptionLabel`/`epistemicsTooltip`（未知值原样透传，assistant_echo
+  留 L2 语义位）+ dict zh/en 各 10 键（check-i18n 763 键全量对称过）；
+  tsc --noEmit 0 错误。
+- **构建链坑位记档**：rust-embed 焊入产物在编译期读取，**cargo 不跟踪 ui/
+  目录**——UI 改后必须 `touch crates/cogmem-server/src/ui.rs` 强制重编，
+  否则旧 bundle 留在二进制里（exe 大小可能巧合不变，须 grep bundle 哈希
+  与字符串实证）。
+- **验证**：/ui 资产 200 且含新 bundle（index-DCpTb-w0.js）；playwright 活体
+  截图：列表「用户」徽章 + 检查器「归因：用户 · 人工采纳 · candidate_id ·
+  msg_seq」全链（ui-epistemics-badges.png / ui-epistemics-inspector.png）；
+  部署 5500:57349。

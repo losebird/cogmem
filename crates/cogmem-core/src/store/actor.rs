@@ -931,12 +931,21 @@ fn handle_propose_memory(
     let id = format!("su_{}", ulid::Ulid::new());
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let sha = redact::sha256_hex(gist.as_bytes());
+    // L1 认识论归因：快记捕获 = note/proposed（批审转正时升 digest_promoted）
+    let metadata = crate::memory::retrieval::set_epistemics(
+        "{}",
+        &crate::memory::retrieval::epistemics(
+            "note",
+            "proposed",
+            serde_json::json!({ "origin": origin_uri }),
+        ),
+    );
     conn.execute(
         "INSERT INTO semantic_units
-         (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+         (id, workspace_id, unit_type, gist, content_sha256, origin_uri, metadata_json,
           lifecycle_state, trust_tier, created_at, updated_at, last_accessed_at)
-         VALUES (?1, ?2, 'learning', ?3, ?4, ?5, 'draft', 'verified_memory', ?6, ?6, ?6)",
-        params![id, workspace_id, gist, sha, origin_uri, now],
+         VALUES (?1, ?2, 'learning', ?3, ?4, ?5, ?6, 'draft', 'verified_memory', ?7, ?7, ?7)",
+        params![id, workspace_id, gist, sha, origin_uri, metadata, now],
     )?;
     // 记忆↔文档实体桥接（与 gate 路径同实现；fail-soft——提案主目标是 draft 落档）
     if let Err(e) = crate::ontology::entity_extract::anchor_memory_entities(

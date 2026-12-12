@@ -8,6 +8,7 @@
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::error::{CogMemError, Result};
 use crate::store::projection::ProjectionEvent;
@@ -169,6 +170,126 @@ pub fn supersede_semantic(
     })
 }
 
+// ── 认识论归因（L1 结构化去范式化，EPISTEMIC-LAYER-PROPOSAL.md）──────────
+//
+// 加性 metadata_json.epistemics 扩展，零迁移。值域（curated）：
+// - speaker: user（distill 会话蒸馏——队列结构性只蒸 user 消息）| document
+//   （文档块）| note（快记捕获）| observed（observe 门控学习）|
+//   assistant_echo（L2 附和检测预留，未启用）
+// - adoption: human_accepted（分诊 accept/merge）| digest_promoted（批审
+//   转正）| gate_learned（门控学习）| proposed（待审）| ingested（文档入档）
+// - basis: 溯源指涉（candidate_id/msg_seq/trace_id/document_id，随路径）
+
+/// epistemics 标签标准构造。
+pub fn epistemics(speaker: &str, adoption: &str, basis: Value) -> Value {
+    json!({ "speaker": speaker, "adoption": adoption, "basis": basis })
+}
+
+/// epistemics 并入既有 metadata_json（加性；非法 JSON 按空对象）。
+pub fn set_epistemics(metadata_json: &str, ep: &Value) -> String {
+    let mut m: Value = serde_json::from_str(metadata_json).unwrap_or_else(|_| json!({}));
+    if !m.is_object() {
+        m = json!({});
+    }
+    m["epistemics"] = ep.clone();
+    m.to_string()
+}
+
+/// 存量 epistemics 回填报告。
+#[derive(Debug, Clone, Serialize)]
+pub struct EpistemicsBackfillReport {
+    pub units_scanned: usize,
+    /// 本次新写入（已带标注的跳过——first-write-wins，保护
+    /// digest_promoted/human_accepted 等进阶态与人工痕迹）。
+    pub units_annotated: usize,
+    /// 来源不可判（诚实跳过，不猜）。
+    pub skipped_unknown: usize,
+}
+
+/// 存量认识论归因回填（确定性、幂等、零 LLM）：按 metadata/origin 反推
+/// 归因；已带 epistemics 的单元跳过（first-write-wins）。无投影事件
+/// （metadata 不入 FTS 索引），经 write_json 通道即可。
+pub fn backfill_epistemics(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<EpistemicsBackfillReport> {
+    let mut stmt = conn.prepare(
+        "SELECT id, origin_uri, metadata_json FROM semantic_units
+         WHERE workspace_id = ?1 ORDER BY id",
+    )?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    let mut units_annotated = 0usize;
+    let mut skipped_unknown = 0usize;
+    for (id, origin, metadata) in &rows {
+        // 已带标注 → 跳过（first-write-wins）
+        if serde_json::from_str::<Value>(metadata)
+            .map(|v| v.get("epistemics").is_some())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        match derive_epistemics(origin, metadata) {
+            Some(ep) => {
+                let merged = set_epistemics(metadata, &ep);
+                conn.execute(
+                    "UPDATE semantic_units SET metadata_json = ?3
+                      WHERE workspace_id = ?1 AND id = ?2",
+                    params![workspace_id, id, merged],
+                )?;
+                units_annotated += 1;
+            }
+            None => skipped_unknown += 1,
+        }
+    }
+    Ok(EpistemicsBackfillReport {
+        units_scanned: rows.len(),
+        units_annotated,
+        skipped_unknown,
+    })
+}
+
+/// 归因反推（仅回填用；生产点在创建/转正时直写）：distill metadata >
+/// 文档 metadata > gate metadata > note/observe origin；不可判 → None。
+fn derive_epistemics(origin: &str, metadata: &str) -> Option<Value> {
+    let m: Value = serde_json::from_str(metadata).unwrap_or(json!({}));
+    if m.get("distill").is_some() {
+        return Some(epistemics(
+            "user",
+            "human_accepted",
+            json!({
+                "candidate_id": m["distill"].get("candidate_id").cloned().unwrap_or(Value::Null),
+                "msg_seq": m["distill"].get("msg_seq").cloned().unwrap_or(Value::Null),
+            }),
+        ));
+    }
+    if let Some(doc) = m.get("document_id") {
+        return Some(epistemics(
+            "document",
+            "ingested",
+            json!({ "document_id": doc.clone() }),
+        ));
+    }
+    if m.get("gate").is_some() {
+        return Some(epistemics(
+            "observed",
+            "gate_learned",
+            json!({ "trace_id": m.get("trace_id").cloned().unwrap_or(Value::Null) }),
+        ));
+    }
+    if origin.starts_with("note://") {
+        return Some(epistemics("note", "proposed", json!({})));
+    }
+    if origin.starts_with("observe://") {
+        return Some(epistemics("observed", "gate_learned", json!({})));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +437,76 @@ mod tests {
         // draft 作新 allowed（draft 检索可见）；成功后旧退出
         let rep = supersede_semantic(&c, "ws", "su_old", "su_drf", &mut outbox).unwrap();
         assert_eq!(rep.superseded_by, "su_drf");
+    }
+
+    /// set_epistemics 加性合并：既有键保留；非法 JSON 按空对象。
+    #[test]
+    fn set_epistemics_merges_additively() {
+        let merged = set_epistemics(
+            r#"{"distill":{"candidate_id":"dc_1"}}"#,
+            &epistemics("user", "human_accepted", json!({"msg_seq": 3})),
+        );
+        let v: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v["distill"]["candidate_id"], "dc_1", "既有键保留");
+        assert_eq!(v["epistemics"]["speaker"], "user");
+        assert_eq!(v["epistemics"]["adoption"], "human_accepted");
+        assert_eq!(v["epistemics"]["basis"]["msg_seq"], 3);
+        // 非法 JSON → 空对象底座
+        let v2: Value =
+            serde_json::from_str(&set_epistemics("not-json", &epistemics("note", "proposed", json!({}))))
+                .unwrap();
+        assert_eq!(v2["epistemics"]["speaker"], "note");
+    }
+
+    /// 回填推导矩阵 + first-write-wins + 幂等。
+    #[test]
+    fn backfill_epistemics_derives_and_skips() {
+        let c = conn(); // fixture su_m1：origin 'o' 无 metadata → 不可判
+        for (id, origin, meta) in [
+            ("su_d1", "thread://t1", r#"{"distill":{"candidate_id":"dc_1","msg_seq":3}}"#),
+            ("su_doc", "ingest://a.md#0", r#"{"document_id":"doc_1"}"#),
+            ("su_g1", "observe://e1", r#"{"gate":"surprise","trace_id":"tr_1"}"#),
+            ("su_n1", "note://desktop", "{}"),
+            ("su_x1", "mystery://x", "{}"),
+            (
+                "su_have",
+                "thread://t2",
+                r#"{"epistemics":{"speaker":"note","adoption":"digest_promoted","basis":{}}}"#,
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO semantic_units
+                   (id, workspace_id, unit_type, gist, content_sha256, origin_uri, metadata_json,
+                    lifecycle_state, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'ws', 'learning', ?1, 'x', ?2, ?3, 'active', 't', 't', 't')",
+                params![id, origin, meta],
+            )
+            .unwrap();
+        }
+        let rep = backfill_epistemics(&c, "ws").unwrap();
+        assert_eq!(rep.units_annotated, 4, "{rep:?}");
+        assert_eq!(rep.skipped_unknown, 2, "{rep:?}（su_m1 与 su_x1 不可判）");
+
+        let get = |id: &str| -> Value {
+            let s: String = c
+                .query_row(
+                    "SELECT metadata_json FROM semantic_units WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&s).unwrap()
+        };
+        assert_eq!(get("su_d1")["epistemics"]["adoption"], "human_accepted");
+        assert_eq!(get("su_d1")["epistemics"]["basis"]["candidate_id"], "dc_1");
+        assert_eq!(get("su_doc")["epistemics"]["speaker"], "document");
+        assert_eq!(get("su_g1")["epistemics"]["adoption"], "gate_learned");
+        assert_eq!(get("su_n1")["epistemics"]["speaker"], "note");
+        // first-write-wins：既有进阶态不动
+        assert_eq!(get("su_have")["epistemics"]["adoption"], "digest_promoted");
+        // 幂等重跑：零写入；不可判的两条仍被诚实重计（不猜，也不抹计数）
+        let rep2 = backfill_epistemics(&c, "ws").unwrap();
+        assert_eq!(rep2.units_annotated, 0);
+        assert_eq!(rep2.skipped_unknown, 2, "su_m1/su_x1 仍不可判，重跑如实重计");
     }
 }

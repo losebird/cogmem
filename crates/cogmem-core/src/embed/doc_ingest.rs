@@ -110,6 +110,9 @@ pub fn ingest_document_with_meta(
             "untrusted": true,
             "redaction_hits": hits.hits,
             "document_id": doc_id,
+            // L1 认识论归因：文档块 = 不可信语料入档
+            "epistemics": { "speaker": "document", "adoption": "ingested",
+                             "basis": { "document_id": doc_id } },
         })
         .to_string();
         // delta 承载块全文：FTS 投影面 = gist+delta+labels（backup::rebuild 口径），

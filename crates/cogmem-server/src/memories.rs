@@ -151,7 +151,8 @@ fn list(conn: &Connection, ws: &str, q: &ListQuery) -> Result<Value> {
 
     let sql = format!(
         "SELECT id, unit_type, scope_tier, lifecycle_state, muted, gist,
-                labels_json, importance, confidence, trust_tier, created_at, updated_at
+                labels_json, importance, confidence, trust_tier, created_at, updated_at,
+                metadata_json
          {base} ORDER BY {} LIMIT ? OFFSET ?",
         order_by(q.sort.as_deref())
     );
@@ -162,6 +163,7 @@ fn list(conn: &Connection, ws: &str, q: &ListQuery) -> Result<Value> {
     let items: std::result::Result<Vec<Value>, rusqlite::Error> = stmt
         .query_map(rusqlite::params_from_iter(args.iter()), |r| {
             let labels: String = r.get(6)?;
+            let metadata: String = r.get(12)?;
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "unit_type": r.get::<_, String>(1)?,
@@ -176,6 +178,11 @@ fn list(conn: &Connection, ws: &str, q: &ListQuery) -> Result<Value> {
                 "created_at": r.get::<_, String>(10)?,
                 "updated_at": r.get::<_, String>(11)?,
                 "revision": r.get::<_, String>(11)?,
+                // L1 认识论归因（无标注 = null）：治理面一眼可读「谁说的/谁批的」
+                "epistemics": serde_json::from_str::<Value>(&metadata)
+                    .ok()
+                    .and_then(|m| m.get("epistemics").cloned())
+                    .unwrap_or(Value::Null),
             }))
         })?
         .map(|r| r)
@@ -341,6 +348,36 @@ async fn bulk_commit(State(state): State<AppState>, Json(body): Json<BulkCommitB
         engine
             .writer()
             .write_json_with_events(move |conn, outbox| commit(conn, &ws, &body, outbox))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct EpistemicsBackfillBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+/// `POST /v1/memories/epistemics-backfill` — 存量认识论归因回填（admin）：
+/// metadata/origin 确定性反推、幂等、first-write-wins（已标注跳过）。无投影
+/// 事件（metadata 不入 FTS 索引），走 write_json 通道。
+async fn epistemics_backfill(
+    State(state): State<AppState>,
+    Json(body): Json<EpistemicsBackfillBody>,
+) -> Response {
+    let ws = body
+        .workspace_id
+        .unwrap_or_else(|| state.default_workspace());
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let report = cogmem_core::memory::retrieval::backfill_epistemics(conn, &ws)?;
+            serde_json::to_value(report).map_err(Into::into)
+        })
     });
     match fut.await {
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
@@ -518,4 +555,5 @@ pub fn router() -> Router<AppState> {
         .route("/v1/memories/propose", post(propose_note))
         .route("/v1/memories/bulk/preview", post(bulk_preview))
         .route("/v1/memories/bulk/commit", post(bulk_commit))
+        .route("/v1/memories/epistemics-backfill", post(epistemics_backfill))
 }

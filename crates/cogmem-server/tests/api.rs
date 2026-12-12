@@ -1972,6 +1972,127 @@ async fn memories_bulk_commit_ryow_projection() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// L1 认识论归因：admin 回填端点（read_only 403）+ 列表消费面
+/// （已标注带 epistemics，不可判诚实 null）+ 幂等重跑零写入。
+#[tokio::test]
+async fn memories_epistemics_backfill_and_list_surface() {
+    let env = test_env();
+    let app = router(env.state.clone());
+    let ro = env.state.tokens.read_only_token();
+    let admin = env.state.tokens.admin_token();
+
+    // 种子：distill / note / 不可判 各一（直接 INSERT 模拟存量）
+    env.state
+        .engine
+        .writer()
+        .write_json(|conn| {
+            for (id, origin, meta) in [
+                ("su_ep_d", "thread://t1", r#"{"distill":{"candidate_id":"dc_9","msg_seq":2}}"#),
+                ("su_ep_n", "note://desktop", "{}"),
+                ("su_ep_x", "mystery://x", "{}"),
+            ] {
+                conn.execute(
+                    "INSERT INTO semantic_units (id, workspace_id, space_id, scope_tier, unit_type, gist,
+                        lifecycle_state, created_at, updated_at, last_accessed_at, origin_uri, content_sha256, metadata_json)
+                     VALUES (?1, 'ws-ep', 'default', 'company', 'learning', ?1, 'active',
+                             '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z',
+                             '2026-12-01T00:00:00.000Z', ?2, 'sha', ?3)",
+                    rusqlite::params![id, origin, meta],
+                )?;
+            }
+            Ok(json!({}))
+        })
+        .unwrap();
+
+    // read_only → 403（admin 专属治理路径）
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/epistemics-backfill",
+            Some(&ro),
+            None,
+            Some(json!({"workspace_id": "ws-ep"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // admin 回填：2 标注、1 不可判（诚实跳过）
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/epistemics-backfill",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-ep"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["units_scanned"], 3);
+    assert_eq!(v["units_annotated"], 2);
+    assert_eq!(v["skipped_unknown"], 1);
+
+    // 幂等重跑：零新写入
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/epistemics-backfill",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-ep"})),
+        ))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["units_annotated"], 0, "已标注跳过——first-write-wins");
+
+    // 列表消费面：归因可读，不可判诚实 null
+    let r = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/memories?workspace_id=ws-ep",
+            Some(&ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["total"], 3);
+    let d = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "su_ep_d")
+        .unwrap();
+    assert_eq!(d["epistemics"]["speaker"], "user");
+    assert_eq!(d["epistemics"]["adoption"], "human_accepted");
+    assert_eq!(d["epistemics"]["basis"]["candidate_id"], "dc_9");
+    let n = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "su_ep_n")
+        .unwrap();
+    assert_eq!(n["epistemics"]["speaker"], "note");
+    assert_eq!(n["epistemics"]["adoption"], "proposed");
+    let x = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "su_ep_x")
+        .unwrap();
+    assert!(x["epistemics"].is_null(), "不可判应诚实 null：{x}");
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 /// 性能门禁：10k 行种子下列表 p95 < 100ms（PARITY-PLAN P2 验收）。
 #[tokio::test]
 async fn memories_list_p95_below_100ms_at_10k_rows() {

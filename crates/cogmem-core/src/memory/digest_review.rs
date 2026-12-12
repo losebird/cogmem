@@ -180,6 +180,8 @@ pub fn decide(
 }
 
 /// draft → active（仅 draft 态可转正；0 行 = 状态已变，409）。
+/// L1 认识论归因：批审转正 = 人工背书 → epistemics.adoption 升
+/// `digest_promoted`（speaker/basis 保留；旧草稿无标注时按 note 底座补齐）。
 fn promote(conn: &Connection, workspace_id: &str, draft_id: &str, ts: &str) -> Result<()> {
     let n = conn.execute(
         "UPDATE semantic_units SET lifecycle_state = 'active', updated_at = ?3
@@ -190,6 +192,30 @@ fn promote(conn: &Connection, workspace_id: &str, draft_id: &str, ts: &str) -> R
         return Err(CogMemError::Conflict(format!(
             "memory {draft_id} left draft state concurrently"
         )));
+    }
+    if let Ok(meta) = conn.query_row::<String, _, _>(
+        "SELECT metadata_json FROM semantic_units WHERE id = ?1 AND workspace_id = ?2",
+        params![draft_id, workspace_id],
+        |r| r.get(0),
+    ) {
+        let prev = serde_json::from_str::<serde_json::Value>(&meta)
+            .ok()
+            .and_then(|m| m.get("epistemics").cloned())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let speaker = prev
+            .get("speaker")
+            .and_then(|s| s.as_str())
+            .unwrap_or("note");
+        let basis = prev
+            .get("basis")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let ep = crate::memory::retrieval::epistemics(speaker, "digest_promoted", basis);
+        let merged = crate::memory::retrieval::set_epistemics(&meta, &ep);
+        conn.execute(
+            "UPDATE semantic_units SET metadata_json = ?3 WHERE id = ?1 AND workspace_id = ?2",
+            params![draft_id, workspace_id, merged],
+        )?;
     }
     Ok(())
 }
@@ -260,6 +286,14 @@ mod tests {
             .query_row("SELECT lifecycle_state FROM semantic_units WHERE id='su_draft'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(st, "active");
+        // L1：批审转正 = 人工背书 → epistemics.adoption 升 digest_promoted
+        //（旧草稿无标注 → speaker 按 note 底座补齐）
+        let meta: String = c
+            .query_row("SELECT metadata_json FROM semantic_units WHERE id='su_draft'", [], |r| r.get(0))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        assert_eq!(v["epistemics"]["speaker"], "note");
+        assert_eq!(v["epistemics"]["adoption"], "digest_promoted");
         // 同键重放 → replayed，不二次迁移
         let r2 = decide(&mut c, &mut outbox, "ws", "su_draft", "archive", "k1").unwrap();
         assert_eq!(r2["replayed"], true);

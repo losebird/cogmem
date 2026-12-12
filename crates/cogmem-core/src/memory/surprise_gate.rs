@@ -207,7 +207,12 @@ pub fn apply_gate(
             gist,
             format!("来源事件 {}（{}）", input.trace_id, input.event_type),
             labels,
-            serde_json::json!({"gate": "surprise", "surprise": surprise, "trace_id": input.trace_id}).to_string(),
+            serde_json::json!({
+                "gate": "surprise", "surprise": surprise, "trace_id": input.trace_id,
+                // L1 认识论归因：observe 门控学习
+                "epistemics": { "speaker": "observed", "adoption": "gate_learned",
+                                 "basis": { "trace_id": input.trace_id, "event_type": input.event_type } },
+            }).to_string(),
             (0.5 + 0.5 * surprise).min(1.0),
             input.origin_uri,
             sha,

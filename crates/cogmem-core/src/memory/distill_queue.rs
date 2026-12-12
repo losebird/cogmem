@@ -992,6 +992,9 @@ pub fn decide(
                 let origin = format!("thread://{thread_id}");
                 let metadata = serde_json::json!({
                     "distill": { "candidate_id": candidate_id, "msg_seq": msg_seq },
+                    // L1 认识论归因：队列结构性只蒸 user 消息；分诊 accept/merge = 人工裁决
+                    "epistemics": { "speaker": "user", "adoption": "human_accepted",
+                                     "basis": { "candidate_id": candidate_id, "msg_seq": msg_seq } },
                 })
                 .to_string();
                 conn.execute(
@@ -1454,6 +1457,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1, "accept 落档钩子应名匹配锚定实体");
+        // L1 认识论归因：分诊 accept 去范式化进 metadata（user/human_accepted + 溯源指涉）
+        let meta: String = c
+            .query_row(
+                "SELECT metadata_json FROM semantic_units WHERE id = ?1",
+                params![&rep.memory_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        assert_eq!(v["epistemics"]["speaker"], "user");
+        assert_eq!(v["epistemics"]["adoption"], "human_accepted");
+        assert_eq!(v["epistemics"]["basis"]["candidate_id"], "dc_anchor1");
     }
 
     /// judgeable_messages 与 process_item 同过滤口径：整会话只看 user、

@@ -799,6 +799,18 @@ fn trace_projection_content(actual: &str, expected: &str, input: &str) -> String
     picked.chars().take(2048).collect()
 }
 
+/// 按 UTF-8 字符边界截断（字节偏移直切会在多字节字符中间 panic）。
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// observe 主路径：脱敏 → >8KB 卸载 → 事务内原子分配 seq → 落库 → Outbox。
 fn handle_observe(
     conn: &mut Connection,
@@ -828,16 +840,21 @@ fn handle_observe(
             None => (actual_red.clone(), None),
         };
     let offloaded = artifact_sha.is_some();
-    // input 超限则截断（DDL 仅一个 artifact 槽位，payload 以 actual_outcome 为准）
-    let input_stored = if input_red.len() > OFFLOAD_THRESHOLD {
-        format!(
-            "{}...[truncated:{}B]",
-            &input_red[..OFFLOAD_THRESHOLD],
-            input_red.len()
-        )
-    } else {
-        input_red
-    };
+    // input 超限对称卸载（C7/铁律 1）：全量进 .artifacts/<sha256>，列内保留
+    // 截断摘要供检索/展示；截断按 UTF-8 字符边界（字节偏移切多字节会 panic）。
+    let (input_stored, input_artifact_sha) =
+        match redact::offload_if_large(artifacts_dir, &input_red)? {
+            Some((sha, _)) => (
+                format!(
+                    "{}...[offloaded:{}:{}B]",
+                    truncate_utf8(&input_red, OFFLOAD_THRESHOLD),
+                    sha,
+                    input_red.len()
+                ),
+                Some(sha),
+            ),
+            None => (input_red.clone(), None),
+        };
 
     let mut tx = conn.transaction()?;
     let seq: i64 = tx.query_row(
@@ -850,9 +867,9 @@ fn handle_observe(
     tx.execute(
         "INSERT INTO event_traces
          (id, stream_id, seq, workspace_id, caller_id, event_type, actor, tool_chain_sig,
-          input_json, expected_outcome, actual_outcome, artifact_sha256, surprise_score,
-          novelty_flag, causal_parents_json, redacted, origin_uri, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+          input_json, expected_outcome, actual_outcome, artifact_sha256, input_artifact_sha256,
+          surprise_score, novelty_flag, causal_parents_json, redacted, origin_uri, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             id,
             req.stream_id,
@@ -866,6 +883,7 @@ fn handle_observe(
             expected_red,
             actual_stored,
             artifact_sha.clone().unwrap_or_default(),
+            input_artifact_sha.clone().unwrap_or_default(),
             req.surprise_score,
             i64::from(req.novelty_flag),
             serde_json::to_string(&req.causal_parents)?,

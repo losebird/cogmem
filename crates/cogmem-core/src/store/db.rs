@@ -50,6 +50,8 @@ pub const MIGRATIONS_EMBED: &str =
 /// 视觉 OCR 任务持久化（断点续跑，2026-12-11）：vision_tasks/vision_pages。
 pub const MIGRATIONS_VISION: &str =
     include_str!("../../../../migrations/011_vision_tasks.sql");
+pub const MIGRATIONS_INPUT_ARTIFACT: &str =
+    include_str!("../../../../migrations/012_input_artifact.sql");
 
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
@@ -84,6 +86,17 @@ impl Engine {
             conn.execute_batch(MIGRATIONS_DOCS)?;
             conn.execute_batch(MIGRATIONS_EMBED)?;
             conn.execute_batch(MIGRATIONS_VISION)?;
+            // 012 为 ALTER ADD COLUMN（SQLite 无 IF NOT EXISTS，非幂等）：
+            // 列在位则跳过，保证二次打开幂等。
+            let has_input_artifact: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('event_traces')
+                 WHERE name = 'input_artifact_sha256'",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_input_artifact == 0 {
+                conn.execute_batch(MIGRATIONS_INPUT_ARTIFACT)?;
+            }
             super::backup::ensure_search_table(&conn)?;
         }
 

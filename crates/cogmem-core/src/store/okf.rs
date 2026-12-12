@@ -334,9 +334,13 @@ pub fn export_package(
 
     let mut artifacts_b64 = BTreeMap::new();
     if opts.include_traces {
+        // C7 后 input 侧卸载 artifact 与 output 侧同目录同机制，一并导出
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT artifact_sha256 FROM event_traces
-             WHERE workspace_id = ?1 AND artifact_sha256 != ''",
+            "SELECT DISTINCT artifact_sha256 AS sha FROM event_traces
+              WHERE workspace_id = ?1 AND artifact_sha256 != ''
+              UNION
+              SELECT DISTINCT input_artifact_sha256 AS sha FROM event_traces
+              WHERE workspace_id = ?1 AND input_artifact_sha256 != ''",
         )?;
         let shas: Vec<String> = stmt
             .query_map(params![workspace_id], |r| r.get(0))?

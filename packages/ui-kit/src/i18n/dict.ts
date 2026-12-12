@@ -201,6 +201,16 @@ export const zh = {
   "memories.f.confidence": "置信度",
   "memories.f.created": "创建",
   "memories.f.updated": "更新",
+  "memories.f.epistemics": "归因",
+  "epi.speaker.user": "用户",
+  "epi.speaker.document": "文档",
+  "epi.speaker.note": "笔记",
+  "epi.speaker.observed": "观察",
+  "epi.adoption.human_accepted": "人工采纳",
+  "epi.adoption.digest_promoted": "批审转正",
+  "epi.adoption.gate_learned": "门控学习",
+  "epi.adoption.proposed": "提议",
+  "epi.adoption.ingested": "入库",
   "chips.locked.title": "公司级制度，锁定不可剔除",
 
   /* ── P3 会话视图（threads）追加块：并发 PR 只在此块之后追加 ── */
@@ -1023,6 +1033,16 @@ export const en: Record<MsgKey, string> = {
   "memories.f.confidence": "Confidence",
   "memories.f.created": "Created",
   "memories.f.updated": "Updated",
+  "memories.f.epistemics": "Attribution",
+  "epi.speaker.user": "User",
+  "epi.speaker.document": "Document",
+  "epi.speaker.note": "Note",
+  "epi.speaker.observed": "Observed",
+  "epi.adoption.human_accepted": "Human-accepted",
+  "epi.adoption.digest_promoted": "Digest-promoted",
+  "epi.adoption.gate_learned": "Gate-learned",
+  "epi.adoption.proposed": "Proposed",
+  "epi.adoption.ingested": "Ingested",
   "chips.locked.title": "Company-tier policy, locked and not removable",
 
   /* ── P3 threads view append block: concurrent PRs append after this block ── */

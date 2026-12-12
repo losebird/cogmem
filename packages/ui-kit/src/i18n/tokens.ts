@@ -34,3 +34,43 @@ export function eventTypeLabel(t: T, et: string): string {
   if (et === "impasse") return t("act.type.impasse");
   return et;
 }
+
+/** L1 认识论归因（metadata_json.epistemics；后端加性扩展，无标注为 null）。 */
+export interface Epistemics {
+  speaker?: string;
+  adoption?: string;
+  basis?: Record<string, unknown> | null;
+}
+
+/** speaker 展示名（L1 闭合集合；assistant_echo 留 L2 语义位，未知值原样透传）。 */
+export function epistemicsSpeakerLabel(t: T, s: string): string {
+  if (s === "user") return t("epi.speaker.user");
+  if (s === "document") return t("epi.speaker.document");
+  if (s === "note") return t("epi.speaker.note");
+  if (s === "observed") return t("epi.speaker.observed");
+  return s;
+}
+
+/** adoption 展示名（L1 闭合集合；未知值原样透传）。 */
+export function epistemicsAdoptionLabel(t: T, a: string): string {
+  if (a === "human_accepted") return t("epi.adoption.human_accepted");
+  if (a === "digest_promoted") return t("epi.adoption.digest_promoted");
+  if (a === "gate_learned") return t("epi.adoption.gate_learned");
+  if (a === "proposed") return t("epi.adoption.proposed");
+  if (a === "ingested") return t("epi.adoption.ingested");
+  return a;
+}
+
+/** 归因悬停提示：speaker · adoption · basis 键值（仅溯源在示的信息，诚实呈现）。 */
+export function epistemicsTooltip(t: T, ep: Epistemics | null | undefined): string {
+  if (!ep?.speaker) return "";
+  const parts = [epistemicsSpeakerLabel(t, ep.speaker)];
+  if (ep.adoption) parts.push(epistemicsAdoptionLabel(t, ep.adoption));
+  if (ep.basis && typeof ep.basis === "object") {
+    const b = Object.entries(ep.basis)
+      .filter(([, v]) => v != null && v !== "")
+      .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : String(v)}`);
+    if (b.length) parts.push(b.join(" · "));
+  }
+  return parts.join(" · ");
+}

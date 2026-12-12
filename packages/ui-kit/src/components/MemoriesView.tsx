@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
 import { api, getWs, uuid, ApiError } from "../api";
 import { useI18n, type MsgKey } from "../i18n";
-import { scopeLabel, unitTypeLabel } from "../i18n/tokens";
+import {
+  scopeLabel,
+  unitTypeLabel,
+  epistemicsSpeakerLabel,
+  epistemicsTooltip,
+  type Epistemics,
+} from "../i18n/tokens";
 import { Icon } from "../shell/icons";
 import { Btn, Card, PageHeader, TabRow } from "../shell/ui";
 import VfsPanel from "./VfsPanel";
@@ -23,6 +29,8 @@ interface MemoryRow {
   created_at: string;
   updated_at: string;
   revision: string;
+  /** L1 认识论归因（无标注为 null/缺省——列表端点加性字段）。 */
+  epistemics?: Epistemics | null;
 }
 
 interface ListResp {
@@ -395,6 +403,14 @@ export default function MemoriesView({
                   {row.scope_tier === "company" && <Icon name="lock" size={10} />}
                   {scopeLabel(t, row.scope_tier)}
                 </span>
+                {row.epistemics?.speaker && (
+                  <span
+                    className="shrink-0 rounded bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]"
+                    title={epistemicsTooltip(t, row.epistemics)}
+                  >
+                    {epistemicsSpeakerLabel(t, row.epistemics.speaker)}
+                  </span>
+                )}
                 {row.lifecycle_state !== "active" && (
                   <span className="shrink-0 rounded bg-[var(--warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--warn-fg)]">
                     {row.lifecycle_state}
@@ -434,6 +450,12 @@ export default function MemoriesView({
                 <dd>{inspectorRow.lifecycle_state}{inspectorRow.muted ? ` · ${t("memories.badge.muted")}` : ""}</dd>
                 <dt className="text-[var(--muted)]">{t("memories.f.trust")}</dt>
                 <dd>{inspectorRow.trust_tier}</dd>
+                {inspectorRow.epistemics?.speaker && (
+                  <>
+                    <dt className="text-[var(--muted)]">{t("memories.f.epistemics")}</dt>
+                    <dd>{epistemicsTooltip(t, inspectorRow.epistemics)}</dd>
+                  </>
+                )}
                 <dt className="text-[var(--muted)]">{t("memories.f.importance")}</dt>
                 <dd>{inspectorRow.importance.toFixed(2)}</dd>
                 <dt className="text-[var(--muted)]">{t("memories.f.confidence")}</dt>

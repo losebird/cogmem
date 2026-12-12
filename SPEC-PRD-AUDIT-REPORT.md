@@ -339,6 +339,11 @@
 | 7 | 实体别名/合并提案审查 | 中低：entity_merge 提案无审查 UI | 中 | 实体重复显著时 |
 | 8 | mac/linux CI 打包 | 外部依赖 | — | 非代码债 |
 
+> **2026-12-12 复核按语**：本表为 2026-12-11 快照——#1（视觉断点续跑）、
+> #2（解析链看门狗自愈 a59cbf7）、#3（关系治理深化 1934e8f）均已于
+> 同日实施，见各自专节；#4（回填节流）经规模化探针实测清零。其余
+> 仍按触发器/外部约束在册。
+
 清理波本身：target/release 旧备份 exe 删除 10 个（≈510MB，仅余运行中 cogmem.exe）；
 MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true）；`__pycache__/` 入 gitignore。
 
@@ -1294,3 +1299,31 @@ load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相�
   依赖 体现 提出 等同 推出 开发 连接 代理 功能 扩展协议 安装方式。
 - **口径**：欠账 #3 就此关闭（实施 1934e8f + 本波零残留证明）；盘点
   表为 2026-12-11 快照不回改（同 #4 backfill 节流复核口径）。
+
+### 解析链自愈复核（2026-12-12 用户拍板：「parse-chain 监控/自愈（v2 #2）」）
+
+**复核结论：v2 欠账 #2 实际已于盘点同日实施（a59cbf7「解析链看门狗
+自愈」，本报告既有专节）；本波补行为级活体证据——击杀 wrapper →
+看门狗 14s 自动重拉。零代码改动。**
+
+- **机制盘点**（既有，详见「解析链看门狗自愈」节）：daemon 30s 周期
+  探活（`COGMEM_PARSE_CHAIN_WATCH_INTERVAL_SECS` 可覆盖）→ 断连经
+  `ensure_up` 幂等重拉（与 CLI up 同源、不重拉 docling）→ 门控
+  （parser-service 已配置才动作）→ 连续 3 次失败暂停（探测继续、
+  手动恢复后自动续）→ 状态经 health 端点 watchdog 块暴露；MCP
+  stdio 模式同样 spawn。
+- **活体闲态**：真 daemon（31544:57453）health：configured=true、
+  wrapper_up/docling_up 全绿、watchdog enabled=true / 30s /
+  attempts=0（健康闲态——启动以来零断连事件）。
+- **行为活体（击杀测试，2026-12-12 23:14）**：杀 wrapper python
+  PID 35752（:18600）→ t+2s wrapper_up=false（docling_up=false 为
+  wrapper 不可达的报告伪象，docling 本体未受触及）→ **t+14s
+  wrapper_up=true、attempts=1、last_ok=true、fail_streak=0**——
+  看门狗单次重拉成功；终态快照全链绿（last_attempt_at
+  15:14:37Z）。窗口期 PDF 摄取呈清晰失败（fail-soft），停摆 ~12s。
+- **盘点更正**：v2 欠账表 #1/#2/#3 三行均为过期快照（同日已实施：
+  视觉断点续跑 / 看门狗 a59cbf7 / 关系治理 1934e8f）——表下已加
+  复核按语，快照本体不回改。
+- **流程教训（记档）**：本波菜单曾依据过期盘点表把 #2 当「最后实体
+  代码项」提出——欠账结论必须以审计报告各波专节核对在先（专节优先
+  于 dated 快照）。

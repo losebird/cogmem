@@ -1219,6 +1219,8 @@ load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相�
   修复方向：hawdb 0.44 若支持批量 Cypher（UNWIND/参数）则改批量，或
   守卫异步化 + 幂等 upsert 收敛。触发器：大库版本迁移 / 首次大库安装。
   真库 hawdb 版本一致 → 常规启动不同步（此代价仅全新/过期投影）。
+  **后续（同日）**：hawdb 0.44 确认支持 UNWIND 参数化 → 批量同步已
+  实施，首写 150s→787ms（见下节「HawDB 投影批量同步」）。
 - 探针方法学教训：「启动后首写」≠ 稳态——守卫与睡眠巩固都会伪装成
   端点耗时；计时必须分离 warmup + 冷却（探针已内置）。
 - 验证：workspace 34 测试二进制 409 通过 / 0 失败（core lib 220 含
@@ -1227,3 +1229,39 @@ load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相�
   embedding configured；backfill 稳态 3/22ms@294；真库 user_version=2
   落位（一次性 FTS 重锚由启动守卫吸收，未及首写）；search 暖态
   31-49ms（冷启 3.1s 为 Ollama 模型载入，与规模化无关）。
+
+### HawDB 投影批量同步（2026-12-12 用户拍板：「HawDB 同步批量优化（推荐）」）
+
+规模化复核新发现的收口：启动守卫的 97% 代价（HawDB 全新同步 ≈145s）
+改 UNWIND 参数化批量，首写 150s→787ms@10k。
+
+- **机制**：`REBUILD_BATCH=1000` 行/批——节点批 1 条语句
+  （`UNWIND $rows AS r CREATE (:SemanticUnit {id: r.id, ...})`）；边批按
+  关系类型分 2 条（LINEAGE/EVOLVES 类型不可参数化），行绑定 MATCH
+  （`{id: r.from}`）为 hawdb 0.44 已测能力（unwind_node_match #1486 /
+  relationship_writes_from_rows #1790 测试面背书）。`query_with_params`
+  收 `BTreeMap<String, Value>`（`Value::List/Map`）。
+- **sanitize_param**：去控制字符 + 截断，无字面量转义——参数化不经
+  Cypher 词法，转义反而把反斜杠存成数据（与字面量路径 sanitize 的
+  差异记档于此）。
+- **实测（探针 #6，方法同 #5）**：first-write base 1849.5→553.5ms、
+  scale **149983.6→787.3ms（190x）**；base↔scale 比 81.1→1.4（守卫
+  代价近零：批量 hawdb 同步 + FTS 重投合计 <1s@10k）。稳态表与 #5
+  一致（修复只触重建路径）：backfill-rerun 45.3ms、anchor 1.84s、
+  merge-scan 843ms、overview 709ms、list/search ≤1.8x。
+- **不做（范围纪律）**：增量 apply() 保持逐事件（单写命令粒度，bulk
+  百条 ≈0.5s 可容忍）；不加索引（5ms/写旧账表明 MATCH 扫描成本可忽略
+  ——批量后 787ms 即证；100k+ 规模若扫描成瓶颈再评估 CREATE INDEX
+  幂等性）。
+- **测试**：`hawdb_rebuild_batched_multi_chunk`（2500 单元跨 3 批 +
+  1500 边两家族混合跨批 + 幂等重投；`rel_count` 为 #[cfg(test)] 验证
+  辅助）；roundtrip 既有口径不变。workspace 34 二进制 **410 通过 /
+  0 失败**。
+- **部署活体**：31544:57453；health 18ms——**启动守卫完全跳过**
+  （hawdb v2 + user_version=2，首个零重建启动）；backfill 27ms；
+  search 暖态 28-44ms（冷启 5.1s 为 Ollama 模型载入）。顺带清理
+  target/release 旧备份 exe 13 个（~650MB，均可由已提交源重建）。
+- **坑记档**：cargo 终链对运行中 daemon 占用的 exe 报 os error 5
+  （拒绝访问）——构建前必须先 mv 运行中 exe 让位（exe.pre-* 模式），
+  daemon 续跑旧镜像至部署；后台构建任务 `| tail` 管道吞非零退出码，
+  构建后须以 exe mtime 复核而非任务退出码。

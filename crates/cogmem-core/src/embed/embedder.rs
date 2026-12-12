@@ -71,7 +71,10 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 /// 向量召回：同 model_id 向量参与（换模型后旧向量天然失效）；文档屏蔽
 /// 与 `backup::search` 同口径（宽容过滤：仅注册行明示屏蔽才拦）；muted/
-/// removed 单元排除（向量层是增强面，过滤宁严勿松）。情景衰减乘入 score。
+/// superseded/removed 单元排除（向量层是增强面，过滤宁严勿松）——superseded
+/// 必须同滤（SPEC 混合检索口径）：BM25 侧靠 supersede 时 SemanticRemove 删
+/// FTS 行，向量侧 embedding 行不删，不滤则演化后旧版本仍被召回。情景衰减
+/// 乘入 score。
 pub fn vector_recall(
     conn: &Connection,
     workspace_id: &str,
@@ -86,7 +89,7 @@ pub fn vector_recall(
            JOIN semantic_units su
              ON su.id = ue.unit_id AND su.workspace_id = ue.workspace_id
           WHERE ue.workspace_id = ?1 AND ue.model_id = ?2
-            AND su.lifecycle_state != 'removed' AND su.muted = 0
+            AND su.lifecycle_state IN ('active','draft') AND su.muted = 0
             AND (COALESCE(json_extract(su.metadata_json, '$.document_id'), '') = ''
                  OR NOT EXISTS (
                       SELECT 1 FROM ingested_documents d
@@ -330,6 +333,37 @@ mod tests {
         assert!(
             hits.is_empty(),
             "过期文档 chunk 与静音单元都不得进向量召回: {hits:?}"
+        );
+    }
+
+    /// superseded 泄漏防护（SPEC 混合检索口径）：演化替代后的旧版本不得进
+    /// 向量召回——BM25 侧靠 SemanticRemove 删 FTS 行，向量侧 embedding 行
+    /// 不删，必须 SQL 同滤，否则旧规持续被召回（evolves 警告的形态）。
+    #[test]
+    fn recall_excludes_superseded_units() {
+        let c = conn();
+        seed_unit(&c, "su_old", "旧规则", "fact", "2026-12-01T00:00:00.000Z");
+        seed_unit(&c, "su_new", "新规则", "fact", "2026-12-02T00:00:00.000Z");
+        upsert_embedding(&c, "su_old", "ws", "m1", &[1.0, 0.0], "t").unwrap();
+        upsert_embedding(&c, "su_new", "ws", "m1", &[1.0, 0.0], "t").unwrap();
+        // 演化替代：旧 → superseded（embedding 行保留——存储不删，召回过滤）
+        c.execute(
+            "UPDATE semantic_units
+                SET lifecycle_state = 'superseded', superseded_by = 'su_new'
+              WHERE id = 'su_old'",
+            [],
+        )
+        .unwrap();
+        let q = QueryEmbedding {
+            vec: vec![1.0, 0.0],
+            model_id: "m1".into(),
+        };
+        let hits = vector_recall(&c, "ws", &q, "2026-12-10T00:00:00.000Z", 10).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.unit_id.as_str()).collect();
+        assert!(ids.contains(&"su_new"), "新规则应召回: {ids:?}");
+        assert!(
+            !ids.contains(&"su_old"),
+            "superseded 旧版不得进向量召回: {ids:?}"
         );
     }
 

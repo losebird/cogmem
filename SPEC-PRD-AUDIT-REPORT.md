@@ -1044,3 +1044,24 @@ Antigravity 侧协议级 + paste-ready 工件。**
   适配契约（线协议/工具面/observe 通道/跨宿主共享），非 IDE 操作自动化。
 - 至此 A6 的 fde-x-desktop 专项仍阻塞（宿主仓库外部），但「多宿主接入」
   产品主张（PRD 定位：同时支持 Claude Code、Cursor 等）已有双宿主实证。
+
+### C7 input 侧 artifact 卸载（2026-12-12 用户拍板：「C7 input 侧 artifact 卸载（推荐）」）
+
+铁律 1 字面缺口修复（审计 C 节 C7 清零）：observe 的 input_json >8KB 此前
+走截断（真相源丢数据），现与 output 侧对称卸载。
+
+- **卸载路径**：>8KB input → 全量进 `.artifacts/<sha256>`（redact::
+  offload_if_large 同机制），新列 `event_traces.input_artifact_sha256`
+  回写引用；列内保留截断摘要（检索/展示不断档），标记
+  `...[offloaded:<sha>:<bytes>B]`；≤8KB 不卸载（sha 列空）。
+- **顺带修 latent panic**：旧截断 `&input_red[..THRESHOLD]` 按字节偏移直切，
+  UTF-8 多字节字符中间切中即 panic；改 `truncate_utf8` 字符边界安全截断
+  （该行在本波重写范围内，traceable）。
+- **迁移幂等**：012 为仓库首个 ALTER 类迁移（SQLite 无 ADD COLUMN IF NOT
+  EXISTS）——db.rs 以 `pragma_table_info` 列在位守卫，二次打开幂等；
+  `open_creates_schema_and_is_idempotent` 单测当场抓住非幂等（测试价值实证）。
+- **导出对称**：OKF export（include_traces）UNION 双 sha 列带出 input
+  artifact；导入第二引擎 roundtrip 逐字回读断言。
+- **验证**：core 215+24+2 全绿（新 `tests/input_offload.rs` 两例：卸载 +
+  UTF-8 边界 + roundtrip）；隔离活体 9KB input observe → sha 列 + artifact
+  落盘 + 标记 + 文件名==sha 全 PASS；部署 daemon 20272:61869。

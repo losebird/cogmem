@@ -65,7 +65,8 @@ pub fn ensure_search_table(conn: &Connection) -> Result<()> {
             |r| r.get(0),
         )?;
         if has_raw == 0 {
-            conn.execute_batch("DROP TABLE IF EXISTS search_fts;")?;
+            // 清空即版本归零：user_version 锚复位，版本守卫据此全量重投
+            conn.execute_batch("DROP TABLE IF EXISTS search_fts; PRAGMA user_version = 0;")?;
         }
     }
     conn.execute_batch(FTS_DDL)?;

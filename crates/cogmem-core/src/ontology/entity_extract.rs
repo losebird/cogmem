@@ -666,6 +666,8 @@ pub fn backfill_memory_anchors(
         "SELECT id, gist FROM semantic_units
          WHERE workspace_id = ?1 AND unit_type IN ('fact','preference','learning')
            AND lifecycle_state IN ('active','draft') AND muted = 0
+           AND id NOT IN (SELECT from_id FROM cognitive_edges
+                          WHERE workspace_id = ?1 AND edge_kind = 'mentions')
          ORDER BY id",
     )?;
     let units: Vec<(String, String)> = stmt
@@ -1236,9 +1238,10 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM cognitive_edges WHERE from_id='su_d1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ctx_edges, 0, "文档单元不被回填触碰");
-        // 幂等重跑
+        // 幂等重跑：增量跳过已锚定单元（规模化探针修复）——只扫 su_m3
+        //（无 mentions 边）；su_m1/su_m2 已锚定不再进名匹配循环
         let rep2 = backfill_memory_anchors(&c, "ws", "t").unwrap();
-        assert_eq!(rep2.units_scanned, 3);
+        assert_eq!(rep2.units_scanned, 1);
         assert_eq!(rep2.units_anchored, 0);
         assert_eq!(rep2.edges_created, 0);
     }

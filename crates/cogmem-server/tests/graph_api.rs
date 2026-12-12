@@ -732,14 +732,15 @@ async fn graph_anchor_memories_backfills_memory_units() {
         "文档单元不被回填触碰"
     );
 
-    // 幂等重跑
+    // 幂等重跑：增量跳过已锚定（规模化探针修复）——两单元均已有
+    // mentions 边，扫描 0、零新写入
     let r = app
         .clone()
         .oneshot(post_json("/v1/graph/entities/anchor-memories", Some(admin)))
         .await
         .unwrap();
     let v = body_json(r).await;
-    assert_eq!(v["units_scanned"], 2, "{v}");
+    assert_eq!(v["units_scanned"], 0, "{v}");
     assert_eq!(v["units_anchored"], 0, "{v}");
     assert_eq!(v["edges_created"], 0, "{v}");
 

@@ -491,7 +491,7 @@ fn actor_loop(
 
     // 投影引擎初始化：FTS 必有；HawDB best-effort（打开失败降级为仅 FTS，
     // 真相源与检索不受影响 —— SPEC 铁律 8 降级精神）。
-    let mut projections: Vec<Box<dyn ProjectionEngine>> = vec![Box::new(FtsProjection::new())];
+    let mut projections: Vec<Box<dyn ProjectionEngine>> = vec![Box::new(FtsProjection::open(&conn))];
     if let Some(hdir) = &hawdb_dir {
         let hawdb_path = hdir.join("cogmem.hawdb");
         match projection::hawdb::HawdbProjection::open(&hawdb_path, &conn) {

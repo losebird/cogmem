@@ -210,7 +210,7 @@ pub struct EpistemicsBackfillReport {
 /// 归因；已带 epistemics 的单元跳过（first-write-wins）。无投影事件
 /// （metadata 不入 FTS 索引），经 write_json 通道即可。
 pub fn backfill_epistemics(
-    conn: &Connection,
+    conn: &mut Connection,
     workspace_id: &str,
 ) -> Result<EpistemicsBackfillReport> {
     let mut stmt = conn.prepare(
@@ -223,8 +223,14 @@ pub fn backfill_epistemics(
         })?
         .filter_map(|r| r.ok())
         .collect();
+    drop(stmt); // 释放 conn 不可变借用，事务才能开
     let mut units_annotated = 0usize;
     let mut skipped_unknown = 0usize;
+    // 规模化探针复核（2026-12-12）：最初记档的「10k 单元 167s」系误归因——
+    // 大头是启动投影守卫（首写吸收）；backfill 本体 10k 单元 ≈ 扫描 13ms +
+    // 单事务写 7765 行 ≈ 260ms。写入仍收进单事务：免 7765 次 autocommit，
+    // 且全有或全无原子。扫描/推导在事务外（不拉长写锁持有时间）。
+    let tx = conn.transaction()?;
     for (id, origin, metadata) in &rows {
         // 已带标注 → 跳过（first-write-wins）
         if serde_json::from_str::<Value>(metadata)
@@ -236,7 +242,7 @@ pub fn backfill_epistemics(
         match derive_epistemics(origin, metadata) {
             Some(ep) => {
                 let merged = set_epistemics(metadata, &ep);
-                conn.execute(
+                tx.execute(
                     "UPDATE semantic_units SET metadata_json = ?3
                       WHERE workspace_id = ?1 AND id = ?2",
                     params![workspace_id, id, merged],
@@ -246,6 +252,7 @@ pub fn backfill_epistemics(
             None => skipped_unknown += 1,
         }
     }
+    tx.commit()?;
     Ok(EpistemicsBackfillReport {
         units_scanned: rows.len(),
         units_annotated,
@@ -461,7 +468,7 @@ mod tests {
     /// 回填推导矩阵 + first-write-wins + 幂等。
     #[test]
     fn backfill_epistemics_derives_and_skips() {
-        let c = conn(); // fixture su_m1：origin 'o' 无 metadata → 不可判
+        let mut c = conn(); // fixture su_m1：origin 'o' 无 metadata → 不可判
         for (id, origin, meta) in [
             ("su_d1", "thread://t1", r#"{"distill":{"candidate_id":"dc_1","msg_seq":3}}"#),
             ("su_doc", "ingest://a.md#0", r#"{"document_id":"doc_1"}"#),
@@ -483,7 +490,7 @@ mod tests {
             )
             .unwrap();
         }
-        let rep = backfill_epistemics(&c, "ws").unwrap();
+        let rep = backfill_epistemics(&mut c, "ws").unwrap();
         assert_eq!(rep.units_annotated, 4, "{rep:?}");
         assert_eq!(rep.skipped_unknown, 2, "{rep:?}（su_m1 与 su_x1 不可判）");
 
@@ -505,7 +512,7 @@ mod tests {
         // first-write-wins：既有进阶态不动
         assert_eq!(get("su_have")["epistemics"]["adoption"], "digest_promoted");
         // 幂等重跑：零写入；不可判的两条仍被诚实重计（不猜，也不抹计数）
-        let rep2 = backfill_epistemics(&c, "ws").unwrap();
+        let rep2 = backfill_epistemics(&mut c, "ws").unwrap();
         assert_eq!(rep2.units_annotated, 0);
         assert_eq!(rep2.skipped_unknown, 2, "su_m1/su_x1 仍不可判，重跑如实重计");
     }

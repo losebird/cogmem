@@ -111,6 +111,21 @@ impl FtsProjection {
         Self { version: 0 }
     }
 
+    /// 以持久化版本打开：`PRAGMA user_version` 为 FTS 投影的版本锚
+    /// （[`FtsProjection::rebuild_from_truth`] 重建后置位）。旧库/导出库
+    /// （user_version=0）或 [`crate::store::backup::ensure_search_table`]
+    /// 降级重建过的库 → 版本守卫照常全量重投；已最新库跳过每次启动的
+    /// 无谓全量重建（规模化探针实测：10k 单元重建为秒级 release / ~24s debug，
+    /// 且阻塞写者 Actor 进入命令循环）。
+    pub fn open(conn: &Connection) -> Self {
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        Self {
+            version: if v > 0 { v as u64 } else { 0 },
+        }
+    }
+
     fn upsert(
         conn: &Connection,
         kind: &str,
@@ -192,6 +207,11 @@ impl ProjectionEngine for FtsProjection {
 
     fn rebuild_from_truth(&mut self, conn: &Connection) -> Result<u64> {
         super::backup::rebuild(conn)?;
+        // 持久化版本锚：否则版本守卫每次守护进程启动都全量重投
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = {};",
+            PROJECTION_SCHEMA_VERSION
+        ))?;
         self.version = PROJECTION_SCHEMA_VERSION;
         Ok(self.version)
     }
@@ -562,6 +582,45 @@ mod tests {
         // 再次检查：已最新 → 0 重建
         let rebuilt2 = enforce_version_guard(&mut projections, &conn).unwrap();
         assert_eq!(rebuilt2, 0);
+    }
+
+    #[test]
+    fn fts_version_persists_across_restart() {
+        let conn = mem_conn_with_schema();
+        // 首启：版本 0 → 重建并持久化 user_version 锚
+        let mut p1 = FtsProjection::new();
+        p1.rebuild_from_truth(&conn).unwrap();
+        let uv: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv as u64, PROJECTION_SCHEMA_VERSION);
+
+        // 二启（模拟守护进程重启）：open 读持久化版本 → 守卫 0 重建
+        let p2 = FtsProjection::open(&conn);
+        assert_eq!(p2.version(), PROJECTION_SCHEMA_VERSION);
+        let mut projections: Vec<Box<dyn ProjectionEngine>> = vec![Box::new(p2)];
+        assert_eq!(enforce_version_guard(&mut projections, &conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn ensure_search_table_v1_reset_version_anchor() {
+        let conn = mem_conn_with_schema();
+        // 模拟旧库：v1 search_fts（无 raw 列）且 user_version 已误置 2
+        conn.execute_batch("DROP TABLE IF EXISTS search_fts;").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE search_fts (kind UNINDEXED, ref_id UNINDEXED, workspace_id UNINDEXED, content);",
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+        crate::store::backup::ensure_search_table(&conn).unwrap();
+        // 清空即归零：守卫必须全量重投
+        let uv: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 0);
+        let mut projections: Vec<Box<dyn ProjectionEngine>> =
+            vec![Box::new(FtsProjection::open(&conn))];
+        assert_eq!(enforce_version_guard(&mut projections, &conn).unwrap(), 1);
     }
 
     #[test]

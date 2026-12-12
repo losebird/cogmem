@@ -8,6 +8,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # 2026-12-12 CI 首跑（205 commits 积压后）ubuntu 两 job 均死于并行链接
+  # cogmem-server 测试二进制时 collect2/ld SIGBUS（core dumped）——dev 全量
+  # 调试符号（hawdb/axum/tokio 依赖树 × 26 测试二进制）撑爆链接器内存。
+  # 降为 line-tables-only：链接内存与测试二进制体积大减，panic 仍带
+  # 文件:行号。release 构建（体积 KPI）不受影响；本地工作流零变化。
+  CARGO_PROFILE_TEST_DEBUG: "1"
+  CARGO_PROFILE_DEV_DEBUG: "1"
 
 jobs:
   test:

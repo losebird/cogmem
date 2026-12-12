@@ -748,3 +748,31 @@ preference/fact 存量记忆（含本分诊新增 19 条）永不被锚定。实
   项目文件承载；「提多了事后清理」（Nowledge 形态）与「没提炼直接进库」
   （CogMem 旧形态）两侧治理至此各收口。
 - 证据：`.verify-evidence/2026-12-12-fragment-curation.md`（gitignore 内）。
+
+## superseded 向量通道泄漏修复 + 向量全量重建（2026-12-12 用户拍板）
+
+SPEC 429 混合检索口径审查发现潜在泄漏：`vector_recall` 的 lifecycle 过滤为
+`!= 'removed'`——superseded 单元通过（BM25 侧靠 supersede 时 SemanticRemove
+删 FTS 行退出，向量侧 embedding 行不删）。distill merge / gate 规则演化路径
+一旦触发，旧版本会经向量通道持续被召回——正是 evolves.rs 文档警告的「同时
+召回去年旧规和今年新规」形态。真实库当前 superseded 为 0（潜在，无活体
+影响），本波收口并顺带完成向量覆盖缺口重建。
+
+- **修复**：vector_recall SQL `!= 'removed'` → `IN ('active','draft')`，与
+  BM25 侧 / anchored_units / 深路径口径对齐；doc 注释写明 superseded 同滤
+  依据。unit_embeddings 读取方 grep 确认仅此一路径，单点修复覆盖三收口点。
+- **测试**：core +1 `recall_excludes_superseded_units`（supersede 后旧版不进
+  召回、新版进；embedding 行保留——存储不删、召回过滤）；core 210 lib + 24
+  集成全绿，server 全套全绿，既有 vector_fusion 无回归。
+- **部署**：release（mv 绕锁）；daemon 36784:51240 → 39064:63629（started_at
+  与 exe mtime 一致）；回归抽查 q=报销 #14 仍 #1。
+- **向量全量重建**（同重启周期，选项内顺带批准）：`POST /v1/embed/rebuild`
+  增量 → **新嵌 210**（69084 tokens，embeddinggemma-2:740m），覆盖
+  20/230 → **230/230 活跃未静音（100%）**，embeddings 总行 268。
+- **核验**：q=报销 20 → 100 命中（#14 仍 #1，双通道汇聚）；**语义独有查询
+  q=出差费用怎么处理（词面零重叠）→ #14 排 #2**——重建前属向量盲区，混合
+  检索增量价值实证。
+- **边界（如实记录）**：superseded 泄漏为潜在修复（库中 0 条 superseded），
+  活体 E2E 需 merge 路径 + 隔离实例嵌入凭据，由单测覆盖；268 总行含
+  muted/removed 旧向量（PK 有界覆盖，召回侧已滤，无影响）。
+- 证据：`.verify-evidence/2026-12-12-superseded-vector-fix.md`（gitignore 内）。

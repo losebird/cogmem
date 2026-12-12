@@ -879,3 +879,36 @@ supersede 机制经上波向量过滤修复已端到端 SPEC 合规，本波补�
   （删 vs 留审计 vs 复活代价）是跨路径决策，留用户拍板。
 - 证据：`.verify-evidence/2026-12-12-bulk-ryow-fix.md`、
   `run-bulkry-verify.sh`（gitignore 内）。
+
+### 悬空边处置决策（2026-12-12 用户拍板：保留+文档化）
+
+bulk RYOW 波次量化的 5 条真死行（from=removed，含 #31 的 3 条）处置拍板：
+**保留**。理由：零功能影响（检索面全按活跃集过滤）；保留对复活安全
+（move→active 不丢边）；所有删除路径（redact/digest/machine_scan/bulk）
+都不清边是既有现状，不动=与现状一致。此项闭环，不再挂账。
+
+## 认识论标注层评估（设计波次，零代码，2026-12-12 用户拍板）
+
+产物：`EPISTEMIC-LAYER-PROPOSAL.md`（根目录，与 PARITY-PLAN 同级）——竞品
+实证标记的缺口（Nowledge 语义级认识论标注：source_grounding/claim_status/
+采纳状态）在 CogMem 现有结构化溯源之上怎么补的评估与分级提案。
+
+- **现状实证**：distill 候选 role 全 user（69/69——队列按设计只蒸 user 消息，
+  judgeable_messages「整会话只看 user」）；记忆 metadata 只带
+  candidate_id/msg_seq（作者/裁决信号可经台账链推导但不在记忆上一眼可见）；
+  trust_tier 二元（verified_memory 78 / untrusted_corpus 216，trusted_policy
+  已定义未用）；thread_messages 全角色谱（user 744 / assistant 3138 /
+  developer 123）。
+- **差距判定**：演化/采纳/审查维度 CogMem 等于或更强（supersede 链 + 分诊
+  台账 + 批审转正，Nowledge 皆无）；真差距两点——①归因不可读（结构信号
+  不落在记忆本体与检索命中上）②「用户主张」vs「助手报告+用户附和」不分
+  （distill 结构性全 user，附和模式如「是这个意思」线程即实例）。
+- **方案分级**：**L1** 结构化归因去范式化（metadata_json.epistemics 加性
+  扩展 speaker/adoption/basis；零 LLM 零迁移；生产点=distill/digest/gate/
+  propose 四处既有路径；消费面=match_reason 归因标签族）——推荐先做；
+  **L2** 助手附和检测（短肯定白名单+指涉溯源）——缓行等证据；**L3** LLM
+  claim_status（Nowledge 式）——搁置，触发条件写明（L1 落地后实证出现
+  断言性粒度需求）。
+- **请求拍板**：L1 做不做；存量回填（台账反推，幂等）还是只对新记忆生效；
+  L2/L3 搁置认可。
+- 本波零代码改动。悬空边处置决策（保留+文档化）已 appended 于 bulk RYOW 节。

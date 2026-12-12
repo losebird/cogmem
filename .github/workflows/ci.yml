@@ -9,10 +9,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # 2026-12-12 CI 首跑（205 commits 积压后）ubuntu 两 job 均死于并行链接
-  # cogmem-server 测试二进制时 collect2/ld SIGBUS（core dumped）——dev 全量
-  # 调试符号（hawdb/axum/tokio 依赖树 × 26 测试二进制）撑爆链接器内存。
-  # 降为 line-tables-only：链接内存与测试二进制体积大减，panic 仍带
-  # 文件:行号。release 构建（体积 KPI）不受影响；本地工作流零变化。
+  # cogmem-server 测试二进制时 collect2/ld SIGBUS（core dumped），崩溃二进制
+  # 每轮随机——资源耗尽特征。debug=1（line-tables-only）单独不足以止血
+  # （第二轮仍 SIGBUS）；叠加：测试步限流 CARGO_BUILD_JOBS=2（链接/RAM/IO
+  # 峰值减半）+ runner 磁盘清理（镜像膨胀回收，df/free 前后取证）。release
+  # 构建（体积 KPI）与本地工作流零影响。
   CARGO_PROFILE_TEST_DEBUG: "1"
   CARGO_PROFILE_DEV_DEBUG: "1"
 
@@ -24,7 +25,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Runner 磁盘清理 + 诊断（ld SIGBUS 首跑排查）
+        run: |
+          echo "== before =="; df -h /; free -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          echo "== after =="; df -h /
       - name: cargo test --workspace
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: cargo test --workspace
       - name: Release 构建 + 体积 KPI（SPEC：<50MB）
         run: |
@@ -53,7 +64,18 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p cogmem-server --features otlp
+      - name: Runner 磁盘清理 + 诊断（ld SIGBUS 首跑排查）
+        run: |
+          echo "== before =="; df -h /; free -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          echo "== after =="; df -h /
+      - name: cargo test（otlp）
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test -p cogmem-server --features otlp
 
   macos-build:
     name: macOS arm64 构建（SPEC §6 交叉打包目标）

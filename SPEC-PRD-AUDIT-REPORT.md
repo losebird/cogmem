@@ -692,3 +692,33 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   用量收费 / 一键部署四路抽查：幸存者均召回、副本均消失。
 - 证据：`.verify-evidence/2026-12-12-dedup-cleanup.md`、对映射
   `dedup-pair-ids.json`（均 gitignore 内）。
+
+## distill 记忆实体锚定补全（accept 落档钩子 + 回填范围扩展，2026-12-12 用户拍板）
+
+实体桥接覆盖缺口收口：锚定钩子此前只覆盖 observe（gate learn_semantic）与
+propose 路径，distill accept 落档被绕过；backfill 只扫 learning 单元，
+preference/fact 存量记忆（含本分诊新增 19 条）永不被锚定。实测缺口：46 条
+活跃未静音记忆中仅 2 条锚定、至少 5 条名命中实体未锚定。
+
+- **机制**：
+  - **创建钩子**：distill `decide()` is_new 分支 link_unit 后加 fail-soft
+    `anchor_memory_entities`（与 gate/propose 同实现同注释风格；锚定失败不
+    影响落档，回填可补）。merge 裁决新落档同分支覆盖。
+  - **回填扩围**：`unit_type='learning'` → `IN ('fact','preference','learning')`
+    （distill 枚举全集；文档块 context 文档路径自管不扫；muted/removed 不扫）。
+- **测试**：core 209 lib + 24 集成全绿（+1 `decide_accept_anchors_entities_by_name`：
+  直插候选 fixture accept → mentions 边；回填测试改写
+  `scans_memory_types_excluding_docs`：三类型全扫、context/静音不扫、幂等）；
+  server 22 目标全绿（graph_api 回填测试 learning+fact 双夹具 + 双边断言）。
+- **部署**：release 8m17s（mv 绕锁）；daemon 16428:60661 → 36784:51240
+  （started_at 与 exe mtime 一致）；MCP 进程会话侧已自行刷新（28368），未触碰。
+- **真实库活体**：回填首跑 `{scanned:46, anchored:9, edges_created:10}`——
+  9 单元/10 边逐条核看合理（AI Agent×4、MCP×2、小红书×1、一人公司×2 别名、
+  Claude Code×1；含本分诊 TARGET→AI Agent、#20→MCP、#31 一边两实体）；幂等
+  重跑 0/0；mentions 全边口径 319 → **329**。检索抽查：`q=一人公司` → 2 条
+  via_entity 归因（#17/#25——BM25 词面漏掉的别名命中单元，扩展增量价值实证）；
+  字面名记忆（AI Agent/MCP）BM25 已召回、扩展经 seen 去重无标签（预期）。
+- **边界（如实记录）**：distill 钩子未在真实库活体核验（pending=0 无新
+  accept），由单测证明（真实 decide() + 真实 SQLite）；match_entities 全表
+  扫描当前 75 实体无虞（欠账 #5 索引化仍缓）；扫描面 46 单元秒级。
+- 证据：`.verify-evidence/2026-12-12-dist-anchor-backfill.md`（gitignore 内）。

@@ -141,6 +141,13 @@ enum WriteCmd {
         mute: bool,
         resp: Sender<Result<MuteReport>>,
     },
+    /// 治理级 supersede：旧记忆被新记忆取代（演化链留痕；RYOW Outbox）。
+    MemorySupersede {
+        workspace_id: String,
+        memory_id: String,
+        superseded_by: String,
+        resp: Sender<Result<crate::memory::retrieval::SupersedeReport>>,
+    },
     /// 睡眠巩固周期（结晶 + Skill 晋升 + AI 晨报；RYOW Outbox）。
     Consolidate {
         workspace_id: Option<String>,
@@ -269,6 +276,21 @@ impl ActorHandle {
             workspace_id: workspace_id.to_string(),
             memory_id: memory_id.to_string(),
             mute,
+            resp,
+        })
+    }
+
+    /// 治理级 supersede：旧记忆被 superseded_by 取代（演化链 + RYOW）。
+    pub fn supersede_memory(
+        &self,
+        workspace_id: &str,
+        memory_id: &str,
+        superseded_by: &str,
+    ) -> Result<crate::memory::retrieval::SupersedeReport> {
+        self.call(|resp| WriteCmd::MemorySupersede {
+            workspace_id: workspace_id.to_string(),
+            memory_id: memory_id.to_string(),
+            superseded_by: superseded_by.to_string(),
             resp,
         })
     }
@@ -543,6 +565,22 @@ fn actor_loop(
                 resp,
             } => {
                 let r = handle_mute(&mut conn, &workspace_id, &memory_id, mute, &mut outbox);
+                drain_projections(&mut projections, &conn, &outbox);
+                let _ = resp.send(r);
+            }
+            WriteCmd::MemorySupersede {
+                workspace_id,
+                memory_id,
+                superseded_by,
+                resp,
+            } => {
+                let r = crate::memory::retrieval::supersede_semantic(
+                    &mut conn,
+                    &workspace_id,
+                    &memory_id,
+                    &superseded_by,
+                    &mut outbox,
+                );
                 drain_projections(&mut projections, &conn, &outbox);
                 let _ = resp.send(r);
             }

@@ -306,6 +306,7 @@ mod tests {
         assert_eq!(min_scope_for(&Method::GET, "/v1/fs/cat"), Some(Scope::ReadOnly));
         // Phase 3：治理动作仅 admin，提案队列只读
         assert_eq!(min_scope_for(&Method::POST, "/v1/memories/su_1/mute"), Some(Scope::Admin));
+        assert_eq!(min_scope_for(&Method::POST, "/v1/memories/su_1/supersede"), Some(Scope::Admin));
         assert_eq!(min_scope_for(&Method::POST, "/v1/proposals/prop_1/approve"), Some(Scope::Admin));
         assert_eq!(min_scope_for(&Method::GET, "/v1/proposals"), Some(Scope::ReadOnly));
         // P1b 首页只读聚合

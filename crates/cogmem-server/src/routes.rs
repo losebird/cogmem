@@ -61,6 +61,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/cognition/skill-match", post(cognition_skill_match))
         // Phase 3：记忆治理、提案批准与睡眠巩固
         .route("/v1/memories/{id}/mute", post(memory_mute))
+        .route("/v1/memories/{id}/supersede", post(memory_supersede))
         .route("/v1/proposals", get(list_proposals))
         .route("/v1/proposals/{id}/approve", post(approve_proposal))
         .route("/v1/sleep/run", post(sleep_run))
@@ -1239,6 +1240,44 @@ async fn memory_mute(
     let mute = body.mute.unwrap_or(true);
     let engine = state.engine.clone();
     let fut = tokio::task::spawn_blocking(move || engine.writer().mute_memory(&ws, &id, mute));
+    match fut.await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SupersedeBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    superseded_by: Option<String>,
+}
+
+/// `POST /v1/memories/{id}/supersede` — 治理级取代（admin）：旧记忆被
+/// `superseded_by` 取代，保留演化链（superseded_by 指针 + evolves/replaces 边）；
+/// RYOW 旧版即刻退出检索。与 mute（可逆隐藏、无链）互补：本动作是带链留痕的
+/// 状态迁移，供去重/规则纠错类治理使用。
+async fn memory_supersede(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Option<SupersedeBody>>,
+) -> Response {
+    let body = body.unwrap_or(SupersedeBody {
+        workspace_id: None,
+        superseded_by: None,
+    });
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let Some(superseded_by) = body.superseded_by.filter(|s| !s.trim().is_empty()) else {
+        return err(CogMemError::Invalid("superseded_by is required".into()));
+    };
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine
+            .writer()
+            .supersede_memory(&ws, &id, &superseded_by)
+    });
     match fut.await {
         Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(&report).unwrap())).into_response(),
         Ok(Err(e)) => err(e),

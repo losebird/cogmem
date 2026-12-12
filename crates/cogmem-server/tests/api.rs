@@ -666,6 +666,154 @@ async fn phase3_mute_scope_and_ryow_flow() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// 治理级 supersede：非 admin 403；缺 superseded_by 400；状态迁移 + 链报告；
+/// RYOW 旧版退出检索、幸存者仍可检索；已 superseded 再取代 409。
+#[tokio::test]
+async fn phase3_supersede_scope_and_chain_flow() {
+    let env = test_env();
+    let agent = env.state.tokens.agent_standard_token();
+    let admin = env.state.tokens.admin_token();
+    let app = router(env.state.clone());
+
+    // agent → 403（治理动作仅 admin）
+    let r1 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/su_x/supersede",
+            Some(agent),
+            None,
+            Some(json!({"workspace_id": "ws-sup", "superseded_by": "su_y"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+
+    // 两条主题完全不同的记忆（learn_semantic 会同主题自动 supersede，
+    // 夹具必须词面远离，避免相互取代）
+    let r_old = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-sup", "stream_id": "s1", "caller_id": "t",
+                "event_type": "human_edit", "actual_outcome": "客户偏好 PDF 报表格式",
+                "surprise_score": 0.9
+            })),
+        ))
+        .await
+        .unwrap();
+    let old_id = body_json(r_old).await["gate"]["semantic_unit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r_new = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/observe",
+            Some(admin),
+            None,
+            Some(json!({
+                "workspace_id": "ws-sup", "stream_id": "s1", "caller_id": "t",
+                "event_type": "human_edit", "actual_outcome": "仓库温湿度每日记录两次",
+                "surprise_score": 0.9
+            })),
+        ))
+        .await
+        .unwrap();
+    let new_id = body_json(r_new).await["gate"]["semantic_unit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(old_id, new_id);
+
+    // 缺 superseded_by → 400
+    let r0 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/memories/{old_id}/supersede"),
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-sup"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), StatusCode::BAD_REQUEST);
+
+    // 治理级取代 → 200 报告（留链）
+    let r2 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/memories/{old_id}/supersede"),
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-sup", "superseded_by": new_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let v = body_json(r2).await;
+    assert_eq!(v["memory_id"], old_id);
+    assert_eq!(v["superseded_by"], new_id);
+    assert_eq!(v["superseded"], true);
+
+    // RYOW：旧版即刻退出检索（q=PDF 不再命中 old_id）
+    let r3 = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/search?q=PDF&workspace_id=ws-sup",
+            Some(admin),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let hits = body_json(r3).await;
+    assert!(
+        !hits.to_string().contains(&old_id),
+        "superseded 旧版应即刻退出检索: {hits}"
+    );
+    // 幸存者仍可检索（q=温湿度 命中 new_id）
+    let r4 = app
+        .clone()
+        .oneshot(req(
+            "GET",
+            "/v1/search?q=温湿度&workspace_id=ws-sup",
+            Some(admin),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        body_json(r4).await.to_string().contains(&new_id),
+        "幸存者应可检索"
+    );
+
+    // 已 superseded 的旧版再取代 → 409
+    let r5 = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/v1/memories/{old_id}/supersede"),
+            Some(admin),
+            None,
+            Some(json!({"workspace_id": "ws-sup", "superseded_by": new_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), StatusCode::CONFLICT);
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 #[tokio::test]
 async fn phase3_proposal_approve_and_sleep_run_scopes() {
     let env = test_env();

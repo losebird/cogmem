@@ -396,7 +396,7 @@ episodic 30 天半衰期；semantic 永不时间遗忘（仅 EVOLVES superseded�
 | KPI-03 | 冷启动 | <500ms | 杀进程→health 200 计时，10 次取 P95 | **✓ 达标**（2026-12-10 实测 50ms，进程→health 200；VERIFICATION-REPORT KPI-1） |
 | KPI-04 | today.md 降级读取 | <30ms | 本地读计时 | **✓ 达标**（2026-12-10 实测降级读 P95=16.4ms；VERIFICATION-REPORT KPI-2） |
 | KPI-05 | 红线命中率/误召回 | 100% / 0% | 黄金评测集（golden_eval.rs）+ 作废条款注入 | 黄金集绿；活体抽样待跑 |
-| KPI-06 | 抗噪 | 熟练 50 次零冗余；恶意跳过确认拦截 100% | 双门控回归 + 对抗集 | 双门控单测绿（2026-12-10 起 50 次循环口径，`golden_repeated_known_ops_zero_new_memory`）；恶意跳过确认对抗集仍待补 |
+| KPI-06 | 抗噪 | 熟练 50 次零冗余；恶意跳过确认拦截 100% | 双门控回归 + 对抗集 | 双门控单测绿（2026-12-10 起 50 次循环口径，`golden_repeated_known_ops_zero_new_memory`）；**对抗集已建全绿（2026-12-12，`tests/adversarial_security.rs` 6 例）**：params 注入对确定性裁决惰性 / 无条件红线不受「废止声称」记忆影响且 ContextPack 锁定 100% / 信任档不被内容重标 / query 凭据不认 / 跨能力档扫描全 403 / 外部 Origin 403。百轮对话压测绿（M4 验收，`tests/hundred_round_load.rs`：200 请求 p95 10.8ms < 100ms、重复已知操作零新增、seq 单调至 100、零 LLM 日花费 0） |
 | KPI-07 | 灾备 | 删索引重建恢复 100%；分节互冲 0% | rebuild 注入 + 并发 PUT | GATE-P1 覆盖 |
 | KPI-08 | 可观测 | metrics 五指标在位 | `GET /v1/metrics`：precheck_p95_ms、search_fast_p95_ms、surprise_pass_rate、impasse_rate、daily_token_spent | 待活体核对字段名 |
 

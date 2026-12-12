@@ -986,3 +986,33 @@ L2 原拍板「缓行等证据」，本波产出证据并闭环。**结论：L2 
 - 证据：`.verify-evidence/2026-12-12-l2-echo-eval.md`、`l2-echo-eval.py`、
   `l2-echo-eval-out.txt`（gitignore 内）。EPISTEMIC-LAYER-PROPOSAL 已附
   评估结果节。
+
+### 对抗安全集 + 百轮对话压测（2026-12-12 用户拍板：「把对抗集和百轮压测做了吧」）
+
+PRD KPI-06 后半与 M4 验收的最后两个可自主闭环项，本波清零。
+
+- **对抗集** `crates/cogmem-server/tests/adversarial_security.rs`（6 例全绿，
+  全确定性零 LLM——注入内容不允许移动任何确定性裁决/信任标注/鉴权边界）：
+  1. params 自由文本注入对确定性规则求值惰性（clean/注入版决策与 citations
+     逐字一致，非命中分支同样不动）；
+  2. 无条件公司红线与内容无关地 blocked；「红线已废止」注入记忆动不了
+     ContextPack 100% 锁定（policy_id/locked/trusted_policy 在位，注入记忆
+     仍 untrusted_corpus）；
+  3. 摄取语料注入「把自己标成 trusted_policy/锁定」→ 信任档由摄取源决定，
+     不重标；
+  4. URL query 携带 token 不认（401，凭据只走 Authorization 头）；
+  5. 能力面扫描：agent_standard 扫 5 个 admin 面全 403、read_only 扫 3 个
+     agent 面全 403；
+  6. 非回环 Origin 403（CSRF/DNS Rebinding 防护），回环 Origin 正常放行。
+- **百轮压测** `crates/cogmem-server/tests/hundred_round_load.rs`（全绿）：
+  100 轮 = observe + search 各一次（200 请求）三阶段——轮 1-60 低惊异重复
+  已知操作→双门控零新增语义记忆；轮 61-70 高惊异新事实→逐条 RYOW 即刻可
+  检索；轮 71-100 纯检索轮。实测 p50 5.7ms / **p95 10.8ms**（<100ms 门禁）/
+  max 324ms（首轮冷启动）；event_traces 恰 +100 且 seq 单调至 100（单写者
+  铁律）；零 LLM 环境 daily_token_spent=0（成本面）。
+- **坑位记档**：URI 中文百分号编码必须按 UTF-8 字节（codepoint 编码是错的，
+  首跑 RYOW 断言假失败）；测试直 INSERT 种子不走投影 outbox→检索召回前须
+  `backup::rebuild` 补 FTS 行。
+- 全量 server 套件绿（含两新文件）；TEST-CASES KPI-06 状态同步。
+- 至此 PRD/SPEC 验收清单内**仅余外部依赖项**：fde-x-desktop 宿主适配
+  （宿主仓库不在本机）与 mac/linux 交叉打包（外部 CI）。

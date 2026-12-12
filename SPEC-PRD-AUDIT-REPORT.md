@@ -666,3 +666,29 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   memory_search 走 stdio JSON-RPC 不受影响。**非服务端缺陷**。
 - 证据：`.verify-evidence/2026-12-12-triage-execution.md`（gitignore 内）；
   分诊数据快照 `triage-data.json`。
+
+## accepted 集内部近重复清理（8 对静音 + RYOW 核验，2026-12-12 用户拍板）
+
+收口「分诊执行」审阅单附注 1：accepted 集内部 8 对近重复（#15≈#26 不做MVP、
+#16≈#27 首发大陆、#18≈#28 产品初心、#19≈#29 不做SaaS、#20≈#31 团队帮装、
+#21≈#30 一键部署、#22≈#32 服务商自动化、#23≈#33 用量收费——闸门在 accepted
+侧也放过重复）。零代码改动。
+
+- **机制选择**：既有 `POST /v1/memories/{id}/mute`（SPEC 已定义用户面：
+  ContextChips「不再召回」）。未用 supersede 的原因：`evolves::supersede`
+  三个调用点均系统驱动（gate 规则更新 / distill merge / draft 晋升），无
+  active-vs-active 直达端点；新增端点 = 扩 SPEC API 面，不静默做。mute 在
+  检索退出上功能等价（search / find_similar / ContextPack 的 muted=0 过滤
+  全覆盖）且可逆（mute=false 重投检索，RYOW SemanticUpsert）。
+- **幸存者规则**：信息量严格更大者留；仅措辞差异留先出者。留 #15（含
+  「做完再上线」+ 决断语气）/ #16 / #28（范围更全：从上架到日常运营）/
+  #19（「决策」决断）/ #20 / #30（多「或由团队协助」「自主运营」）/ #22 /
+  #23；静音 8 条副本（#26/#27/#18/#29/#31/#21/#32/#33）。
+- **执行**：REST mute ×8 → ok=8 fail=0（Writer Actor `MemoryMute` 命令 +
+  Outbox `SemanticRemove`）。
+- **核验**：SQL——8/8 muted=1 且 lifecycle 仍 active（可逆语义）、8/8 幸存者
+  未动、thread-origin 活跃未静音 54 → **46**；FTS——副本 0/8 残留（即刻退出
+  检索 = RYOW）、幸存者 8/8 在投影；检索（预编码 UTF-8）——MVP / SaaS /
+  用量收费 / 一键部署四路抽查：幸存者均召回、副本均消失。
+- 证据：`.verify-evidence/2026-12-12-dedup-cleanup.md`、对映射
+  `dedup-pair-ids.json`（均 gitignore 内）。

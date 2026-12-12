@@ -632,5 +632,11 @@ MCP 进程（35672）经实测不受文件删除影响（memory_search ok:true�
   也提取；CogMem 有——routine → skip_known 零新增）。
 - **观察（不动 SPEC/PRD 功能，仅记录）**：Nowledge 的语义级认识论标注（谁说的/
   采纳没有/能否断言）是 CogMem 当前没有的层——CogMem 溯源是结构化的
-  （lineage 边/trust_tier/metadata_json），非语义标注。thread 提取若要对齐
-  Nowledge 单条质量需蒸馏层，属功能边界议题，留待用户拍板，本记录不实施。
+  （lineage 边/trust_tier/metadata_json），非语义标注。
+- **补充勘误（同日追查，修正当日「需蒸馏层」表述）**：SPEC/PARITY 定义的蒸馏层
+  （P4 逐消息蒸馏，「记忆质量的闸门」）**已存在且在真实库跑过**——63 threads /
+  4005 消息 → 蒸馏队列 63/63 done → 69 候选（55 条 LLM 裁决）→ 37 accepted、
+  **32 pending 待分诊**。pending 候选质量为蒸馏级（分型+归属段落，Nowledge 级），
+  但自带垃圾：CRM/ERP/OA 事实近重复 ×3、混入 2 条其他 agent 会话的系统提示词
+  片段——三选一分诊闸门正是为此设。前文「原始片段」是活跃记忆层（消息级捕获），
+  非蒸馏层产物。**下一步 = 分诊消费 32 条 pending（既有功能，零改动）**。

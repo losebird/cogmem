@@ -1132,3 +1132,29 @@ load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相�
   Dice 降档）；core 216+24+3、server 26 二进制全绿。
 - **活体**：部署 38468:61469；端点 200 形状正确（真库 0 技能——向量路径
   由集成测试背书；不为演示往真库写测试技能，回填落库由测试断言）。
+
+### 条文小件拼盘（2026-12-12 用户指示：「继续处理剩余缺口」）
+
+在册字面缺口三件清零 + 两个 KPI 活体状态清零。
+
+- **C5 VFS /entities/ 投影**（SPEC §3.1.4 点名）：根节点 + 实体列表 +
+  `render_entity`（规范名/类型/别名/match_keys/xref 含 verified 态）+
+  未知实体 NotFound 诚实；UI VfsPanel 增 /entities 入口（泛型渲染自动
+  继承，活体 75 条目）。测试 `vfs_entities_projection`。
+- **C19 embedding 档降级指示**：`/v1/health` 增 `embedding {configured,
+  model}`（只暴露模型名，key/base 不露）；UI 状态行 `Zero-LLM · Embedding:
+  on/off`；活体 configured=true（embeddinggemma-2:740m）。测试两处断言。
+- **C20 fs_cat 分页**：`cat_page(offset)` 单页仍 ≤200 行 / 24KB ReadBudget
+  硬顶（SPEC §3.1.4 保护不变）；REST/MCP `offset` 透传；VfsPanel 分页条
+  （截断标记出现才显示）。测试 `cat_page_offset_window`；活体 page0≠page5。
+- **KPI-05 活体抽样**（真 daemon 只读）：active 公司 deny 红线 context-pack
+  100% 注入 + precheck blocked+citations（policy_id 引用在位）；误召回 0%
+  侧由黄金集背书（真库无 superseded/expired 政策可抽样）。TEST-CASES 状态
+  清零。
+- **KPI-08 活体核对**：/v1/metrics 五字段名全在位 + daily_token_spent=0。
+  TEST-CASES 状态清零。
+- **坑复现记档**：中文 argv GBK 坑再犯（context-pack query 改 ASCII——政策
+  注入与 query 无关）；原生 python 与 bash 的 /tmp 双命名空间坑再犯（改
+  字面量/仓库路径）。两坑均已有记忆条目，属脚本撰写疏忽非新坑。
+- 验证：core 218+24+3、server 26 二进制全绿；i18n 763 键对称；tsc 0；
+  vite 新 bundle；部署 20556:64094 活体全过。

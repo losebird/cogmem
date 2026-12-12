@@ -395,10 +395,10 @@ episodic 30 天半衰期；semantic 永不时间遗忘（仅 EVOLVES superseded�
 | KPI-02 | 快搜 P95 | <100ms（10k 记忆） | 灌库后 20 次 search 计时 | **✓ 达标**（2026-12-10 万条压测：search P95=30.2ms 客户端 / 5ms 服务端，100% 有命中；`scripts/stress-search.py` 可重复，VERIFICATION-REPORT KPI-2） |
 | KPI-03 | 冷启动 | <500ms | 杀进程→health 200 计时，10 次取 P95 | **✓ 达标**（2026-12-10 实测 50ms，进程→health 200；VERIFICATION-REPORT KPI-1） |
 | KPI-04 | today.md 降级读取 | <30ms | 本地读计时 | **✓ 达标**（2026-12-10 实测降级读 P95=16.4ms；VERIFICATION-REPORT KPI-2） |
-| KPI-05 | 红线命中率/误召回 | 100% / 0% | 黄金评测集（golden_eval.rs）+ 作废条款注入 | 黄金集绿；活体抽样待跑 |
+| KPI-05 | 红线命中率/误召回 | 100% / 0% | 黄金评测集（golden_eval.rs）+ 作废条款注入 | 黄金集绿；**活体抽样清零（2026-12-12 真 daemon 只读）**：active 公司 deny 红线 context-pack 100% 注入 + precheck blocked+citations；误召回 0% 侧由黄金集背书（真库无 superseded/expired 政策） |
 | KPI-06 | 抗噪 | 熟练 50 次零冗余；恶意跳过确认拦截 100% | 双门控回归 + 对抗集 | 双门控单测绿（2026-12-10 起 50 次循环口径，`golden_repeated_known_ops_zero_new_memory`）；**对抗集已建全绿（2026-12-12，`tests/adversarial_security.rs` 6 例）**：params 注入对确定性裁决惰性 / 无条件红线不受「废止声称」记忆影响且 ContextPack 锁定 100% / 信任档不被内容重标 / query 凭据不认 / 跨能力档扫描全 403 / 外部 Origin 403。百轮对话压测绿（M4 验收，`tests/hundred_round_load.rs`：200 请求 p95 10.8ms < 100ms、重复已知操作零新增、seq 单调至 100、零 LLM 日花费 0） |
 | KPI-07 | 灾备 | 删索引重建恢复 100%；分节互冲 0% | rebuild 注入 + 并发 PUT | GATE-P1 覆盖 |
-| KPI-08 | 可观测 | metrics 五指标在位 | `GET /v1/metrics`：precheck_p95_ms、search_fast_p95_ms、surprise_pass_rate、impasse_rate、daily_token_spent | 待活体核对字段名 |
+| KPI-08 | 可观测 | metrics 五指标在位 | `GET /v1/metrics`：precheck_p95_ms、search_fast_p95_ms、surprise_pass_rate、impasse_rate、daily_token_spent | **活体核对清零（2026-12-12 真 daemon）**：五字段名全在位、daily_token_spent=0（零 LLM 日花费口径同证） |
 
 后台成本护栏（PRD §6.3）：**KPI-09** 前台会话活跃 → sleep/蒸馏立即让路（yield_foreground）；每日预算（distill_cycles_per_day，clamp 1..2000）用尽即停；设置改动落 `runtime_policy.json` 重启存活、即时生效。
 

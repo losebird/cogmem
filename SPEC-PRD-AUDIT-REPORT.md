@@ -1016,3 +1016,31 @@ PRD KPI-06 后半与 M4 验收的最后两个可自主闭环项，本波清零�
 - 全量 server 套件绿（含两新文件）；TEST-CASES KPI-06 状态同步。
 - 至此 PRD/SPEC 验收清单内**仅余外部依赖项**：fde-x-desktop 宿主适配
   （宿主仓库不在本机）与 mac/linux 交叉打包（外部 CI）。
+
+### 宿主适配验证（2026-12-12 用户拍板：「宿主适配，可以直接用 Claude Code 和 antigravity 来做验证」）
+
+A6（fde-x-desktop 宿主仓库不在本机）的替代验证路径：用本机真实宿主
+Claude Code 与已装 Antigravity 验适配契约。**Claude Code 侧全活体，
+Antigravity 侧协议级 + paste-ready 工件。**
+
+- **Claude Code（全活体）**：本会话挂载形态 `~/.claude.json` mcpServers.
+  cogmem = stdio `target/release/cogmem.exe --mcp`；daemon 两次重启后工具
+  持续可用（发现经 runtime.json 重启透明）；工具面活体 11 项 == SPEC §4.2
+  清单；observe_hook E2E：UserPromptSubmit→turn、PostToolUse→tool_result
+  落档（caller_id=claude-code），fail-open 两路 exit 0。
+- **Antigravity（协议级 + 工件）**：本体已装
+  （`%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe`）；其用户配置为空
+  （IDE 未配置过），UI 内连接需用户在 MCP 面板一次性粘贴配置——交付
+  `adapters/antigravity/`（mcp.json + README）paste-ready 工件。线协议级
+  已验：双独立 MCP 客户端 NDJSON 握手（initialize → tools/list →
+  tools/call），工具面 == SPEC 清单；**跨宿主共享**（PRD 旅程 5）：A
+  `memory_propose` → B `memory_search` 即刻命中。
+- **E2E 收编**：`scripts/host-adapters-e2e.py`（隔离双 home：hook 段走 daemon
+  HTTP、MCP 段进程内直开引擎，避免多进程同写一库锁争用）全绿：
+  `E2E RESULT: PASS`。
+- **架构事实记档**：MCP stdio 模式是进程内直开引擎（Engine::open(home)，
+  main.rs:55-77），非 HTTP 客户端——隔离验证须用独立 home。
+- 诚实边界：Antigravity「UI 内连接成功」需用户手动一步确认；本波闭环的是
+  适配契约（线协议/工具面/observe 通道/跨宿主共享），非 IDE 操作自动化。
+- 至此 A6 的 fde-x-desktop 专项仍阻塞（宿主仓库外部），但「多宿主接入」
+  产品主张（PRD 定位：同时支持 Claude Code、Cursor 等）已有双宿主实证。

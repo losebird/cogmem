@@ -341,7 +341,9 @@
 
 > **2026-12-12 复核按语**：本表为 2026-12-11 快照——#1（视觉断点续跑）、
 > #2（解析链看门狗自愈 a59cbf7）、#3（关系治理深化 1934e8f）均已于
-> 同日实施，见各自专节；#4（回填节流）经规模化探针实测清零。其余
+> 同日实施，见各自专节；#4（回填节流）经规模化探针实测清零；#8
+> （mac/linux CI 打包）经 release.yml 矩阵首跑全绿实证（48994071123，
+> 四平台工件上传；未签名姿态——签名/公证如需另立专题）。其余
 > 仍按触发器/外部约束在册。
 
 清理波本身：target/release 旧备份 exe 删除 10 个（≈510MB，仅余运行中 cogmem.exe）；
@@ -1327,3 +1329,60 @@ load_artifact 零生产调用者）。本波把回读面接进 VFS 单一真相�
 - **流程教训（记档）**：本波菜单曾依据过期盘点表把 #2 当「最后实体
   代码项」提出——欠账结论必须以审计报告各波专节核对在先（专节优先
   于 dated 快照）。
+
+### 推送 + CI 首跑验证波（2026-12-12 用户拍板：「推送 origin + CI 首跑验证（推荐）」）
+
+205 commits 长期未推送（origin/main 落后）——CI 四 job 与 Release
+打包矩阵只在 push/PR 触发，「门禁已盯」实为休眠。本波：推送前凭据
+扫描 → 推送 → 首跑诊断修复链 →（终审受账户计费阻断，待用户处理）。
+
+- **推送前扫描**：历史从未入敏感文件（唯一命中为 credentials.rs
+  源码文件名）；工作树字面量扫描 2 处命中均人工核验为假夹具
+  （顺序占位字符/AWS 文档示例键）；.gitignore 覆盖 .env/
+  .verify-evidence。推送遇网络瞬断两次重试成功；随后 443 不可达
+  ~6 分钟，耐心重试环（12×2min 退避）第 3 次成功。
+- **CI 首跑诊断修复链（六笔）**：
+  1. `f935419` debug=1（line-tables-only）——单独不足以止血；
+  2. `ad6f7ef` 磁盘清理 + 测试步限流 CARGO_BUILD_JOBS=2 + df/free
+     取证——**otlp job 转绿，SIGBUS 时代结束**。根因：runner RAM
+     7.7Gi（free 6.3Gi），dev 全量调试符号（hawdb/axum/tokio 依赖
+     树 × 26 测试二进制）并行链接致 collect2/ld SIGBUS，崩溃二进制
+     每轮随机——资源耗尽特征；
+  3. `5593755` Release linux-x64 装 Tauri v2 GTK 依赖——矩阵 linux
+     项转绿（glib-sys 找不到 glib-2.0）；
+  4. `fff38d2` 主 job 装 GTK 依赖——workspace 含 apps/desktop
+     （cogmem-desktop），cargo test --workspace 在 ubuntu 需 GTK；
+     desktop 测试为实质行为测试（runtime.json 契约/sidecar 日志/
+     端口重连），保留全量覆盖而非 exclude；
+  5. `ea06c76` hawdb 特性裁剪 default-features=false——cogmem 只用
+     基础 Cypher 查询；裁掉 full-text-search（自带 SQLite FTS5
+     投影，不用；jsonschema 0.61 regex 锁正是它带的）/graph-
+     analytics/vector-search/background-maintenance（config 显式关
+     闭 + 自驱 checkpoint 线程）；win -620KB；
+  6. `cba491b` opt-level="s"——裁剪后 Linux 仍越线 0.66MiB
+     （53,122,864 vs 52,428,800）；**win 实测 51,042,816 →
+     35,527,680B（-30%）**；探针对照：first-write +1%、merge-scan/
+     overview/list 噪声内、anchor +6-18%、search +8-25%（历轮波动
+     范围内；SQLite C 侧 FTS 主体不受 cargo opt-level 影响）→ 保留。
+- **Release 打包矩阵（P10，v2 #8 实证）**：48994071123 **四平台
+  全绿**——windows-x64 NSIS 38m55s / macos-arm64 6m55s / macos-x64
+  7m9s / linux-x64 21m55s；工件：NSIS 18.07MB、AppImage+deb
+  132.09MB、dmg 25.33/22.80MB。裁剪树 49002190739 复核全绿。早前
+  windows-x64「失败」系 fail-fast 连带取消，非独立失败。
+- **CI 稳态证据**：ui-kit / macOS arm64（含体积 KPI）/ otlp 各轮
+  全绿；主 job workspace 测试 ubuntu 全绿（第三轮起，含 desktop）。
+  Linux 体积轨迹：51.29 → 50.66（裁剪）→ 投影 ~35.5 MiB（opt=s，
+  按 win 实测 -30% 折算，待 CI 终审）。
+- **终审阻断（需用户处理）**：cba491b 的 CI（49007056643）与
+  Release（49007056586）4 秒被拒——**账户计费失败或消费限额**
+  （"recent account payments have failed or your spending limit
+  needs to be increased"）。账户恢复后 `gh run rerun 49007056643`
+  + Release 矩阵重跑即可终审；此前全部本地证据（410/0、探针、
+  win 体积）不受影响。
+- **部署活体**：20404:58341（opt=s + 裁剪二进制 33.88 MiB）；
+  health 5ms、backfill 18ms@294、overview 29ms。
+- **验证**：workspace 34 二进制 410/0（裁剪后与 opt-level 后各复核
+  一轮）；探针 #7 稳态表见修复链第 6 条。
+- **坑记档**：GitHub 出站瞬断/不可达窗口期——push 须带退避重试环；
+  每次 push 重复触发 Release 矩阵，旧轮需手动 cancel 省 runner
+  时间（本波取消 3 轮重复）。

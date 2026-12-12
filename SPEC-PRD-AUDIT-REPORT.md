@@ -912,3 +912,36 @@ bulk RYOW 波次量化的 5 条真死行（from=removed，含 #31 的 3 条）�
 - **请求拍板**：L1 做不做；存量回填（台账反推，幂等）还是只对新记忆生效；
   L2/L3 搁置认可。
 - 本波零代码改动。悬空边处置决策（保留+文档化）已 appended 于 bulk RYOW 节。
+
+### L1 认识论归因实施（2026-12-12 用户拍板：「做 L1 + 存量回填」）
+
+EPISTEMIC-LAYER-PROPOSAL L1 落地波次（9 文件 +415/-5，零迁移零 LLM）：
+
+- **数据形态**：`metadata_json.epistemics = {speaker, adoption, basis}` 加性
+  扩展（`set_epistemics` 只增键不覆盖既有 metadata，坏 JSON 空底座兜底）。
+  speaker ∈ user/document/note/observed（assistant_echo 留 L2 语义位）；
+  adoption ∈ human_accepted/digest_promoted/gate_learned/proposed/ingested。
+- **五个生产点**（创建/转正直写，比提案多一处——propose 快记）：
+  distill 分诊 accept → user/human_accepted（basis 带 candidate_id/msg_seq）；
+  惊异门控学习 → observed/gate_learned（basis 带 trace_id/event_type）；
+  快记捕获 → note/proposed（basis 带 origin）；批审转正 → adoption 升
+  digest_promoted（speaker/basis 保留，旧草稿 note 底座补齐）；文档入库 →
+  document/ingested（basis 带 document_id）。
+- **存量回填**：`backfill_epistemics` 确定性反推（优先级 distill >
+  document_id > gate > note:// > observe://；不可判诚实跳过不猜），
+  first-write-wins 保护进阶态，幂等；端点 `POST /v1/memories/epistemics-backfill`
+  （admin 档自动覆盖）。真实库 294 条：**293 标注 / 1 不可判**（fulltest.md
+  旧 chunk 缺 document_id——早期测试入库，如实留空），分布与预计算预测
+  完全一致；幂等重跑零写入。
+- **消费面（本波=列表端点）**：`GET /v1/memories` items 增 `epistemics`
+  字段（无标注诚实 null）。**SearchHit/ContextPack 标签缓行**——L1 的
+  speaker 对 distill 是结构性 user，检索侧标签的增量价值要等 L2 之后才
+  真实显现（触发条件已在提案写明），避免为不存在的信息差加噪检索响应。
+- **验证**：core 215+24 / server 全绿（新：backfill 派生+跳过+幂等、promote
+  归因、decide 归因断言、端点 403/200/列表消费面/不可判 null 全链测试）；
+  隔离活体 observe→gate_learned、propose→note/proposed、first-write-wins
+  零写入全过；部署 18384:59489 后真实库回填+分布对账闭环。
+- **新坑记档**：python print 的 ✓/→ 在 GBK 控制台 UnicodeEncodeError 崩溃
+  （assert 已过但退出码非零）——验证脚本一律 ASCII 标记；已并入记忆 #6。
+- 证据：`.verify-evidence/2026-12-12-l1-epistemics.md`、
+  `run-epistemics-verify.sh`（gitignore 内）。L2/L3 维持搁置（触发条件见提案）。

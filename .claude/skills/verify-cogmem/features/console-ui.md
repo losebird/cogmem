@@ -5,7 +5,12 @@
 （rust-embed），数据一律走 `/v1` 鉴权 API。
 
 **外壳渲染已于 2026-12-07 用 headless Chrome 实测跑通**（六模块全部出现在 DOM）。
-**带令牌的数据渲染未验证**——证据见 `.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。
+**带令牌的数据渲染已于 2026-12-13 用 CDP 方法实测跑通**（无令牌 401 错误 vs
+带令牌审阅队列渲染种子提案，6/6 断言）——证据见
+`.verify-evidence/2026-12-07-ont-pre-cli-ui.md` 与
+`.verify-evidence/2026-12-13-ont5-cli5-ui5.md`。
+**注意 UI 已演进**：12-07 的六模块名与 "Bearer Token" 输入框形态已过时，
+现行导航见下文配方。
 
 ## Sub-features
 
@@ -14,8 +19,12 @@
   **已实测**（headless Chrome dump-dom，六个名字全在 DOM 里）。
 - `UI-3` 数据经鉴权 API：所有真相数据走 `/v1`，Bearer 能力分级不变。已实测（无 token 401）。
 - `UI-4` 前端改动需重建：改 `packages/ui-kit` 后必须 `npm run build` 再 `cargo build`。
-- `UI-5` 令牌注入：用户把 token 粘进页面的 "Bearer Token" 输入框，存
-  `localStorage` 的 `cogmem.token`。**未实测**（headless 无法写 localStorage）。
+- `UI-5` 令牌注入：token 存 `localStorage` 的 `cogmem.token`（`api.ts`），
+  每个 fetch 带 `authorization: Bearer`。**2026-12-13 已实测**（CDP
+  `addScriptToEvaluateOnNewDocument` 写入，见配方）：无令牌 →
+  `操作失败: missing or invalid bearer token`；带令牌 → 批量审阅徽章
+  `1` + `待处理：提案 1` + 队列行渲染种子提案。旧 "Bearer Token 输入框"
+  形态已随 UI 演进消失，别再按它断言。
 
 ## How to get to it (user POV)
 
@@ -63,12 +72,33 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例。
   **边界**：headless CLI 写不了 `localStorage`，所以**没有注入令牌**，证明的是静态外壳
   渲染出六模块，**不是**带数据渲染。别把它当成 UI 全通。
 
-- **令牌怎么进页面（UI-5）** —— 这个曾经的"未解前提"已查明：
-  `packages/ui-kit/src/App.tsx:52` 有 `placeholder="Bearer Token"` 的输入框，
-  用户手动粘贴，存 `localStorage` 的 `cogmem.token`（`api.ts:7,21`），
-  之后每个 `fetch` 带上 `authorization: Bearer`（`api.ts:42`）。
-  页面**不会**自动获得令牌。要在浏览器里证明数据渲染，得先想办法写入 localStorage
-  （Playwright 的 `addInitScript`，或手动在 devtools 里 `localStorage.setItem`）。
+- **带令牌数据渲染（UI-5，2026-12-13 实测方法）** —— headless CLI 写不了
+  localStorage 的死结用 **CDP** 解（node 22 内置 WebSocket，零下载）：
+
+  1. 种子数据：observe 一条独特 token 的记忆 + propose 一条 policy 提案
+     （reason 设独特字符串，如 `ui5 seed`）+ `POST /v1/onboarding/complete`
+     （公开端点——fresh profile 会被首启向导门挡住）。
+  2. `chrome --headless=new --remote-debugging-port=0 --user-data-dir=<临时>`
+     拉起，stderr 解析 `DevTools listening on ws://…`。
+  3. CDP：`Target.createTarget` → `Target.attachToTarget {flatten:true}` →
+     **navigate 之前** `Page.addScriptToEvaluateOnNewDocument` 写
+     `localStorage.setItem('cogmem.token', <TOKEN>)` → `Page.navigate` 到
+     `/ui` → 等 `readyState=complete` 再 +3.5s（SPA 异步 fetch）→
+     `Runtime.evaluate` 取 `document.body.innerText` 断言 →
+     `Page.captureScreenshot` 存证。令牌只经环境变量进脚本，不落输出。
+  4. 对照跑无令牌 case，断言两侧差异。
+
+  可观察结果（实测 6/6）：
+
+  | 断言 | 无令牌 | 带令牌 |
+  |---|---|---|
+  | 鉴权错误 | `操作失败: missing or invalid bearer token` | 无 |
+  | 审阅徽章/摘要 | 无 | 徽章 `1` + `待处理：提案 1 · 裁决 0 · 技能待重验 0` |
+  | 审阅队列 | — | 点进「批量审阅」：`提案 (1)` tab + 行 `policy \| <reason> \| 0.50 \| <ts>` |
+  | 连接指示 | — | `● 已连接 v0.1.0`，无断连横幅 |
+
+  脚本范本：`cdp_ui5.mjs`（2026-12-13，chat-scratch 有副本；要点已全在上文）。
+  面板内点导航用 JS：找 `textContent.trim()==='批量审阅'` 且可见的元素 `.click()`。
 
 ## Gotchas
 
@@ -86,4 +116,12 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例。
 - **端口是动态的**（`--port 0`），每次运行都不同。给用户/浏览器的 URL 必须从
   本次 `runtime.json` 读，不能写死。
 - **仅绑 127.0.0.1**，从别的机器打不通是设计如此，不是 bug。
-- UI-5（带令牌的数据渲染）未实测。
+- **UI 结构随波次演进，断言别用旧快照**：12-07 的六模块名（上下文胶囊等）
+  与 "Bearer Token" 输入框在现版已不存在；现行导航含
+  首页/知识/记忆/会话/蒸馏队列/资料/图谱/知识库/AI/技能/上下文/身份/控制台/
+  工作区/批量审阅/行动建议/中断卡片/系统/设置/红线试跑。写断言前先
+  dump 一次 DOM 看现状。
+- **fresh profile 有首启向导门**（onboarding status `fresh: true` 时向导优先）：
+  数据渲染验证前先 `POST /v1/onboarding/complete`（公开端点），否则测到的是向导。
+- **审阅队列的"理由/标题"列显示的是提案 `reason` 字段**，不是 payload 里的
+  title——种子数据要让 reason 独特好断言（payload title 在展开行里）。

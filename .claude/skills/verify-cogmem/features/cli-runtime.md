@@ -6,7 +6,9 @@
 
 **本功能已于 2026-12-07 端到端实测跑通**（CLI-2/3/4 全部验证，含降级路径），
 证据见 `.verify-evidence/2026-12-07-observe-ryow.md` 第 5 节与
-`.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。**CLI-5（llm-setup）未实测。**
+`.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。
+**CLI-5（llm-setup）已于 2026-12-13 实测**（含错误路径），证据见
+`.verify-evidence/2026-12-13-ont5-cli5-ui5.md`。
 
 ## Sub-features
 
@@ -16,6 +18,9 @@
 - `CLI-4` **降级召回**：守护进程不可用/超时 → 回落 `$HOME/cache/today.md`，恒不失败。
   已实测：杀进程后 1 秒内返回缓存、exit 0（上限 2000ms）。
 - `CLI-5` 凭据写入：`cogmem-cli llm-setup`，key 从 stdin 读，0600 落盘，绝不回显。
+  **2026-12-13 已实测**：stdout/stderr 零 key 泄漏、credentials.json 内容核验、
+  空 key / 非法 provider 均 exit 1 且不覆盖既有文件。0600 是 unix 分支，
+  Windows 无等价权限面（边界如实）。
 
 ## How to get to it (user POV)
 
@@ -80,14 +85,27 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例；`$VHOME` 是本次�
   可观察结果：仍退出 0（回落到无缓存的空结果），**不阻塞**。
   单测 `recall_degrades_without_runtime_json` 覆盖了这条，但**真实二进制上未实测**。
 
-- **凭据写入（CLI-5）**：
+- **凭据写入（CLI-5）** — 用一个**独立临时 home**（不需要 daemon，假凭据
+  也不该进验证实例的 home）：
 
   ```bash
-  echo "sk-test-key" | ./target/release/cogmem-cli.exe --home "$VHOME" llm-setup --provider deepseek
+  VH_CLI=/tmp/cogmem-cli5 && rm -rf "$VH_CLI" && mkdir -p "$VH_CLI"
+  echo "sk-fake-verify-key-000" | ./target/release/cogmem-cli.exe \
+    --home "$VH_CLI" llm-setup --provider deepseek > /tmp/ls_out.txt 2> /tmp/ls_err.txt
+  echo "exit=$?"
+  grep -c "sk-fake-verify-key-000" /tmp/ls_out.txt /tmp/ls_err.txt   # 都应为 0
   ```
 
-  可观察结果：stdout **不含** key 明文；`$VHOME` 下凭据文件权限 0600。
-  证明"凭据零明文"要看落盘文件，不能只看 stdout。
+  可观察结果（实测）：exit 0；stdout 只有提示语 + 路径 + 参数回显
+  （`provider=deepseek reflex=deepseek-flash synthesis=deepseek-v4-pro …`），
+  **不含 key**；`$VH_CLI/credentials.json` 落盘，`api_key`/`provider`/
+  `reflex_model`/`synthesis_model` 内容核验通过（比对不回显）。
+
+  **错误路径**：空 stdin → `Error: API key 为空，未写入`、**exit 1**、
+  不覆盖既有文件；`--provider openai` → `Error: 不支持的 provider`、exit 1。
+
+  **边界**：0600 权限是 `cfg(unix)` 分支——Windows 上无等价权限面，
+  这条断言只在 unix 成立；"重启 daemon 后生效"是 CLI 自述，未在此验证。
 
 ## Gotchas
 

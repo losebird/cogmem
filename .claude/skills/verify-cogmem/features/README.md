@@ -46,10 +46,10 @@
 | ID | 功能 | 文件 | 实测状态 |
 |---|---|---|---|
 | MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性；2026-12-13 复测脱敏/索引覆盖/溯源，增补 MEM-9 文档章节树） |
-| ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（2026-12-13 增补 ONT-7 账号切换受控刷新；ONT-5 仅空路径） |
+| ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（2026-12-13 增补 ONT-7 受控刷新；ONT-5 非空推导闭环并修复契约断裂） |
 | PRE | 行动预检与 Impasse 仲裁 | [precheck-impasse.md](precheck-impasse.md) | 已跑通（PRE-1~7） |
-| CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级） |
-| UI | `/ui` 控制台 | [console-ui.md](console-ui.md) | 外壳已跑通，带数据渲染未测 |
+| CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级；2026-12-13 增补 CLI-5 llm-setup 含错误路径） |
+| UI | `/ui` 控制台 | [console-ui.md](console-ui.md) | 已跑通（外壳 + 2026-12-13 带令牌数据渲染，CDP 方法） |
 
 全部五个功能于 2026-12-07 在隔离 `--home` 上实测，证据见
 `.verify-evidence/2026-12-07-observe-ryow.md` 与
@@ -61,8 +61,11 @@ MEM-7 索引覆盖、MEM-8 命中溯源、MEM-4 扩展结构化脱敏，证据�
 同日 C22/R9 缺口清零波增补 ONT-7（账号切换受控刷新）与 MEM-9（docx/pptx
 章节树），配方在隔离实例实测，证据见 `.verify-evidence/2026-12-13-c22-r9.md`。
 
-**仍未覆盖的**（别当成已验证）：ONT-5 非空提案推导、UI 带令牌的数据渲染、
-CLI-5 llm-setup。各功能文件的 Gotchas 里标了对应条目。
+**2026-12-13 地图清零**：原「仍未覆盖」三项（ONT-5 非空推导、UI 带令牌
+数据渲染、CLI-5 llm-setup）全部实测闭环，证据见
+`.verify-evidence/2026-12-13-ont5-cli5-ui5.md`；ONT-5 验证过程中发现并修复
+link 提案生产/消费契约断裂（payload 缺 from_field/to_field，批准 400）。
+五个功能文件现无已知未测子项——UI 结构随波次演进，断言前先 dump DOM 看现状。
 
 **清理纪律（血泪）**：绝不用 `taskkill //IM cogmem.exe` 按进程名清理。宿主会话挂载的
 `cogmem.exe --mcp` 就是这么被误杀的——它不监听端口、不写 `runtime.json`，按名字清理

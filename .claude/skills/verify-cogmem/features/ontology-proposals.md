@@ -8,6 +8,8 @@ agent 不能直接改企业规则，只能**提案**；管理员批准后规则�
 证据见 `.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。
 **2026-12-13 增补 ONT-7**（账号切换受控刷新，PRD P0 L1 的 C22 缺口清零波），
 隔离实例实测，证据见 `.verify-evidence/2026-12-13-c22-r9.md`。
+**同日 ONT-5 非空推导实测闭环**（并修复 link 提案契约断裂），证据见
+`.verify-evidence/2026-12-13-ont5-cli5-ui5.md`。
 
 ## Sub-features
 
@@ -17,8 +19,10 @@ agent 不能直接改企业规则，只能**提案**；管理员批准后规则�
   单调门禁复验 → 落档 active。已实测：返回 `lifecycle_state: "active"` + `policy_id`。
 - `ONT-4` 权限边界：`agent_standard` 令牌打 approve → `403`
   `{"error":"token scope too low (need Admin)"}`。已实测。
-- `ONT-5` 提案链接：`POST /v1/ontology/propose-links` 由已有实例推导候选关系。
-  **仅走通空路径**（空库返回 `{"count":0,"proposals":[]}`），非空推导未验证。
+- `ONT-5` 提案链接：`POST /v1/ontology/propose-links` 由跨系统共享字段名推导
+  候选关系（`relation: same_field_name`，签名幂等）。**2026-12-13 已实测**
+  （推导→幂等→批准→world_links 全链）；首轮活体暴露生产/消费契约断裂
+  （payload 缺 `from_field`/`to_field`，批准 400），已修复并加端到端契约测试。
 - `ONT-6` 本体检视：`GET /v1/ontology/inspect`。已实测，返回
   `{active_policies, canonical_entities, objects, pending_proposal_list, pending_proposals}`
   —— 注意 `active_policies` 与 `pending_proposals` 是**整数计数**，不是数组。
@@ -152,6 +156,24 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor。
   - 反向对照：第二次若改 `risk_level: "critical"`（收紧），应被接受、
     `relaxations_rejected` 为空。
 
+- **非空链接推导（ONT-5）** — 先 `/v1/ontology/sync` 两个**不同** `system_id`
+  各一个对象、共享一个字段名（如 crm.customer 与 erp.client 都带 `tax_id`），
+  再打：
+
+  ```bash
+  curl -s -X POST "$A/v1/ontology/propose-links" -H "authorization: Bearer $TOKEN" \
+    -H 'content-type: application/json' --data-binary @"$BODY_FILE"
+  # body: {"workspace_id":"ws-verify-ont"}
+  ```
+
+  可观察结果（实测）：`{"count":1,"proposals":[{"proposal_id":"prop_…",
+  "field":"tax_id","from_system":"crm","to_system":"erp",…}]}`；
+  `/v1/proposals` 里 `kind=link`、`status=pending`、`confidence=0.5`、
+  payload 含 `sig`/`from_field`/`to_field`/`relation=same_field_name`；
+  **重跑 count=0**（签名幂等）；批准（ONT-3 配方）→
+  `{"applied":true,"result":{"created":true,"link_id":"lnk_…"}}`，
+  `world_links` 落行（`origin='proposal'`）。空库路径仍返回 `count:0`。
+
 ## Gotchas
 
 - **批准必须带 `workspace_id`，否则静默查错库。** `approve_proposal` 缺省时回落到
@@ -186,3 +208,7 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor。
 - **ONT-7 跑完记得清**：`/v1/ontology/sync` 还会连带 `skills::revalidate`（翻版本
   标志，无新行）。测试工作区的 `world_objects` / `world_actions` / `world_links`
   三表行用完即删，别留在真库里。
+- **ONT-5 推导只跨系统**：同 `system_id` 的对象对不推导；共享字段有 denylist
+  （`id` 等通用名不参与）。fixture 用业务字段（`tax_id`）最稳。
+- **ONT-5 幂等签名查的是 pending 提案**：批准/驳回后重跑会再推导（旧签名不在
+  pending 里）——重复验证时别把第二次 count>0 当成幂等失效。

@@ -1537,3 +1537,34 @@ requires_confirmation）跨账号切换只升不降——与「单调合并拒�
   专项适配（宿主仓库不在本机；C17 diff 门控依赖它）、fastembed 本地档
   （windows-gnu 无 ONNX 预编译；API 档已活体）、CI/Release 终审（账户
   计费阻断，需用户处理）。
+
+---
+
+## 地图清零三项 + link 提案契约断裂修复（2026-12-13）
+
+verify-cogmem 地图「仍未覆盖」三项（ONT-5 非空推导 / UI 带令牌渲染 /
+CLI-5 llm-setup）用户指示全部实测，证据
+`.verify-evidence/2026-12-13-ont5-cli5-ui5.md`。**ONT-5 首轮活体暴露今日
+第八个缺陷**，与检索面七缺陷同族（生产/消费契约断裂）：
+
+- **缺陷**：`propose_cross_system_links` 产出的 link 提案 payload 只有
+  `field`，而消费者 `approve_link` 反序列化要 `from_field`/`to_field` →
+  **派生出的链接提案永远批不掉**（批准 400 "link payload malformed"）。
+  既有测试只测推导不测批准，断裂得以存活。符合性审计与单测再次集体失明，
+  行为性验证（活体走完整用户路径）抓住。
+- **修复**：生产者 payload 补 `from_field`/`to_field`（same_field_name
+  两端即同一共享字段）；新增端到端契约测试
+  `derived_link_proposal_is_approvable_end_to_end`（派生→批准→
+  world_links 行）。修复后活体 7/7：推导 count=1、幂等 count=0、
+  批准 `applied=true created=true`、world_links 落行。
+- **UI-5 方法记档**：headless CLI 写不了 localStorage 的死结用 CDP 解
+  （node 22 内置 WebSocket + `addScriptToEvaluateOnNewDocument`，零下载）；
+  对照断言 6/6（无令牌 401 错误 vs 带令牌审阅队列渲染种子提案）。
+  UI 已演进：12-07 的六模块名与 Bearer Token 输入框形态过时，
+  地图已更新为现行导航并加了"断言前先 dump DOM"的纪律。
+- **CLI-5 实测**：stdout/stderr 零 key 泄漏、credentials.json 四项内容
+  核验、空 key / 非法 provider 均 exit 1 不覆盖既有文件；0600 为 unix
+  分支（Windows 无等价权限面，边界如实记入地图）。
+- **验证**：core+server 全量 **417 过 / 0 败**（+1 契约测试）；主 daemon
+  已换装（21:56 构建，pid 39884 / 端口 60634）；生产库零 link 提案，
+  契约变更无迁移负担；隔离实例与临时 home 已按 pid 清理。

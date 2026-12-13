@@ -606,12 +606,22 @@ pub fn digest(conn: &Connection, workspace_id: &str) -> Result<serde_json::Value
             |r| r.get(0),
         )
         .unwrap_or(0);
+    // 蒸馏分诊待裁决数（与 distill_queue::queue_status 同口径）：首页聚合
+    // 通知条要一处看全五类待办，摘要端点必须把这条漏斗阶段也带上。
+    let distill_candidates_pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM distill_candidates WHERE workspace_id = ?1 AND state = 'pending'",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     Ok(serde_json::json!({
         "workspace_id": workspace_id,
         "pending_proposals": proposals,
         "pending_interventions": interventions,
         "draft_memories": draft_memories,
         "skills_needs_reverify": skills_needs_reverify,
+        "distill_candidates_pending": distill_candidates_pending,
     }))
 }
 

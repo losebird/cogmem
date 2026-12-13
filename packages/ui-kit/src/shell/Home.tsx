@@ -291,7 +291,11 @@ export function Home({
   const p = digest?.pending_proposals?.length ?? 0;
   const i = digest?.pending_interventions ?? 0;
   const s = digest?.skills_needs_reverify ?? 0;
-  const pending = p + i + s;
+  // 待裁决聚合五类：提案/裁决/技能重验/入档（草稿记忆）在批量审阅，
+  // 分诊（蒸馏候选）在蒸馏队列——通知条一处看全，按钮各回各家。
+  const d = digest?.draft_memories ?? 0;
+  const dq = digest?.distill_candidates_pending ?? 0;
+  const pending = p + i + s + d + dq;
 
   const intensity = (count: number) => {
     if (count <= 2) return "color-mix(in srgb, var(--accent) 35%, transparent)";
@@ -460,14 +464,21 @@ export function Home({
         icon="bell"
         action={
           pending > 0 ? (
-            <Btn variant="secondary" onClick={() => onNavigate("digest")}>
-              {t("home.notif.action")}
-            </Btn>
+            <>
+              <Btn variant="secondary" onClick={() => onNavigate("digest")}>
+                {t("home.notif.action")}
+              </Btn>
+              {dq > 0 && (
+                <Btn variant="secondary" onClick={() => onNavigate("distill")}>
+                  {t("home.notif.action.distill")}
+                </Btn>
+              )}
+            </>
           ) : undefined
         }
       >
         {pending > 0
-          ? t("home.notif.summary", { p, i, s })
+          ? t("home.notif.summary", { p, i, s, d, dq })
           : t("home.notif.empty")}
       </NotificationStrip>
 

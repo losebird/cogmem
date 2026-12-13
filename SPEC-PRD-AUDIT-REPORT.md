@@ -1609,3 +1609,33 @@ RYOW 核验：检索立即可见、`lifecycle=draft`、source 在位。
 MCP 进程**自身二进制**提供——修复换装只影响 daemon 与后续新会话；当前
 会话的 MCP 进程（宿主拉起）仍跑旧镜像，其工具描述/指令仍是旧文本，
 新契约自宿主重启 MCP（或新会话）起生效。
+
+---
+
+## 首页待裁决聚合入口（2026-12-13，用户拍板「待裁决总量」方案）
+
+**触发**：五条教训入档后，用户去「蒸馏队列→分诊审阅」找而不得（实际在
+「批量审阅→入档」tab）。产品作者按来源直觉找错位置——真实信号：两条
+队列按**管道阶段**分而非按意图来源分，且首页通知条只聚合了五类待办中的
+三类，用户无处一处看全。
+
+**阶段语义（代码核实）**：分诊审阅 = 机器提取候选（`distill_candidates`
+state=pending），accept → **直接 active**（epistemics human_accepted，
+从不经过 draft 态）；入档 = 成品草稿记忆（`semantic_units`
+lifecycle=draft，来源 memory_propose 等），点头转正或丢弃。两者是记忆
+漏斗的相邻阶段：分诊审「机器提的半成品」，入档审「写好的成品」。
+PRD 5.2 批审中心「待入档经验」原文即指后者。
+
+**修复**：`GET /v1/digest` 摘要增 `distill_candidates_pending`（与
+queue_status 同口径 COUNT）；首页 NotificationStrip 补「入档 {d} ·
+分诊 {dq}」两项，pending 总量覆盖五类；dq>0 时追加「去分诊 ›」按钮
+（跳蒸馏队列视图）——按钮各回各家，计数一处看全。i18n 764 键双语
+对称（+1 新键，编译期 Record<MsgKey> + check-i18n 双校验）。
+
+**活体验证**（CDP 只读，生产 daemon 33068 / 端口 49936）：首页通知条
+渲染 `待处理：提案 0 · 裁决 0 · 入档 5 · 分诊 0 · 技能待重验 0`——
+五条教训一处可见；截图存 chat-scratch home-check。
+
+**验证**：全量 **417 过 / 0 败**；release 重建（23:39）+ daemon 换装
+（pid 33068）；digest 端点新字段实测在位（distill_candidates_pending=0、
+draft_memories=5）。

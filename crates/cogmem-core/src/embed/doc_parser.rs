@@ -186,7 +186,8 @@ fn parse_docx(bytes: &[u8]) -> Result<String> {
                 "docx: word/document.xml missing (not a valid Office Open XML document)".into(),
             )
         })?;
-    Ok(extract_ooxml_text(&xml, b"p", b"t"))
+    let styles = docx_heading_styles(bytes);
+    Ok(extract_ooxml_text(&xml, b"p", b"t", HeadingMode::Docx(&styles)))
 }
 
 // ── PPTX：zip → ppt/slides/slideN.xml 按编号排序 → 逐页文本 ────────────
@@ -223,7 +224,7 @@ fn parse_pptx(bytes: &[u8]) -> Result<Vec<DocChunk>> {
         .into_iter()
         .map(|(n, xml)| DocChunk {
             title: format!("slide:{n}"),
-            text: extract_ooxml_text(&xml, b"p", b"t"),
+            text: extract_ooxml_text(&xml, b"p", b"t", HeadingMode::Pptx),
         })
         .collect())
 }
@@ -251,12 +252,102 @@ fn read_zip_entry(
     Ok(None)
 }
 
+// ── 标题识别（PRD P0「保留完整章节树」）：docx 样式映射 / pptx 占位符 ────
+//
+// 中间格式的分节约定是 "## " 行（split_sections 认它，md 路径的
+// markdown_to_text 已映射到此约定）。OOXML 的标题语义走另一套机制，
+// 这里把它们接到同一约定上：docx 认段落样式（pStyle → styles.xml 的
+// "heading N"），pptx 认 title/ctrTitle 占位符形状。
+
+/// 段落级标题信号源。
+#[derive(Clone, Copy)]
+enum HeadingMode<'a> {
+    /// 不做检测（兼容模式；表格结构测试直调用）。
+    Off,
+    /// docx：w:pStyle 值 → 级别（styles.xml 映射 + styleId 形态兜底）。
+    Docx(&'a std::collections::HashMap<String, u8>),
+    /// pptx：title/ctrTitle 占位符形状内的段落 → 级别 1。
+    Pptx,
+}
+
+/// "heading 1".."heading 9" → 级别（大小写与空白不敏感，也吃 "Heading1"
+/// 这种 styleId 形态）。内置样式名与 UI 语言无关（中文版 Word 文件内
+/// 仍是 "heading N"），故不依赖本地化。
+fn parse_heading_name(name: &str) -> Option<u8> {
+    let rest = name
+        .trim()
+        .to_ascii_lowercase()
+        .strip_prefix("heading")?
+        .trim_start()
+        .to_string();
+    match rest.chars().next() {
+        Some(c) if ('1'..='9').contains(&c) => Some(c as u8 - b'0'),
+        _ => None,
+    }
+}
+
+/// styles.xml → styleId → 标题级别。文件缺失/坏 XML = 空表（调用方有
+/// styleId 形态兜底，标题识别不依赖该文件在位）。
+fn docx_heading_styles(bytes: &[u8]) -> std::collections::HashMap<String, u8> {
+    use quick_xml::events::Event as XEvent;
+    let mut map = std::collections::HashMap::new();
+    let Ok(Some(xml)) = read_zip_entry(bytes, "docx", |name| name == "word/styles.xml") else {
+        return map;
+    };
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let mut cur_style_id: Option<String> = None;
+    loop {
+        match reader.read_event() {
+            Ok(XEvent::Start(e)) if e.local_name().as_ref() == b"style" => {
+                cur_style_id = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == b"styleId")
+                    .and_then(|a| a.unescape_value().ok())
+                    .map(|v| v.into_owned());
+            }
+            Ok(XEvent::Start(e)) if e.local_name().as_ref() == b"name" => {
+                let val = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == b"val")
+                    .and_then(|a| a.unescape_value().ok());
+                if let (Some(sid), Some(v)) = (cur_style_id.clone(), val) {
+                    if let Some(level) = parse_heading_name(&v) {
+                        map.insert(sid, level);
+                    }
+                }
+            }
+            Ok(XEvent::Eof) => break,
+            Ok(_) => {}
+            // 容错：坏 XML 保留已解析部分
+            Err(_) => break,
+        }
+    }
+    map
+}
+
+/// styleId → 级别：先查 styles.xml 映射，未命中再走 styleId 形态兜底。
+fn resolve_docx_heading(style_id: &str, map: &std::collections::HashMap<String, u8>) -> Option<u8> {
+    map.get(style_id).copied().or_else(|| parse_heading_name(style_id))
+}
+
+/// 读元素属性值（按局部名，如 `w:val` → "val"）。
+fn attr_value(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref() == key)
+        .and_then(|a| a.unescape_value().ok())
+        .map(|v| v.into_owned())
+}
+
 /// OOXML 文本抽取（docx/pptx 共用；w:p/a:p 与 w:t/a:t 局部名相同）：
 /// - 段落（para）换行分隔；
 /// - 表格保行列结构（PRD P0「保留表格行」）：`tr` 起新行、`tc` 以 \t 分隔
 ///   （空单元格也占位）、单元格内多段落以空格连接；
+/// - 标题段落以 "## " 前缀接入分节约定（表格内不加——保护行结构）；
 /// - 表格外的段落行为与历史一致。
-fn extract_ooxml_text(xml: &str, para: &[u8], text: &[u8]) -> String {
+fn extract_ooxml_text(xml: &str, para: &[u8], text: &[u8], headings: HeadingMode) -> String {
     use quick_xml::events::Event as XEvent;
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut out = String::new();
@@ -264,15 +355,26 @@ fn extract_ooxml_text(xml: &str, para: &[u8], text: &[u8]) -> String {
     let mut tbl_depth = 0usize;
     let mut at_line_start = true;
     let mut cell_in_row = false;
+    // 标题状态：当前形状的占位符类型（pptx）、当前段落的标题级别、
+    // 段落是否已出文本（"## " 前缀只加一次）。
+    let mut current_ph: Option<String> = None;
+    let mut para_heading: Option<u8> = None;
+    let mut para_has_text = false;
     loop {
         match reader.read_event() {
             Ok(XEvent::Start(e)) => {
                 let n = e.local_name();
                 if n.as_ref() == b"tbl" {
                     tbl_depth += 1;
+                } else if n.as_ref() == b"sp" {
+                    current_ph = None; // 新形状：占位符类型不跨形状
+                } else if n.as_ref() == b"ph" {
+                    current_ph = attr_value(&e, b"type");
                 } else if n.as_ref() == text {
                     in_text = true;
                 } else if n.as_ref() == para {
+                    para_heading = None;
+                    para_has_text = false;
                     if tbl_depth == 0 {
                         if !at_line_start {
                             out.push('\n');
@@ -280,6 +382,20 @@ fn extract_ooxml_text(xml: &str, para: &[u8], text: &[u8]) -> String {
                         at_line_start = true;
                     } else if !at_line_start && !out.ends_with('\t') && !out.ends_with('\n') {
                         out.push(' '); // 单元格内多段落：空格连接
+                    }
+                    if let HeadingMode::Pptx = headings {
+                        if matches!(current_ph.as_deref(), Some("title") | Some("ctrTitle")) {
+                            para_heading = Some(1);
+                        }
+                    }
+                } else if n.as_ref() == b"pStyle" {
+                    // pStyle 是 docx 专有局部名，pptx/Off 模式下不会出现
+                    if let HeadingMode::Docx(map) = headings {
+                        if let Some(v) = attr_value(&e, b"val") {
+                            if let Some(level) = resolve_docx_heading(&v, map) {
+                                para_heading = Some(level);
+                            }
+                        }
                     }
                 } else if tbl_depth > 0 && n.as_ref() == b"tr" {
                     if !at_line_start {
@@ -295,6 +411,23 @@ fn extract_ooxml_text(xml: &str, para: &[u8], text: &[u8]) -> String {
                     at_line_start = false;
                 }
             }
+            // 自闭合元素（quick-xml 发 Empty 而非 Start/End）：两个标题信号
+            // 惯例自闭合（<w:pStyle w:val="…"/>、<p:ph type="…"/>）。文本元素
+            // 不参与——<w:t/> 无 End 事件，进 in_text 状态机会失衡。
+            Ok(XEvent::Empty(e)) => {
+                let n = e.local_name();
+                if n.as_ref() == b"pStyle" {
+                    if let HeadingMode::Docx(map) = headings {
+                        if let Some(v) = attr_value(&e, b"val") {
+                            if let Some(level) = resolve_docx_heading(&v, map) {
+                                para_heading = Some(level);
+                            }
+                        }
+                    }
+                } else if n.as_ref() == b"ph" {
+                    current_ph = attr_value(&e, b"type");
+                }
+            }
             Ok(XEvent::End(e)) => {
                 let n = e.local_name();
                 if n.as_ref() == b"tbl" {
@@ -308,6 +441,14 @@ fn extract_ooxml_text(xml: &str, para: &[u8], text: &[u8]) -> String {
                 }
             }
             Ok(XEvent::Text(t)) if in_text => {
+                if !para_has_text {
+                    para_has_text = true;
+                    // 标题段落：首个文本字符前加 "## "（表格内不加）。
+                    // 空标题段落无文本事件，自然不产生悬空 "## " 行。
+                    if tbl_depth == 0 && para_heading.is_some() {
+                        out.push_str("## ");
+                    }
+                }
                 out.push_str(&t.unescape().unwrap_or_default());
                 at_line_start = false;
             }
@@ -465,7 +606,7 @@ mod tests {
 </w:tbl>
 <w:p><w:r><w:t>表后段落</w:t></w:r></w:p>
 </w:body></w:document>"##;
-        let text = extract_ooxml_text(xml, b"p", b"t");
+        let text = extract_ooxml_text(xml, b"p", b"t", HeadingMode::Off);
         assert!(text.contains("客户\t税号"), "header row: {text:?}");
         assert!(text.contains("鹅厂\t"), "empty cell must keep tab placeholder: {text:?}");
         let lines: Vec<&str> = text.lines().collect();
@@ -501,6 +642,94 @@ mod tests {
         assert_eq!(chunks[1].title, "slide:2");
         assert!(chunks[0].text.contains("第一页内容"));
         assert!(!chunks.iter().any(|c| c.text.contains("备注")), "notesSlides excluded");
+    }
+
+    /// PRD P0「保留完整章节树」：docx 标题样式（styles.xml 映射）→ "## "
+    /// 分节，章节标题成为 DocChunk 标题。
+    #[test]
+    fn docx_heading_styles_split_sections() {
+        let doc = r##"<w:document><w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>第一章</w:t></w:r></w:p>
+<w:p><w:r><w:t>第一节正文内容。</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>小节A</w:t></w:r></w:p>
+<w:p><w:r><w:t>小节A正文。</w:t></w:r></w:p>
+</w:body></w:document>"##;
+        let styles = r##"<w:styles>
+<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>
+<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style>
+<w:style w:type="character" w:styleId="Strong"><w:name w:val="Strong Emphasis"/></w:style>
+</w:styles>"##;
+        let buf = make_multi_zip(&[("word/document.xml", doc), ("word/styles.xml", styles)]);
+        let chunks = parse_document("doc.docx", &buf).unwrap();
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.title == "第一章" && c.text.contains("第一节正文内容。")),
+            "chunks: {:?}",
+            chunks.iter().map(|c| &c.title).collect::<Vec<_>>()
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.title == "小节A" && c.text.contains("小节A正文。"))
+        );
+    }
+
+    /// styles.xml 缺失时按 styleId 形态兜底（"heading3" 大小写不敏感）。
+    #[test]
+    fn docx_heading_fallback_without_styles_xml() {
+        let doc = r##"<w:document><w:body>
+<w:p><w:pPr><w:pStyle w:val="heading3"/></w:pPr><w:r><w:t>三级标题</w:t></w:r></w:p>
+<w:p><w:r><w:t>正文内容。</w:t></w:r></w:p>
+</w:body></w:document>"##;
+        let buf = make_ooxml_zip("word/document.xml", doc); // 无 styles.xml
+        let chunks = parse_document("doc.docx", &buf).unwrap();
+        assert!(chunks.iter().any(|c| c.title == "三级标题"), "chunks: {chunks:?}");
+    }
+
+    /// 非标题样式（如正文样式）不得产生分节。
+    #[test]
+    fn docx_non_heading_style_stays_flat() {
+        let doc = r##"<w:document><w:body>
+<w:p><w:pPr><w:pStyle w:val="BodyText"/></w:pPr><w:r><w:t>普通段落</w:t></w:r></w:p>
+</w:body></w:document>"##;
+        let styles = r##"<w:styles>
+<w:style w:type="paragraph" w:styleId="BodyText"><w:name w:val="Body Text"/></w:style>
+</w:styles>"##;
+        let buf = make_multi_zip(&[("word/document.xml", doc), ("word/styles.xml", styles)]);
+        let text = parse_docx(&buf).unwrap();
+        assert!(!text.contains("## "), "non-heading style must not split: {text:?}");
+    }
+
+    /// pptx：title/ctrTitle 占位符 → "## " 标题；body 占位符与普通形状不受影响。
+    #[test]
+    fn pptx_title_placeholder_becomes_heading() {
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file("ppt/slides/slide1.xml", opts).unwrap();
+            w.write_all(
+                r#"<?xml version="1.0"?><p:sld><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>幻灯片标题</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>正文要点</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let chunks = parse_document("deck.pptx", &buf).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert!(
+            chunks[0].text.contains("## 幻灯片标题"),
+            "title placeholder must become heading: {}",
+            chunks[0].text
+        );
+        assert!(chunks[0].text.contains("正文要点"));
+        assert!(
+            !chunks[0].text.contains("## 正文要点"),
+            "body placeholder must not become heading: {}",
+            chunks[0].text
+        );
     }
 
     #[test]
@@ -554,6 +783,21 @@ mod tests {
     }
 
     // ── 测试工具 ──────────────────────────────────────────────────────
+
+    fn make_multi_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, xml) in entries {
+                w.start_file(name, opts).unwrap();
+                w.write_all(xml.as_bytes()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        buf
+    }
 
     fn make_ooxml_zip(entry: &str, xml: &str) -> Vec<u8> {
         let mut buf = Vec::new();

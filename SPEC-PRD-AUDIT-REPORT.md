@@ -1472,3 +1472,68 @@ agent 无关……以第一性原理修复」。
 
 代码五提交已推送（`e1bcee5..eb5ab0e`）；文档提交（`97a78c1` / `1227f01` /
 本节）因 github.com 出站不可达暂留本地，恢复后补推。
+
+---
+
+## 在册缺口清零波（C22 受控刷新 + R9 docx/pptx 章节树，2026-12-13）
+
+检索面缺陷修复波的对账结论里 P0 尚余两个 ◐（C22 / R9），用户问
+「这两个不要补全吗」→ 本波清零。C22 语义经用户拍板取**受控刷新**：
+描述性内容随新账号正常刷新，动作的安全属性（risk_level /
+requires_confirmation）跨账号切换只升不降——与「单调合并拒绝放宽」
+铁律同哲学，连接器描述不完整也不会意外放松护栏。
+
+### C22：切换连接账号时自动刷新权限边界
+
+- **现状（修复前）**：`account_fingerprint` 只在 world_objects 落列，
+  无任何读取方；sync 静默覆盖，账号切换不可见。SPEC 仅登记 DDL 列，
+  行为语义只有 PRD 一句，三种读法（受控刷新/完全替换/检测送审）风险
+  不同，交用户拍板。
+- **实现**（sync_schema.rs）：sync 入口检测切换（新旧指纹都非空且不同；
+  空值 = 连接器未提供账号标识，维持原行为）；切换时既有动作的
+  risk_level 按 RISK_LEVELS 序只升不降、requires_confirmation 不得由
+  true 翻 false，拒绝明细进 `SyncReport.relaxations_rejected`（REST
+  响应可见）+ `account_switched` 标志；描述性字段（schema/rule_fields/
+  preconditions/hateoas）照常刷新。
+- **测试**：core +5（切换拒绝放宽 / 切换可收紧 / 同账号不触发 /
+  空指纹维持原行为 / 首次同步不算切换）。
+- **活体**（隔离实例，REST /v1/ontology/sync 两次）：acct-A 建立
+  high+确认 → acct-B 试图放宽 → `account_switched=true`、两条拒绝
+  明细在响应、落库保留 high/true、display_name 与指纹照常刷新。
+  证据 `.verify-evidence/2026-12-13-c22-r9.md`。
+
+### R9：docx/pptx 保留完整章节树
+
+- **现状（修复前）**：extract_ooxml_text 只抽段落/表格文本，标题语义
+  全丢——docx 标题样式与 pptx 标题占位符都退化为平铺段落，整篇一个块。
+- **实现**（doc_parser.rs）：中间格式的分节约定是 "## " 行（split_sections
+  认它，md 路径已映射到此）。docx 走 `w:pStyle` → styles.xml "heading N"
+  映射（内置名与 UI 语言无关），styles.xml 缺失时按 styleId "HeadingN"
+  形态兜底；pptx 走 title/ctrTitle 占位符形状 → 级别 1。标题段落的
+  首个文本前加 "## " 前缀 → docx 经 split_sections 自动成为带标题的
+  分块，pptx 标题行入 slide 块文本。表格内不加前缀（保护行结构）；
+  空标题段落不产生悬空行；坏 XML 容错保留已解析部分。
+- **测试**：core +4（styles.xml 映射分节 / 无 styles.xml 兜底 /
+  非标题样式不分节 / pptx title 占位符成标题且 body 不受影响）。
+- **活体**（隔离实例，REST /v1/ingest/document）：两节 docx →
+  `chunks=2, inserted=2`（修复前为 1 平铺块），节标题「报销制度」
+  「审批流程」入语义单元元数据，两节内容各自 RYOW 可搜。
+
+### 坑记档
+
+- **自闭合元素**：quick-xml 对 `<w:pStyle w:val="…"/>`、`<p:ph type="…"/>`
+  发 `Event::Empty` 而非 Start——标题信号惯例自闭合，只挂 Start 分支
+  静默失效（首轮测试现象：文本对、前缀无，eprintln 定位）。Empty 分支
+  + 属性读取抽共用函数修复。
+- **release 重建前必须 mv 让位**（os error 5 老坑再次实证）：本轮第一次
+  构建被运行中 daemon/MCP 占用的 exe 拒绝，且**误起了旧二进制**——
+  隔离实例验证前必须核对二进制 mtime 晚于改动。
+
+### 验证与状态
+
+- core+server 全量 **416 过 / 0 败**（31 测试二进制；较上波 +9 为新测试）。
+- **PRD §5 对账更新**：P0 七项 → **7✅**（C22、R9 清零）；P1 七项 ✅；
+  P2 四项 ✅。在册开放项仅剩外部依赖与平台阻塞：A6 fde-x-desktop
+  专项适配（宿主仓库不在本机；C17 diff 门控依赖它）、fastembed 本地档
+  （windows-gnu 无 ONNX 预编译；API 档已活体）、CI/Release 终审（账户
+  计费阻断，需用户处理）。

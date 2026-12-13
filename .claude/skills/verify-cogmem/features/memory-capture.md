@@ -122,7 +122,9 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
   所以这条断言可以放心用进程重启来证明；但**别**把它外推到"掉电也安全"。
 
 - **权限降级（可选，MEM-1 的边界）** — 用 `read_only` 令牌打 observe：
-  可观察结果 `403`（`$VHOME/tokens.json` 的 `read_only_token`）。无令牌则 `401`。
+  可观察结果 `403`。令牌取 `$VHOME/tokens.json` 的**扁平键 `read_only`**
+  （键就是档位名，没有 `read_only_token` 这种命名——取错得空串，会变成 401 假通过，
+  详见 SKILL.md 的 Drive 节）。无令牌则 `401`。
 
 ## Gotchas
 

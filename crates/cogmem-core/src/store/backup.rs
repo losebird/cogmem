@@ -28,6 +28,10 @@ pub struct SearchHit {
     /// 生命周期标记（active / draft / n/a）：draft = 待批审入档，
     /// 可见但未生效；宿主可据此提示用户去批审面板入档。
     pub lifecycle: String,
+    /// 命中来源（摄取文档的文件名 / trace 的来源标识）。溯源是结构化元数据，
+    /// 不再依赖 snippet 截断碰运气暴露；无来源（自有语义记忆）为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// 经 memory_bridges 跨区桥接命中的来源工作区（自有命中为 None）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_bridge: Option<String>,
@@ -210,8 +214,11 @@ pub fn rebuild(conn: &Connection) -> Result<RebuildReport> {
             ))
         })?;
         for row in rows {
-            let (id, ws, gist, delta, labels) = row?;
-            insert(conn, "semantic", &id, &ws, &format!("{gist} {delta} {labels}"))?;
+            let (id, ws, gist, delta, _labels) = row?;
+            // labels 不进投影面：溯源是元数据，混入正文会让「搜文件名」额外抬高
+            // BM25 分（奖励文件名匹配而非内容相关性），且污染 snippet。
+            // 溯源改由 SearchHit::source 结构化透出（见 search 的 sj 联表）。
+            insert(conn, "semantic", &id, &ws, &format!("{gist} {delta}"))?;
             semantic += 1;
         }
     }
@@ -322,6 +329,18 @@ pub fn search(
                            WHERE s.id = search_fts.ref_id
                              AND s.workspace_id = search_fts.workspace_id),
                          '')
+                -- 溯源（末列，与行映射 index 9 对齐）：摄取文档的文件名
+                -- （metadata_json.filename，origin_uri 兜底）。结构化透出，
+                -- 不再依赖 snippet 截断碰运气暴露；自有语义记忆为 NULL。
+                ,CASE WHEN search_fts.kind = 'semantic'
+                     THEN COALESCE(
+                       (SELECT json_extract(s.metadata_json, '$.filename') FROM semantic_units s
+                         WHERE s.id = search_fts.ref_id
+                           AND s.workspace_id = search_fts.workspace_id),
+                       (SELECT s.origin_uri FROM semantic_units s
+                         WHERE s.id = search_fts.ref_id
+                           AND s.workspace_id = search_fts.workspace_id))
+                     ELSE NULL END
          FROM search_fts
          LEFT JOIN semantic_units sj
                 ON sj.id = search_fts.ref_id
@@ -360,10 +379,11 @@ pub fn search(
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?
         .filter_map(|r| r.ok())
-        .map(|(kind, ref_id, ws, raw, rank, trust_tier, lifecycle, unit_type, created_ref)| {
+        .map(|(kind, ref_id, ws, raw, rank, trust_tier, lifecycle, unit_type, created_ref, source)| {
             let semantic = kind == "semantic";
             // 情景 = trace 命中或 event 型语义单元。FTS5 bm25 为负值（越低越
             // 相关），旧情景 rank 乘衰减因子向 0 收缩 → 沉底；语义规则不动。
@@ -386,6 +406,7 @@ pub fn search(
                 rank,
                 trust_tier,
                 lifecycle,
+                source,
                 via_bridge: None,
                 via_entity: None,
             }
@@ -414,6 +435,18 @@ pub fn search(
                 continue;
             }
             seen.insert(id.clone());
+            // 溯源与主检索同口径：metadata_json.filename，origin_uri 兜底。
+            // 该路径封顶 ENTITY_EXPANSION_CAP(10) 条，逐条取可接受；
+            // 不改 anchored_units 签名以免波及 context_assembler 与其余调用方。
+            let source: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(json_extract(metadata_json, '$.filename'), origin_uri)
+                       FROM semantic_units
+                      WHERE id = ?1 AND workspace_id = ?2",
+                    params![id, workspace_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .unwrap_or(None);
             hits.push(SearchHit {
                 kind: "semantic",
                 snippet: gist,
@@ -422,6 +455,7 @@ pub fn search(
                 rank: 0.0,
                 trust_tier,
                 lifecycle,
+                source,
                 via_bridge: None,
                 via_entity: Some(ent.name.clone()),
             });
@@ -482,6 +516,16 @@ pub fn search_with_query_embedding(
             None => {
                 pos_of.insert(vh.unit_id.clone(), entries.len());
                 let gist_snip: String = vh.gist.chars().take(200).collect();
+                // 溯源同口径补查（须在 vh.unit_id 被移入 ref_id 之前取值）
+                let src: Option<String> = conn
+                    .query_row(
+                        "SELECT COALESCE(json_extract(metadata_json, '$.filename'), origin_uri)
+                           FROM semantic_units
+                          WHERE id = ?1 AND workspace_id = ?2",
+                        params![vh.unit_id, workspace_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .unwrap_or(None);
                 entries.push(SearchHit {
                     kind: "semantic",
                     snippet: gist_snip,
@@ -490,6 +534,7 @@ pub fn search_with_query_embedding(
                     rank: 0.0,
                     trust_tier: vh.trust_tier,
                     lifecycle: vh.lifecycle,
+                    source: src,
                     via_bridge: None,
                     via_entity: None,
                 });

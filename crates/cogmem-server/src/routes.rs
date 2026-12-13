@@ -877,7 +877,8 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
             // 文档屏蔽与 backup::search 同口径（宽容过滤：仅注册行明示
             // 屏蔽才拦）——否则被废止/过期文档的块会从这条 LIKE 补召回绕过。
             let mut stmt = conn.prepare(
-                "SELECT id, substr(gist, 1, 200), trust_tier, lifecycle_state
+                "SELECT id, substr(gist, 1, 200), trust_tier, lifecycle_state,
+                           COALESCE(json_extract(metadata_json, '$.filename'), origin_uri)
                    FROM semantic_units
                   WHERE workspace_id = ?1
                     AND lifecycle_state IN ('active','draft') AND muted = 0
@@ -910,6 +911,7 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
                         rank: 0.0,
                         trust_tier: r.get::<_, String>(2)?,
                         lifecycle: r.get::<_, String>(3)?,
+                        source: r.get::<_, Option<String>>(4)?,
                         via_bridge: None,
                         via_entity: None,
                     })

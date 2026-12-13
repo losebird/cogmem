@@ -316,11 +316,53 @@ mod tests {
         let hits = crate::store::backup::search(&c, "ws", "发票要求", None).unwrap();
         assert!(!hits.is_empty(), "ingested corpus must be searchable");
         assert_eq!(hits[0].trust_tier, "untrusted_corpus");
+        // 溯源必须结构化透出，不能依赖 snippet 截断碰运气（回归：溯源曾只以
+        // labels 文本混在正文里，snippet 窗口切掉后调用方无从知道出处）
+        assert_eq!(
+            hits[0].source.as_deref(),
+            Some("制度.md"),
+            "ingested hit must carry its source document"
+        );
 
         // 幂等：重复摄取零新增
         let rep2 = ingest_document(&mut c, "ws", "制度.md", md.as_bytes(), "t", &mut outbox).unwrap();
         assert_eq!(rep2.inserted, 0);
         assert_eq!(rep2.skipped_duplicate, rep.chunks);
+    }
+
+    /// 回归：溯源标签不得进 FTS 投影面。文件名里的词元若不在正文中，
+    /// 就不该因为 labels 被拼进正文而命中——否则 BM25 在奖励「文件名匹配」
+    /// 而非内容相关性，且溯源会污染 snippet。溯源改由 SearchHit::source 透出。
+    #[test]
+    fn source_label_does_not_pollute_fts_matching() {
+        let mut c = conn();
+
+        // 文件名含 ZEBRALIBRARY，正文完全不含该词元
+        let md = "# 报销要求\n\n报销单必须附发票影像。\n";
+        let mut outbox = Vec::new();
+        let rep = ingest_document(&mut c, "ws", "ZEBRALIBRARY.md", md.as_bytes(), "t", &mut outbox)
+            .unwrap();
+        assert!(rep.inserted >= 1);
+
+        use crate::store::projection::ProjectionEngine as _;
+        crate::store::backup::ensure_search_table(&c).unwrap();
+        for ev in &outbox {
+            crate::store::projection::FtsProjection::new()
+                .apply(&c, ev)
+                .unwrap();
+        }
+
+        let by_label = crate::store::backup::search(&c, "ws", "ZEBRALIBRARY", None).unwrap();
+        assert!(
+            by_label.is_empty(),
+            "filename token must not match via the source label; got {} hits",
+            by_label.len()
+        );
+
+        // 正文词元照常可检，且溯源仍结构化可得
+        let by_content = crate::store::backup::search(&c, "ws", "发票影像", None).unwrap();
+        assert!(!by_content.is_empty(), "body token must still match");
+        assert_eq!(by_content[0].source.as_deref(), Some("ZEBRALIBRARY.md"));
     }
 
     /// A5 文档分级导入：废止替代（supersedes）与生效期（惰性过期）在检索期屏蔽；

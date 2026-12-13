@@ -18,8 +18,10 @@ use crate::error::Result;
 
 /// 投影 schema 版本：任何投影结构变更 +1；低于它的投影强制重建。
 /// v2：search_fts 增加 raw 列 + CJK bigram 化（中文子串检索）；
+/// v3：labels 移出 FTS 投影面（溯源改由 SearchHit::source 结构化透出，
+/// 不再混入正文污染 BM25 打分与 snippet）；
 /// 版本守卫在守护进程启动时自动全量重投迁移旧库。
-pub const PROJECTION_SCHEMA_VERSION: u64 = 2;
+pub const PROJECTION_SCHEMA_VERSION: u64 = 3;
 
 /// 投影变更事件（写者事务内收集，commit 后同步 drain 到各投影）。
 #[derive(Debug, Clone)]
@@ -189,7 +191,9 @@ impl ProjectionEngine for FtsProjection {
                 "semantic",
                 workspace_id,
                 id,
-                &format!("{gist} {delta} {labels_json}"),
+                // 与 rebuild 同口径：labels 不进投影面（溯源由 SearchHit::source
+                // 结构化透出，混入正文会污染 BM25 打分与 snippet）
+                &format!("{gist} {delta}"),
             ),
             ProjectionEvent::SemanticRemove { workspace_id: _, id } => {
                 Self::remove(conn, "semantic", id)

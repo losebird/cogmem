@@ -786,17 +786,28 @@ pub fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// 投影 content 与 backup::rebuild 的全量口径保持一致：
-/// `coalesce(nullif(actual,''), nullif(expected,''), input)`，截断 2048。
-fn trace_projection_content(actual: &str, expected: &str, input: &str) -> String {
-    let picked = if !actual.is_empty() {
-        actual
-    } else if !expected.is_empty() {
-        expected
-    } else {
-        input
-    };
-    picked.chars().take(2048).collect()
+/// trace 投影内容：三个内容列各分配预算后拼接。
+///
+/// 旧实现用 if/else 只取一列——`actual_outcome` 非空时 `input_json`
+/// 完全不进索引（实测占生产库 2857 条 trace 的 2767 条）。
+///
+/// **预算按列切分而非共享总额**：单一 2048 拆给三列会让 actual 的可用
+/// 预算减半，而"让列争抢共享池"正是原 bug 的成因。
+///
+/// 与 `backup::rebuild` 的 SQL 保持同口径。两处必须一致，否则全量重建与
+/// 增量投影会给出不同的索引内容——2026-12-13 的修复就只改了 SQL 一侧，
+/// 被行为性测试 `every_nonempty_content_column_is_retrievable` 抓到。
+pub fn trace_projection_content(actual: &str, expected: &str, input: &str) -> String {
+    let mut out = String::with_capacity(2560);
+    for (text, budget) in [(input, 1024usize), (expected, 512), (actual, 1024)] {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        // 按字符边界截断，避免多字节字符中间切断
+        let cut: String = text.chars().take(budget).collect();
+        out.push_str(cut.trim_end());
+    }
+    out.trim().to_string()
 }
 
 /// 按 UTF-8 字符边界截断（字节偏移直切会在多字节字符中间 panic）。

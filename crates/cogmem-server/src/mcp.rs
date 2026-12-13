@@ -94,8 +94,12 @@ impl CogmemMcp {
 #[tool_handler]
 impl ServerHandler for CogmemMcp {
     fn get_info(&self) -> ServerConfig {
+        // 写侧契约（2026-12-13 根因修复）：指令面此前只读不写——agent 学到的
+        // 项目教训会被宿主私有记忆机制接走，底座只剩查询。机制（memory_propose）
+        // 一直在，缺的是"何时用"的触发契约；这段文本是产品对 agent 说话的唯一
+        // 通道，必须把写触发立起来。
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("CogMem 认知记忆底座（agent_standard 能力面：检索/提案/预检/技能匹配/VFS）")
+            .with_instructions("CogMem 认知记忆底座（agent_standard 能力面：检索/提案/预检/技能匹配/VFS）。写契约：查询记忆一律用 memory_search；用户明确要求记住某事、或你沉淀出值得长期保留的项目坑/经验/决策时，用 memory_propose 写入本底座（落为 draft 进批审队列，写返回即可检索）——不要只写进宿主私有记忆。")
     }
 }
 
@@ -215,7 +219,7 @@ impl CogmemMcp {
         envelope(fut).await
     }
 
-    #[tool(description = "建议一条记忆（落为 draft，进批审摘要队列；agent 无直接生效权。写返回即检索可见，带 draft 标记）")]
+    #[tool(description = "建议一条记忆——用户明确要求记住某事、或你沉淀出值得长期保留的项目坑/经验/决策时用（落为 draft，进批审摘要队列；agent 无直接生效权。写返回即检索可见，带 draft 标记）")]
     async fn memory_propose(&self, Parameters(p): Parameters<ProposeMemoryParams>) -> String {
         let engine = self.state.engine.clone();
         let ws = self.ws(p.workspace_id);

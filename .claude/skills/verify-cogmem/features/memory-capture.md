@@ -6,6 +6,10 @@
 
 **本功能已于 2026-12-07 端到端实测跑通**，证据见
 `.verify-evidence/2026-12-07-observe-ryow.md`。
+**2026-12-13 复测**：当日修复了七个"数据写进去、消费端读不出来"类缺陷
+（脱敏被转义绕过 / 索引列互斥 / 转义粘连词元 / 溯源不暴露等），
+新增 MEM-7/MEM-8 并扩展 MEM-4，证据见
+`.verify-evidence/2026-12-13-mem-redaction-index-provenance.md`。
 
 ## Sub-features
 
@@ -14,9 +18,16 @@
 - `MEM-3` 双门控：常规重复 → `skip_known`（零新增语义记忆，仅留 trace）；
   报错/纠偏 → `learn_semantic`；数值微调（≤10%）默认不学成规则。
 - `MEM-4` 写前脱敏：命中密钥形态的内容时 `redacted: true` + `redaction_hits`。
+  脱敏**按键名识别**（`api_key`/`password` 等强键无条件擦，不论值长啥样），
+  且认得 JSON 二次转义形态（`\"auth_token\": \"…\"`）与嵌套 JSON。
 - `MEM-5` 静音：`POST /v1/memories/{id}/mute` 后该记忆从检索消失，可逆。
 - `MEM-6` 持久性：重开实例后仍可检索（证明落盘，不只是进程内缓存）。已实测，
   **硬杀进程后仍成立**。
+- `MEM-7` 索引覆盖：trace 的 `input_json` / `expected_outcome` / `actual_outcome`
+  **每一列**都独立可检索，互不遮蔽；字面转义序列（`\n` 等）不造成词元粘连
+  （`\nPORT` 按 `PORT` 可搜，按 `nPORT` 不可搜）。
+- `MEM-8` 命中溯源：每个 hit 带 `source` 字段——trace 为 `caller_id@stream_id`，
+  语义记忆为摄取文件名或 `origin_uri`；自有记忆无来源时为 `null`（字段缺席）。
 
 ## How to get to it (user POV)
 
@@ -52,6 +63,37 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
 
   可观察结果：`hits[]` 非空，`ref_id` 与上一步返回的 `id` **逐字相同**，
   `trust_tier: "verified_memory"`。这个 id 对应关系就是 RYOW 的证明本身。
+  每个 hit 还应带 `source` 溯源字段（MEM-8）：trace 为 `caller_id@stream_id`。
+
+- **索引覆盖 + 溯源（MEM-7 / MEM-8）** — 写一条三列同时非空、且 `actual_outcome`
+  为**二次转义 JSON**（含字面 `\n`）的 tool_result，一次写入打三个探针。
+  先用 Write 工具建 body 文件（注意 `\\n` 在 JSON 里才是字面反斜杠+n）：
+
+  ```json
+  {"workspace_id":"ws-verify-mem","stream_id":"s-cov","caller_id":"verify-skill",
+   "event_type":"tool_result","input_json":{"command":"run INCOVTOK --flag"},
+   "expected_outcome":"","actual_outcome":"{\"stdout\": \"build done\\nESCTOK here\"}"}
+  ```
+
+  POST 后用同一 `workspace_id` 分别搜三个词元：
+
+  | q | 期望 | 证明的缺陷类 |
+  |---|---|---|
+  | `INCOVTOK` | 命中同一 `ref_id` | 列互斥遮蔽（input 被非空 actual 挤掉） |
+  | `ESCTOK` | 命中同一 `ref_id` | 转义粘连（`\n` 后词元不可搜） |
+  | `nESCTOK` | **0 命中** | 同上（负向：粘连形态必须消失） |
+
+  命中项的 `source` 应为 `verify-skill@s-cov`。`gate.decision: skip_known`
+  对这条常规事件是正确行为。
+
+- **结构化脱敏（MEM-4）** — body 的 `input_json` 放三类字段：强键**短值**
+  （`"api_key":"sk-short123"`、`"password":"hunter2!"`——按键名识别，与值形态无关）、
+  无害字段（`"innocent_field":"hello world"`）、转义形态凭据
+  （`actual_outcome` 里 `\"auth_token\": \"cgm_fake…\"`，JSON 文件里写 `\\\"`）。
+  可观察结果：`redacted: true`、`redaction_hits: ["secret_kv"]`；
+  落盘后强键值为 `[REDACTED_SECRET]`（结构化路径）或 `[REDACTED]`（转义键值正则路径），
+  两种标记都合法，外部契约只看 `redaction_hits`；无害字段原样保留；
+  搜凭据值 0 命中、搜无害词命中同一 `ref_id`。
 
 - **确认双门控按设计工作（MEM-3）** — 把同一 body 再 POST 一次：
 
@@ -99,3 +141,10 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
 - **别用 `~/.cogmem`。** 那里面有用户真实记忆，写进去会污染生产数据。
 - **search 默认可能落到 `default_workspace()`**：不传 `workspace_id` 时行为随
   实例默认值变。每条配方都显式传。
+- **检索行为对投影版本敏感。** FTS 内容口径变更（如转义还原、列拼接方式）必须
+  bump `PROJECTION_SCHEMA_VERSION`，daemon 启动时才会全量重投旧库；版本没 bump
+  或实例没重启，你测到的是**旧索引**，新代码的行为根本没生效。验证前核对
+  `PRAGMA user_version` 与代码常量一致（当前 v4）。
+- **MEM-7 的负向探针（`nESCTOK` 应 0 命中）只在重投后的索引上成立。**
+  若实例跑的是旧二进制，粘连词元仍在索引里，负向探针会"失败"——先确认二进制
+  的构建时间晚于相关提交再下结论。

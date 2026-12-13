@@ -24,9 +24,15 @@ fn card_re() -> &'static Regex {
 fn secret_kv_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        // key/token/secret/password/api_key 等字段后跟 >=12 位凭据值
+        // key/token/secret/password/api_key 等字段后跟 >=12 位凭据值。
+        //
+        // 分隔符组必须容许 JSON 转义形态：tool_result 常把整份 JSON 文件内容
+        // 二次转义后存入 actual_outcome，实际字面是 `\"auth_token\": \"cgm_…\"`
+        // ——key 与值之间夹着反斜杠。旧正则只吃 `["']?`，遇到 `\` 即匹配失败，
+        // 于是 admin token 明文入库并进 FTS 索引（可被检索）。这里在引号与
+        // 冒号两侧都允许可选反斜杠，覆盖 `\": \"` / `\":\"` / `= \` 等形态。
         Regex::new(
-            r#"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|key)(["']?\s*[:=]\s*["']?)([A-Za-z0-9_\-\.+/=]{12,})"#,
+            r#"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|key)((?:\\?["']?|\s)*[:=](?:\\?["']?|\s)*)([A-Za-z0-9_\-\.+/=]{12,})"#,
         )
         .unwrap()
     })
@@ -186,6 +192,33 @@ mod tests {
         assert!(report.hits.contains(&"secret_kv".to_string()));
         assert!(!out.contains("abc123DEF456"));
         assert!(out.contains("\"name\": \"ok\""));
+    }
+
+    /// 回归：JSON 二次转义形态必须也能脱敏。tool_result 常把整份文件内容转义后
+    /// 存入 actual_outcome，字面是 `\"auth_token\": \"cgm_…\"` —— key 与值之间夹
+    /// 反斜杠。旧正则的分隔符组只吃 `["']?`，遇 `\` 即失败，导致 admin token
+    /// 明文入库并进 FTS 索引（实测库中 5 条 trace 因此泄漏，且 redacted=1 仍泄漏）。
+    #[test]
+    fn redacts_secret_kv_in_json_escaped_form() {
+        // 与生产库中实际观测到的字面形态一致（二次转义）
+        let escaped = r#"--- runtime.json ---\n{\n  \"auth_token\": \"cgm_ed98d5ae4ac7cbc87be84118de6175208c4f18b497127f9dcc12885273479592\",\n  \"pid\": 28184\n}"#;
+        let (out, report) = redact_text(escaped);
+        assert!(
+            report.hits.contains(&"secret_kv".to_string()),
+            "escaped JSON key/value must be recognised; hits={:?}",
+            report.hits
+        );
+        assert!(
+            !out.contains("cgm_ed98d5ae4ac7"),
+            "token must not survive redaction: {out}"
+        );
+        assert!(out.contains("auth_token"), "key name should stay readable");
+
+        // 无空格转义形态 `\":\"` 同样要覆盖
+        let tight = r#"\"password\":\"Sup3rSecretValue123456\""#;
+        let (out2, rep2) = redact_text(tight);
+        assert!(rep2.hits.contains(&"secret_kv".to_string()));
+        assert!(!out2.contains("Sup3rSecretValue123456"), "{out2}");
     }
 
     #[test]

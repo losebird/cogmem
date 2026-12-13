@@ -16,8 +16,17 @@ pub const OFFLOAD_THRESHOLD: usize = 8 * 1024;
 fn card_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        // 13–19 位连续数字，或 4 位一组以空格/连字符分隔的卡号形态
-        Regex::new(r"\b(?:\d[ -]?){12,22}\d\b").unwrap()
+        // 卡号两种真实书写形态：
+        //   1) 4 位一组带分隔符：`4111 1111 1111 1111` / `4111-1111-1111-1111`
+        //   2) 16–19 位连续数字（现代卡号标准长度）
+        //
+        // 旧规则 `(?:\d[ -]?){12,22}\d` 还捕获 13–15 位「裸」数字串，而那正是
+        // agent 会话里 Unix 毫秒时间戳（13 位，如 1765612345678）的形态 ——
+        // 实测被误判成卡号打码，静默破坏会话内容。裸串下界提到 16 位后，
+        // 时间戳/端口/计数器放行，分组形态与 16–19 位卡号照常拦截。
+        // 取舍：放弃 13–15 位无分隔符的裸卡号（多为早已停发的旧 Visa），
+        // 换取时间戳不被破坏。
+        Regex::new(r"\b(?:\d{4}[ -]){2,4}\d{1,4}\b|\b\d{16,19}\b").unwrap()
     })
 }
 
@@ -235,6 +244,36 @@ mod tests {
         let (out, report) = redact_text("鹅厂上个月那笔紧急备件单 seq=12 金额 50000");
         assert!(!report.is_redacted());
         assert_eq!(out, "鹅厂上个月那笔紧急备件单 seq=12 金额 50000");
+    }
+
+    /// 回归：卡号规则不得吃掉 agent 会话里的良性数字。曾经 13 位 Unix 毫秒
+    /// 时间戳被当成卡号打码，静默破坏会话内容（与溯源丢失同属「可检索内容
+    /// 被静默 narrowing」）。这里锁住常见形态全部放行。
+    #[test]
+    fn card_rule_does_not_eat_timestamps_or_counters() {
+        let cases = [
+            ("unix_ms_timestamp", r#"{"ts": 1765612345678}"#),
+            ("unix_s_timestamp", r#"{"ts": 1765612345}"#),
+            ("duration_float", r#"{"durationSeconds": 6.0355}"#),
+            ("port_and_pid", r#""port": 55985, "pid": 28184"#),
+            ("iso_timestamp", "started_at: 2026-12-13T05:53:30.434Z"),
+            ("memory_size", r#""42,076 K""#),
+            ("seq_and_count", r#"{"seq": 2857, "searchCount": 0}"#),
+            ("http_status_run", "401s=1 403s=0 uptime=181"),
+            ("sha_prefix", "evt_01M9G5F45W7BFTFCGMTS3X8TR0"),
+        ];
+        let mut wrongly = Vec::new();
+        for (name, input) in cases {
+            let (out, report) = redact_text(input);
+            if report.is_redacted() {
+                wrongly.push(format!("{}: {} -> {}", name, input, out));
+            }
+        }
+        assert!(
+            wrongly.is_empty(),
+            "benign numeric forms must not be redacted:\n{}",
+            wrongly.join("\n")
+        );
     }
 
     #[test]

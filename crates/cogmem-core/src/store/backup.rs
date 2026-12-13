@@ -225,11 +225,26 @@ pub fn rebuild(conn: &Connection) -> Result<RebuildReport> {
 
     let mut traces = 0i64;
     {
+        // 三个内容字段各自分配预算后拼接，不再用 coalesce 只取一个。
+        //
+        // 旧写法 `coalesce(actual_outcome, expected_outcome, input_json)` 在
+        // actual_outcome 非空时让 input_json 完全不进索引——实测 2857 条 trace
+        // 里 2767 条（97%）如此，agent 会话「执行过什么命令、传了什么参数」
+        // 因此不可检索。这与文档块的 labels 混入正文是同一种缺陷：结构化
+        // 信息被压成单一字符串再索引。
+        //
+        // 与 labels 的区别：labels 是元数据，混进来会奖励「文件名匹配」而非
+        // 内容相关性，故须剔除；而 input/expected/actual 都是真实内容，
+        // 搜任一者都正当，故应并存。
+        //
+        // 预算按字段切分而非共享一个总额，否则长 actual_outcome 会挤掉
+        // input_json——那正是旧 bug 的另一种形态。
         let mut st = conn.prepare(
             "SELECT id, workspace_id,
-                    substr(
-                      coalesce(nullif(actual_outcome, ''), nullif(expected_outcome, ''), input_json),
-                      1, 2048
+                    trim(
+                      substr(coalesce(input_json, ''), 1, 1024) || ' ' ||
+                      substr(coalesce(expected_outcome, ''), 1, 512) || ' ' ||
+                      substr(coalesce(actual_outcome, ''), 1, 1024)
                     )
              FROM event_traces
              WHERE event_type != 'tombstone'",
@@ -874,6 +889,57 @@ mod decay_tests {
         assert_eq!(episodic_decay_factor("t"), 1.0);
         assert_eq!(episodic_decay_factor(""), 1.0);
         assert_eq!(episodic_decay_factor(&rfc3339_days_ago(-5)), 1.0);
+    }
+
+    /// 回归：`input_json` 必须与 `actual_outcome` 一起进索引。
+    /// 旧投影用 `coalesce(actual_outcome, expected_outcome, input_json)` 只取
+    /// 一个字段，actual_outcome 非空时 input_json 完全不进索引——实测占
+    /// 2857 条 trace 的 2767 条（97%），agent「执行过什么命令」不可检索。
+    #[test]
+    fn trace_projection_indexes_input_and_outcome_together() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        conn.execute_batch(FTS_DDL).unwrap();
+
+        // 命令词只在 input_json，结果词只在 actual_outcome
+        conn.execute(
+            "INSERT INTO event_traces
+             (id, stream_id, seq, workspace_id, caller_id, event_type, actor,
+              input_json, expected_outcome, actual_outcome, created_at, origin_uri)
+             VALUES ('tr_io', 'stream-io', 1, 'ws-io', 'claude-code', 'tool_result',
+                     'test',
+                     '{\"command\": \"ZEBRACHECK --verify\"}', '',
+                     'ZEBRAOUTPUT finished ok', ?1, '')",
+            params![rfc3339_days_ago(0)],
+        )
+        .unwrap();
+        rebuild(&conn).unwrap();
+
+        let raw = conn
+            .query_row(
+                "SELECT raw FROM search_fts WHERE ref_id='tr_io' AND kind='trace'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert!(
+            raw.contains("ZEBRACHECK"),
+            "input_json must be indexed even when actual_outcome is present; raw={raw}"
+        );
+        assert!(
+            raw.contains("ZEBRAOUTPUT"),
+            "actual_outcome must still be indexed; raw={raw}"
+        );
+
+        // 两侧词元都能检索到同一条
+        for q in ["ZEBRACHECK", "ZEBRAOUTPUT"] {
+            let hits = search(&conn, "ws-io", q, None).unwrap();
+            assert!(
+                hits.iter().any(|h| h.ref_id == "tr_io"),
+                "{q} must retrieve tr_io"
+            );
+        }
     }
 
     /// 回归：trace 命中必须携带溯源。agent 会话记忆的「出处」是

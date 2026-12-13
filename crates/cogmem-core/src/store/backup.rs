@@ -329,9 +329,13 @@ pub fn search(
                            WHERE s.id = search_fts.ref_id
                              AND s.workspace_id = search_fts.workspace_id),
                          '')
-                -- 溯源（末列，与行映射 index 9 对齐）：摄取文档的文件名
-                -- （metadata_json.filename，origin_uri 兜底）。结构化透出，
-                -- 不再依赖 snippet 截断碰运气暴露；自有语义记忆为 NULL。
+                -- 溯源（末列，与行映射 index 9 对齐）。结构化透出，不再依赖
+                -- snippet 截断碰运气暴露。
+                --   semantic：摄取文档的文件名（metadata_json.filename，
+                --             origin_uri 兜底）；自有语义记忆为 NULL。
+                --   trace   ：`caller_id@stream_id`（哪次会话、哪个宿主）。
+                --             event_traces.origin_uri 对真实数据恒为空串，
+                --             不能像 semantic 那样兜底，故直接拼这两个字段。
                 ,CASE WHEN search_fts.kind = 'semantic'
                      THEN COALESCE(
                        (SELECT json_extract(s.metadata_json, '$.filename') FROM semantic_units s
@@ -340,7 +344,14 @@ pub fn search(
                        (SELECT s.origin_uri FROM semantic_units s
                          WHERE s.id = search_fts.ref_id
                            AND s.workspace_id = search_fts.workspace_id))
-                     ELSE NULL END
+                     ELSE (SELECT CASE
+                                   WHEN COALESCE(t.caller_id, '') = '' THEN t.stream_id
+                                   ELSE t.caller_id || '@' || t.stream_id
+                               END
+                             FROM event_traces t
+                            WHERE t.id = search_fts.ref_id
+                              AND t.workspace_id = search_fts.workspace_id)
+                END
          FROM search_fts
          LEFT JOIN semantic_units sj
                 ON sj.id = search_fts.ref_id
@@ -863,6 +874,58 @@ mod decay_tests {
         assert_eq!(episodic_decay_factor("t"), 1.0);
         assert_eq!(episodic_decay_factor(""), 1.0);
         assert_eq!(episodic_decay_factor(&rfc3339_days_ago(-5)), 1.0);
+    }
+
+    /// 回归：trace 命中必须携带溯源。agent 会话记忆的「出处」是
+    /// `caller_id@stream_id`（哪次会话、哪个宿主），而
+    /// `event_traces.origin_uri` 对真实数据恒为空串，不能兜底。
+    /// 曾经 trace 命中的 source 恒为 NULL，调用方无从归因。
+    #[test]
+    fn trace_hits_carry_caller_and_stream_provenance() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        conn.execute_batch(FTS_DDL).unwrap();
+
+        let now = rfc3339_days_ago(0);
+        // 有 caller_id：拼成 caller@stream
+        conn.execute(
+            "INSERT INTO event_traces
+             (id, stream_id, seq, workspace_id, caller_id, event_type, actor,
+              input_json, actual_outcome, created_at, origin_uri)
+             VALUES ('tr_a', 'stream-aaa', 1, 'ws-src', 'claude-code', 'tool_result',
+                     'test', '{}', '松果体 导出', ?1, '')",
+            params![now],
+        )
+        .unwrap();
+        // 无 caller_id：只出 stream_id，不留悬挂的 '@'
+        conn.execute(
+            "INSERT INTO event_traces
+             (id, stream_id, seq, workspace_id, caller_id, event_type, actor,
+              input_json, actual_outcome, created_at, origin_uri)
+             VALUES ('tr_b', 'stream-bbb', 1, 'ws-src', '', 'turn',
+                     'test', '{}', '松果体 导出', ?1, '')",
+            params![now],
+        )
+        .unwrap();
+        rebuild(&conn).unwrap();
+
+        let hits = search(&conn, "ws-src", "松果体", None).unwrap();
+        let src_of = |id: &str| {
+            hits.iter()
+                .find(|h| h.ref_id == id)
+                .and_then(|h| h.source.clone())
+        };
+        assert_eq!(
+            src_of("tr_a").as_deref(),
+            Some("claude-code@stream-aaa"),
+            "trace hit must expose caller@stream"
+        );
+        assert_eq!(
+            src_of("tr_b").as_deref(),
+            Some("stream-bbb"),
+            "empty caller_id must not leave a dangling separator"
+        );
     }
 
     /// 检索排序：旧情景沉底、语义规则不衰减、LIMIT 按衰减后口径截断。

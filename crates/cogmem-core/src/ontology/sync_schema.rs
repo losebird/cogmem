@@ -97,6 +97,13 @@ pub struct SyncReport {
     pub actions_upserted: i64,
     /// 跳过项（引用了不存在的对象名等），不阻断整体同步
     pub skipped: Vec<String>,
+    /// 账号切换检测（PRD P0 L1「切换连接账号时自动刷新权限边界」）：
+    /// 本次 account_fingerprint 非空且与该系统已存指纹不同。
+    pub account_switched: bool,
+    /// 切换时被拒绝的放宽（"action 名: 说明"）。受控刷新语义：
+    /// 安全属性（risk_level / requires_confirmation）只升不降，
+    /// 与「单调合并拒绝放宽」铁律同哲学。无切换时为空。
+    pub relaxations_rejected: Vec<String>,
 }
 
 pub fn sync_schema(
@@ -119,6 +126,23 @@ pub fn sync_schema(
     let mut report = SyncReport::default();
     let tx = conn.transaction()?;
     let now_s = now();
+
+    // ── 账号切换检测（C22 受控刷新）──
+    // 新旧指纹都非空才检测：空值 = 连接器未提供账号标识，维持原行为。
+    // 描述性内容（对象/字段/关系/动作 schema）随新账号正常刷新；
+    // 动作的安全属性在切换时只升不降（见下方 actions upsert）。
+    let account_switched = !input.account_fingerprint.is_empty()
+        && tx
+            .query_row(
+                "SELECT account_fingerprint FROM world_objects
+                 WHERE workspace_id = ?1 AND system_id = ?2 AND account_fingerprint != ''
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![workspace_id, input.system_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .is_some_and(|stored| stored != input.account_fingerprint);
+    report.account_switched = account_switched;
 
     // ── objects：按 (ws, system_id, name) upsert，id 跨同步稳定 ──
     for obj in &input.objects {
@@ -246,19 +270,54 @@ pub fn sync_schema(
                 .push(format!("action object '{}' not found", act.object));
             continue;
         };
-        let existing: Option<(String, i64)> = tx
+        let existing: Option<(String, i64, String, bool)> = tx
             .query_row(
-                "SELECT id, action_version FROM world_actions
+                "SELECT id, action_version, risk_level, requires_confirmation FROM world_actions
                  WHERE workspace_id = ?1 AND object_id = ?2 AND action_name = ?3",
                 params![workspace_id, obj_id, act.name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                },
             )
             .ok();
         let input_schema = serde_json::to_string(&act.input_schema)?;
         let rule_fields = serde_json::to_string(&act.rule_fields)?;
         let preconditions = serde_json::to_string(&act.preconditions)?;
         match existing {
-            Some((id, version)) => {
+            Some((id, version, old_risk, old_confirm)) => {
+                // 受控刷新（C22）：账号切换时安全属性只升不降——新账号更低
+                // 就保留旧的更严值并记入拒绝明细；描述性字段照常刷新。
+                // 非切换同步维持原行为（新值全量覆盖）。
+                let (risk, confirm) = if account_switched {
+                    let old_rank = RISK_LEVELS.iter().position(|r| *r == old_risk);
+                    let new_rank = RISK_LEVELS.iter().position(|r| *r == act.risk_level);
+                    let mut risk = act.risk_level.clone();
+                    let mut confirm = act.requires_confirmation;
+                    if let (Some(o), Some(n)) = (old_rank, new_rank) {
+                        if n < o {
+                            report.relaxations_rejected.push(format!(
+                                "action '{}': risk_level {} -> {} 拒绝，保留 {}",
+                                act.name, old_risk, act.risk_level, old_risk
+                            ));
+                            risk = old_risk;
+                        }
+                    }
+                    if old_confirm && !confirm {
+                        report.relaxations_rejected.push(format!(
+                            "action '{}': requires_confirmation true -> false 拒绝，保留 true",
+                            act.name
+                        ));
+                        confirm = true;
+                    }
+                    (risk, confirm)
+                } else {
+                    (act.risk_level.clone(), act.requires_confirmation)
+                };
                 tx.execute(
                     "UPDATE world_actions
                      SET risk_level = ?1, requires_confirmation = ?2, input_schema_json = ?3,
@@ -266,8 +325,8 @@ pub fn sync_schema(
                          action_version = ?7
                      WHERE id = ?8",
                     params![
-                        act.risk_level,
-                        i64::from(act.requires_confirmation),
+                        risk,
+                        i64::from(confirm),
                         input_schema,
                         rule_fields,
                         preconditions,
@@ -390,5 +449,97 @@ mod tests {
         let mut input = sample_input();
         input.actions[0].risk_level = "catastrophic".into();
         assert!(sync_schema(&mut c, "ws", &input).is_err());
+    }
+
+    // ── C22 受控刷新：账号切换时安全属性只升不降 ──────────────────────
+
+    /// 在 sample_input 基础上定制指纹与动作安全属性。
+    fn input_for(fp: &str, risk: &str, confirm: bool) -> SchemaSyncInput {
+        let mut input = sample_input();
+        input.account_fingerprint = fp.into();
+        input.actions[0].risk_level = risk.into();
+        input.actions[0].requires_confirmation = confirm;
+        input
+    }
+
+    fn action_state(c: &Connection) -> (String, i64, String) {
+        c.query_row(
+            "SELECT a.risk_level, a.requires_confirmation, o.display_name
+             FROM world_actions a JOIN world_objects o ON o.id = a.object_id
+             WHERE a.workspace_id = 'ws'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn account_switch_never_relaxes_action_safety() {
+        let mut c = conn();
+        // 账号 A 建立 high + 需确认 的动作
+        sync_schema(&mut c, "ws", &input_for("acct-A", "high", true)).unwrap();
+
+        // 切换到账号 B，试图放宽：high -> low、确认 -> false，
+        // 同时改描述性字段（应正常刷新）
+        let mut b = input_for("acct-B", "low", false);
+        b.objects[0].display_name = "客户（新账号视角）".into();
+        let rep = sync_schema(&mut c, "ws", &b).unwrap();
+
+        assert!(rep.account_switched, "fingerprint change must be detected");
+        assert_eq!(
+            rep.relaxations_rejected.len(),
+            2,
+            "both relaxations must be reported: {:?}",
+            rep.relaxations_rejected
+        );
+        let (risk, confirm, display) = action_state(&c);
+        assert_eq!(risk, "high", "risk_level 只升不降");
+        assert_eq!(confirm, 1, "requires_confirmation 不得被静默关闭");
+        assert_eq!(display, "客户（新账号视角）", "描述性内容照常刷新");
+    }
+
+    #[test]
+    fn account_switch_can_raise_safety() {
+        let mut c = conn();
+        sync_schema(&mut c, "ws", &input_for("acct-A", "high", false)).unwrap();
+        // 切换到账号 B 并收紧：high -> critical、确认补上——应被接受
+        let rep = sync_schema(&mut c, "ws", &input_for("acct-B", "critical", true)).unwrap();
+        assert!(rep.account_switched);
+        assert!(rep.relaxations_rejected.is_empty());
+        let (risk, confirm, _) = action_state(&c);
+        assert_eq!(risk, "critical");
+        assert_eq!(confirm, 1);
+    }
+
+    #[test]
+    fn same_account_is_not_a_switch() {
+        let mut c = conn();
+        sync_schema(&mut c, "ws", &input_for("acct-A", "high", true)).unwrap();
+        // 同账号重复同步：不触发保护，放宽照常生效（原行为）
+        let rep = sync_schema(&mut c, "ws", &input_for("acct-A", "low", false)).unwrap();
+        assert!(!rep.account_switched);
+        assert!(rep.relaxations_rejected.is_empty());
+        let (risk, confirm, _) = action_state(&c);
+        assert_eq!(risk, "low");
+        assert_eq!(confirm, 0);
+    }
+
+    #[test]
+    fn empty_fingerprint_keeps_legacy_behavior() {
+        let mut c = conn();
+        sync_schema(&mut c, "ws", &input_for("acct-A", "high", true)).unwrap();
+        // 连接器不提供账号标识（空指纹）：无法检测切换，维持原覆盖行为
+        let rep = sync_schema(&mut c, "ws", &input_for("", "low", false)).unwrap();
+        assert!(!rep.account_switched);
+        let (risk, _, _) = action_state(&c);
+        assert_eq!(risk, "low");
+    }
+
+    #[test]
+    fn first_sync_never_switches() {
+        let mut c = conn();
+        // 首次同步（库里无该系统）：无旧指纹可比，不算切换
+        let rep = sync_schema(&mut c, "ws", &input_for("acct-A", "high", true)).unwrap();
+        assert!(!rep.account_switched);
     }
 }

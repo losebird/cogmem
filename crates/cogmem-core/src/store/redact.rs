@@ -142,6 +142,132 @@ fn push_hit(report: &mut RedactionReport, kind: &str) {
     }
 }
 
+// ── 结构化脱敏（主路径） ────────────────────────────────────────────────
+//
+// 为什么不只靠正则：凭据的可靠标识是**键名**，不是值的字符形态。
+// 正则路径有两个结构性盲区——
+//   1) 值必须匹配 `[A-Za-z0-9_\-\.+/=]{12,}`，短口令或含特殊字符的凭据漏网；
+//   2) 跑在**序列化后**的字符串上，JSON 二次转义（`\"auth_token\": \"…\"`）
+//      会让面向明文设计的模式失配（实测曾因此让 admin token 明文入库）。
+// 这里先解析 JSON、按键名脱敏，再递归进嵌套的 JSON 字符串（tool 输出常把
+// 整份 JSON 再序列化成字符串），正则退居兜底。
+
+/// 强键名：语义上就是凭据载体，**无条件**脱敏（不设长度门槛——短口令
+/// 同样是要保护的，6 位的 `password` 也是口令）。
+fn is_strong_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    const STRONG: &[&str] = &[
+        "api_key", "apikey", "access_token", "accesstoken", "refresh_token",
+        "refreshtoken", "auth_token", "authtoken", "secret_key", "secretkey",
+        "client_secret", "clientsecret", "password", "passwd", "credential",
+        "private_key", "privatekey", "authorization",
+    ];
+    STRONG.iter().any(|p| k.contains(p))
+}
+
+/// 弱键名：`token` / `key` 这类词在业务数据里也常指别的东西
+/// （`daily_token_spent`、`token_type`），需再看值的形态。
+fn is_weak_secret_key(key: &str) -> bool {
+    if is_strong_secret_key(key) {
+        return false;
+    }
+    let k = key.to_ascii_lowercase();
+    k.contains("token") || k.contains("key") || k.contains("secret")
+}
+
+/// 弱键名下值是否像凭据：排除纯数字计数与过短的普通字符串。
+fn looks_like_secret(v: &str) -> bool {
+    let t = v.trim();
+    t.len() >= 8 && !t.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 递归脱敏。返回是否发生过改动。
+fn walk_value(v: &mut serde_json::Value, report: &mut RedactionReport) -> bool {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for (k, val) in map.iter_mut() {
+                // 强键名无条件脱敏；弱键名再看值形态
+                let redact_it = match val {
+                    serde_json::Value::String(s) => {
+                        if is_strong_secret_key(k) {
+                            true
+                        } else if is_weak_secret_key(k) && looks_like_secret(s) {
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if redact_it {
+                    // 标签沿用既有的 `secret_kv`：结构化识别与正则识别做的都是
+                    // 「键值型凭据脱敏」这件事，对外契约（redaction_hits 取值）
+                    // 保持稳定，不因识别方式升级而改变。机制差异体现在标记文本
+                    // `[REDACTED_SECRET]` 与正则路径的 `[REDACTED]` 上。
+                    *val = serde_json::Value::String("[REDACTED_SECRET]".into());
+                    push_hit(report, "secret_kv");
+                    changed = true;
+                    continue;
+                }
+                // 凭据键下若挂的是对象/数组，也要下去找；非凭据键同样递归
+                if walk_value(val, report) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        serde_json::Value::Array(arr) => {
+            let mut changed = false;
+            for item in arr.iter_mut() {
+                if walk_value(item, report) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        serde_json::Value::String(s) => {
+            // 嵌套 JSON 字符串：解析后递归，改动才回写（未改则保留原字节）
+            if let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(s) {
+                if walk_value(&mut inner, report) {
+                    if let Ok(reser) = serde_json::to_string(&inner) {
+                        *s = reser;
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// 结构化脱敏 + 正则兜底。
+///
+/// 能解析成 JSON 就先按键名脱敏（递归进嵌套 JSON 字符串）；未命中则保留
+/// 原始字节，不做无谓的重新序列化。随后**始终**再跑一遍 `redact_text`，
+/// 兜住非键名形态的凭据（`sk-…` / `AKIA…` / `Bearer …` / 卡号）与纯文本。
+pub fn redact_structured(input: &str) -> (String, RedactionReport) {
+    let mut report = RedactionReport::default();
+    let mut working = input.to_string();
+
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(input) {
+        if walk_value(&mut v, &mut report) {
+            if let Ok(s) = serde_json::to_string(&v) {
+                working = s;
+            }
+        }
+    }
+
+    let (out, r2) = redact_text(&working);
+    for h in r2.hits {
+        if !report.hits.contains(&h) {
+            report.hits.push(h);
+        }
+    }
+    (out, report)
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -246,7 +372,47 @@ mod tests {
         assert_eq!(out, "鹅厂上个月那笔紧急备件单 seq=12 金额 50000");
     }
 
-    /// 回归：卡号规则不得吃掉 agent 会话里的良性数字。曾经 13 位 Unix 毫秒
+    /// 结构化脱敏：凭据由键名识别，不依赖值的字符形态。
+    /// 这里覆盖正则路径的结构性盲区——短口令、特殊字符、嵌套 JSON 字符串。
+    #[test]
+    fn structured_redaction_catches_what_regex_misses() {
+        // 1) 短口令：正则要求 >=12 位，结构化按键名命中
+        let (out, rep) = redact_structured(r#"{"password": "abc123", "user": "bob"}"#);
+        assert!(rep.hits.contains(&"secret_kv".to_string()), "{:?}", rep.hits);
+        assert!(!out.contains("abc123"), "{out}");
+        assert!(out.contains("bob"), "非凭据字段不得受影响: {out}");
+
+        // 2) 特殊字符值：正则字符集 [A-Za-z0-9_\-\.+/=] 之外的凭据
+        let (out2, rep2) = redact_structured(r#"{"api_key": "p@$$w0rd!#%^&*"}"#);
+        assert!(rep2.hits.contains(&"secret_kv".to_string()));
+        assert!(!out2.contains("p@$$w0rd"), "{out2}");
+
+        // 3) 嵌套 JSON 字符串：tool 输出常把整份 JSON 再序列化成字符串
+        let nested = r#"{"stdout": "{\"auth_token\": \"cgm_abcdef0123456789\", \"pid\": 1}"}"#;
+        let (out3, rep3) = redact_structured(nested);
+        assert!(rep3.hits.contains(&"secret_kv".to_string()));
+        assert!(!out3.contains("cgm_abcdef0123456789"), "{out3}");
+
+        // 4) 计数类字段不得误伤（daily_token_spent 是数字，不是凭据）
+        let (out4, rep4) = redact_structured(r#"{"daily_token_spent": 123456, "tokens": 987654}"#);
+        assert!(out4.contains("123456"), "计数不应被脱敏: {out4}");
+        assert!(out4.contains("987654"), "{out4}");
+        assert!(!rep4.hits.contains(&"secret_kv".to_string()), "{:?}", rep4.hits);
+
+        // 5) 非 JSON 纯文本：结构化路径跳过，正则兜底仍生效
+        let (out5, rep5) = redact_structured("用 sk-ant-api03-ABCDEFGHIJKLMNOPQRST 调用");
+        assert!(!out5.contains("ABCDEFGHIJKLMNOPQRST"), "{out5}");
+        assert!(!rep5.hits.is_empty());
+    }
+
+    /// 结构化未命中时保留原始字节，不做无谓的重新序列化改写内容。
+    #[test]
+    fn structured_redaction_preserves_bytes_when_nothing_matches() {
+        let original = "{  \"a\" :  1,   \"b\": \"x\"  }";
+        let (out, rep) = redact_structured(original);
+        assert!(!rep.is_redacted(), "{:?}", rep.hits);
+        assert_eq!(out, original, "未命中时应逐字保留");
+    }
     /// 时间戳被当成卡号打码，静默破坏会话内容（与溯源丢失同属「可检索内容
     /// 被静默 narrowing」）。这里锁住常见形态全部放行。
     #[test]

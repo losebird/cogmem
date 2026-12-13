@@ -824,9 +824,11 @@ fn handle_observe(
         ));
     }
     let input_str = serde_json::to_string(&req.input_json)?;
-    let (input_red, h1) = redact_text(&input_str);
-    let (expected_red, h2) = redact_text(&req.expected_outcome);
-    let (actual_red, h3) = redact_text(&req.actual_outcome);
+    // 结构化脱敏优先：按键名识别凭据（递归进嵌套 JSON 字符串），正则兜底。
+    // 纯跑正则会漏掉短口令/特殊字符凭据，且被 JSON 二次转义绕过。
+    let (input_red, h1) = redact::redact_structured(&input_str);
+    let (expected_red, h2) = redact::redact_structured(&req.expected_outcome);
+    let (actual_red, h3) = redact::redact_structured(&req.actual_outcome);
     let mut hits = h1.hits;
     hits.extend(h2.hits);
     hits.extend(h3.hits);

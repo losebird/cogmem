@@ -6,6 +6,8 @@ agent 不能直接改企业规则，只能**提案**；管理员批准后规则�
 
 **本功能已于 2026-12-07 端到端实测跑通**（ONT-1/2/3/4/6 全部验证，ONT-5 仅走到空路径），
 证据见 `.verify-evidence/2026-12-07-ont-pre-cli-ui.md`。
+**2026-12-13 增补 ONT-7**（账号切换受控刷新，PRD P0 L1 的 C22 缺口清零波），
+隔离实例实测，证据见 `.verify-evidence/2026-12-13-c22-r9.md`。
 
 ## Sub-features
 
@@ -20,6 +22,10 @@ agent 不能直接改企业规则，只能**提案**；管理员批准后规则�
 - `ONT-6` 本体检视：`GET /v1/ontology/inspect`。已实测，返回
   `{active_policies, canonical_entities, objects, pending_proposal_list, pending_proposals}`
   —— 注意 `active_policies` 与 `pending_proposals` 是**整数计数**，不是数组。
+- `ONT-7` 账号切换受控刷新（C22）：`POST /v1/ontology/sync` 检测到
+  `account_fingerprint` 变化时，描述性内容照常刷新，但既有动作的安全属性
+  （`risk_level` / `requires_confirmation`）**只升不降**——放宽被拒并记入
+  响应 `relaxations_rejected`，切换经 `account_switched: true` 暴露。已实测。
 
 ## How to get to it (user POV)
 
@@ -113,6 +119,39 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor。
   可观察结果（实测）：`{"active_policies":1,…,"pending_proposal_list":[],"pending_proposals":0}`
   —— 提案已出待审、policy 已生效。
 
+- **账号切换受控刷新（ONT-7）** — 同一 `system_id` 连打两次 `/v1/ontology/sync`
+  （admin 档），第二次换指纹并试图放宽。body 走文件，最小形状：
+
+  ```json
+  {"workspace_id":"ws-verify-ont","system_id":"verifysys","account_fingerprint":"acct-A",
+   "objects":[{"name":"deploytest","display_name":"部署测试对象","primary_key":"id",
+               "aliases":[],"fields":[{"name":"f1","type":"string","enum_values":[]}]}],
+   "links":[],
+   "actions":[{"object":"deploytest","name":"risky_op","risk_level":"high",
+               "requires_confirmation":true,"input_schema":{},
+               "rule_fields":[],"preconditions":[],"hateoas_hint":""}]}
+  ```
+
+  ```bash
+  curl -s -X POST "$A/v1/ontology/sync" -H "authorization: Bearer $TOKEN" \
+    -H 'content-type: application/json' --data-binary @"$BODY_FILE"
+  ```
+
+  第一次用 `acct-A`（high + 需确认），第二次把 `account_fingerprint` 换成 `acct-B`
+  且动作改 `risk_level: "low"`、`requires_confirmation: false`、`display_name` 改掉。
+
+  可观察结果（实测）：
+
+  - sync1：`objects_created: 1`、`account_switched: false`（首次同步无旧指纹可比）。
+  - sync2：`account_switched: true`，`relaxations_rejected` 两条——
+    `"action 'risky_op': risk_level high -> low 拒绝，保留 high"` 与
+    `"action 'requires_confirmation' true -> false 拒绝，保留 true"` 样式；
+    `objects_updated: 1`（描述性内容照常刷新）。
+  - 落库核验（隔离库只读）：`risk_level` 仍 `high`、`requires_confirmation` 仍 `1`、
+    `display_name` 已是新值、`account_fingerprint` 已更新为 `acct-B`。
+  - 反向对照：第二次若改 `risk_level: "critical"`（收紧），应被接受、
+    `relaxations_rejected` 为空。
+
 ## Gotchas
 
 - **批准必须带 `workspace_id`，否则静默查错库。** `approve_proposal` 缺省时回落到
@@ -138,3 +177,12 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor。
   不要假设响应到达顺序等于提交顺序。
 - **`reason` 字段疑似没被持久化**：propose 时传了非空 `reason`，list 回显的是 `""`。
   未深究，别依赖它做断言。
+- **ONT-7 的检测要求新旧指纹都非空**：连接器不提供 `account_fingerprint`（空串）时
+  永远检测不到切换，维持原覆盖行为——`account_switched: false` 别误读成检测失效。
+- **ONT-7 的守卫只覆盖安全属性**：`risk_level`（序 low<medium<high<critical）与
+  `requires_confirmation`；`display_name`/schema/rule_fields/preconditions 等描述性
+  字段照常刷新，别期望它们被保护。**新动作**（旧账号下不存在的动作名）按新账号
+  属性原样写入——守卫只作用于既有动作。
+- **ONT-7 跑完记得清**：`/v1/ontology/sync` 还会连带 `skills::revalidate`（翻版本
+  标志，无新行）。测试工作区的 `world_objects` / `world_actions` / `world_links`
+  三表行用完即删，别留在真库里。

@@ -10,6 +10,8 @@
 （脱敏被转义绕过 / 索引列互斥 / 转义粘连词元 / 溯源不暴露等），
 新增 MEM-7/MEM-8 并扩展 MEM-4，证据见
 `.verify-evidence/2026-12-13-mem-redaction-index-provenance.md`。
+同日增补 MEM-9（docx/pptx 章节树，R9 缺口清零波），证据见
+`.verify-evidence/2026-12-13-c22-r9.md`。
 
 ## Sub-features
 
@@ -28,6 +30,10 @@
   （`\nPORT` 按 `PORT` 可搜，按 `nPORT` 不可搜）。
 - `MEM-8` 命中溯源：每个 hit 带 `source` 字段——trace 为 `caller_id@stream_id`，
   语义记忆为摄取文件名或 `origin_uri`；自有记忆无来源时为 `null`（字段缺席）。
+- `MEM-9` 文档摄取章节树（R9）：docx 标题样式（`w:pStyle` → styles.xml "heading N"，
+  无 styles.xml 时 styleId `HeadingN` 形态兜底）与 pptx title/ctrTitle 占位符
+  按标题分节——节标题进 chunk title 与语义单元元数据，各节内容独立 RYOW 可搜。
+  已实测（两节 docx → `chunks: 2`）。
 
 ## How to get to it (user POV)
 
@@ -95,6 +101,41 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
   两种标记都合法，外部契约只看 `redaction_hits`；无害字段原样保留；
   搜凭据值 0 命中、搜无害词命中同一 `ref_id`。
 
+- **文档摄取章节树（MEM-9）** — 造一个带两个标题节的最小 docx 并摄取。
+  用 python 生成 fixture 与 body 文件（ingest 走 JSON + base64，不是 multipart）：
+
+  ```python
+  # make_fixture.py —— 在 scratch 目录运行，产出 ingest_body.json
+  import base64, io, json, zipfile
+  doc = ('<w:document><w:body>'
+         '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>第一节标题</w:t></w:r></w:p>'
+         '<w:p><w:r><w:t>第一节内容 SECA_TOK。</w:t></w:r></w:p>'
+         '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>第二节标题</w:t></w:r></w:p>'
+         '<w:p><w:r><w:t>第二节内容 SECB_TOK。</w:t></w:r></w:p>'
+         '</w:body></w:document>')
+  styles = ('<w:styles><w:style w:type="paragraph" w:styleId="Heading1">'
+            '<w:name w:val="heading 1"/></w:style></w:styles>')
+  buf = io.BytesIO()
+  with zipfile.ZipFile(buf, 'w') as z:
+      z.writestr('word/document.xml', doc)
+      z.writestr('word/styles.xml', styles)
+  json.dump({"workspace_id": "ws-verify-mem", "filename": "heading-test.docx",
+             "content_base64": base64.b64encode(buf.getvalue()).decode()},
+            open('ingest_body.json', 'w'))
+  ```
+
+  ```bash
+  curl -s -X POST "$A/v1/ingest/document" -H "authorization: Bearer $TOKEN" \
+    -H 'content-type: application/json' --data-binary @"ingest_body.json"
+  ```
+
+  可观察结果（实测）：`{"chunks": 2, "inserted": 2, "skipped_duplicate": 0,
+  "unit_ids": [两个 su_…]}`——修复前同一文档是 1 个平铺块（title=文件名）。
+  两节的 token（SECA_TOK / SECB_TOK）各自 `GET /v1/search` 命中（实测各 1 hit，
+  `ref_id` 为对应节的单元）；语义单元 `metadata_json.chunk_title` 为节标题
+  （实测 `['报销制度','审批流程']` 形态）。pptx 对照：title 占位符成标题、
+  body 占位符不成（单元测试锁定）。
+
 - **确认双门控按设计工作（MEM-3）** — 把同一 body 再 POST 一次：
 
   可观察结果：`seq` 递增到 2，两次 `gate.decision` 都是 `skip_known`，
@@ -150,3 +191,10 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
 - **MEM-7 的负向探针（`nESCTOK` 应 0 命中）只在重投后的索引上成立。**
   若实例跑的是旧二进制，粘连词元仍在索引里，负向探针会"失败"——先确认二进制
   的构建时间晚于相关提交再下结论。
+- **MEM-9 的 ingest 是 JSON + `content_base64`**，不是 multipart；扩展名决定解析
+  路径（docx/pptx 本地解析，pdf 需 parser-service，图片需 VLM）。
+- **MEM-9 在配了 LLM 的 daemon 上摄取会触发实体抽取与图谱边**——测试数据留下
+  派生足迹（语义单元/图谱节点/边），清理成本高。隔离 zero-LLM 实例无派生，
+  配方默认在隔离实例跑。
+- **MEM-9 的测试文档标题要各异**：摄取质量闸门会拒绝重复语料（≥3 块共用同一
+  标题且高密度重复 → 400），两节同名标题的 fixture 会被误伤。

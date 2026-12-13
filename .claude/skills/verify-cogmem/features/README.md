@@ -45,8 +45,8 @@
 
 | ID | 功能 | 文件 | 实测状态 |
 |---|---|---|---|
-| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性；2026-12-13 复测脱敏/索引覆盖/溯源） |
-| ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（ONT-5 仅空路径） |
+| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性；2026-12-13 复测脱敏/索引覆盖/溯源，增补 MEM-9 文档章节树） |
+| ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（2026-12-13 增补 ONT-7 账号切换受控刷新；ONT-5 仅空路径） |
 | PRE | 行动预检与 Impasse 仲裁 | [precheck-impasse.md](precheck-impasse.md) | 已跑通（PRE-1~7） |
 | CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级） |
 | UI | `/ui` 控制台 | [console-ui.md](console-ui.md) | 外壳已跑通，带数据渲染未测 |
@@ -58,6 +58,8 @@ MEM 于 2026-12-13 复测：当日修复的检索/脱敏缺陷落地为三条新
 MEM-7 索引覆盖、MEM-8 命中溯源、MEM-4 扩展结构化脱敏，证据见
 `.verify-evidence/2026-12-13-mem-redaction-index-provenance.md`；
 对应不变量另有常设回归防线 `crates/cogmem-core/tests/behavioral_retrievability.rs`。
+同日 C22/R9 缺口清零波增补 ONT-7（账号切换受控刷新）与 MEM-9（docx/pptx
+章节树），配方在隔离实例实测，证据见 `.verify-evidence/2026-12-13-c22-r9.md`。
 
 **仍未覆盖的**（别当成已验证）：ONT-5 非空提案推导、UI 带令牌的数据渲染、
 CLI-5 llm-setup。各功能文件的 Gotchas 里标了对应条目。

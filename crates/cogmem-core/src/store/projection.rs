@@ -20,8 +20,10 @@ use crate::error::Result;
 /// v2：search_fts 增加 raw 列 + CJK bigram 化（中文子串检索）；
 /// v3：labels 移出 FTS 投影面（溯源改由 SearchHit::source 结构化透出，
 /// 不再混入正文污染 BM25 打分与 snippet）；
+/// v4：索引内容先还原字面转义再分词（`\n` 粘连 token 修复），
+/// 旧索引的 content 列形态已失效，需全量重投；
 /// 版本守卫在守护进程启动时自动全量重投迁移旧库。
-pub const PROJECTION_SCHEMA_VERSION: u64 = 3;
+pub const PROJECTION_SCHEMA_VERSION: u64 = 4;
 
 /// 投影变更事件（写者事务内收集，commit 后同步 drain 到各投影）。
 #[derive(Debug, Clone)]

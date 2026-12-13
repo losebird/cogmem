@@ -112,10 +112,49 @@ fn flush_cjk_run(run: &mut String, out: &mut String) {
     run.clear();
 }
 
+/// 字面 JSON 转义序列还原为它**表示**的字符。
+///
+/// tool 输出常被整份 JSON 二次转义后存入 `actual_outcome`，于是文本里出现
+/// 字面的反斜杠 + n 两个字符。FTS 分词时反斜杠是分隔符、而 `n` 是字母数字，
+/// 于是 `\nPORT` 被粘成单个 token `nPORT`——搜 `PORT` 永远搜不到。
+///
+/// 这不是边角情形：`tool_result` 占生产库 2857 条 trace 的 2767 条（97%），
+/// 其 dominant 形态就是转义 JSON，所以**几乎所有紧跟 `\n` 的词都不可检索**。
+///
+/// 转义序列本来就是换行/引号/反斜杠的**编码**，索引层应当看到它们表示的内容。
+/// 只还原会破坏分词的几种（`\n` `\r` `\t`），其余原样保留。
+fn unescape_for_index(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('n') | Some('r') | Some('t') => {
+                chars.next();
+                out.push(' '); // 统一成空白：换行类转义在此只是词边界
+            }
+            // `\\` `\"` `\/` 等：吃掉反斜杠保留后者，避免分隔符粘连
+            Some(_) => {
+                chars.next();
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// CJK bigram 化（索引与查询共用）：unicode61 不分词 CJK（连续汉字整段成
 /// 单 token），中文子串查询（「报销」命中「报销单超过5000元」）在 v1 永不匹配。
 /// v2 起索引时把 CJK 段切成重叠 bigram、查询时同法扩展，恢复中文子串检索。
 pub fn fts_content(text: &str) -> String {
+    // 先还原字面转义序列，否则 `\nPORT` 会粘成 token `nPORT`（见 unescape_for_index）
+    let text = unescape_for_index(text);
     let mut out = String::with_capacity(text.len() * 2);
     let mut run = String::new(); // 连续 CJK 段
     let mut word = String::new(); // 连续非 CJK 段（整词保留，unicode61 自行分词）

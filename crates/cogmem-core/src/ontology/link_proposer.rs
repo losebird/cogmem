@@ -123,6 +123,11 @@ pub fn propose_cross_system_links(
                 let payload = serde_json::json!({
                     "sig": sig,
                     "from_object_id": from, "to_object_id": to, "field": field,
+                    // 消费方契约（approve_link 反序列化要 from_field/to_field）：
+                    // same_field_name 关系两端即同一共享字段。缺了这两个键，
+                    // 派生出的提案批准时 400 "link payload malformed"——
+                    // 生产/消费契约断裂，提案永远批不掉（2026-12-13 活体发现）。
+                    "from_field": field, "to_field": field,
                     "relation": "same_field_name",
                 });
                 conn.execute(
@@ -186,6 +191,40 @@ mod tests {
             actions: vec![],
         };
         sync_schema(c, "ws", &input).unwrap();
+    }
+
+    /// 生产/消费契约端到端：派生的 link 提案必须能被 approve_proposal 批准
+    /// 并落成 world_links 行。旧测试只测推导不测批准，payload 缺
+    /// from_field/to_field 的断裂就是这样活下来的（批准 400）。
+    #[test]
+    fn derived_link_proposal_is_approvable_end_to_end() {
+        let mut c = conn();
+        sync_system(&mut c, "crm", "tax_id");
+        sync_system(&mut c, "erp", "tax_id");
+        let proposals = propose_cross_system_links(&mut c, "ws", None).unwrap();
+        assert_eq!(proposals.len(), 1);
+
+        let report = crate::ontology::proposal::approve_proposal(
+            &mut c,
+            "ws",
+            &proposals[0].proposal_id,
+        )
+        .expect("derived link proposal must be approvable");
+        assert!(report.applied);
+        assert_eq!(report.proposal_kind, "link");
+
+        let (rel, ff, tf, origin): (String, String, String, String) = c
+            .query_row(
+                "SELECT relation, from_field, to_field, origin FROM world_links
+                 WHERE workspace_id='ws'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("world_links row must exist after approval");
+        assert_eq!(rel, "same_field_name");
+        assert_eq!(ff, "tax_id");
+        assert_eq!(tf, "tax_id");
+        assert_eq!(origin, "proposal");
     }
 
     #[test]

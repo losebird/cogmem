@@ -716,6 +716,24 @@ pub fn apply_skill_proposal(
     }
 }
 
+/// E5（2026-12-14 用户拍板）：把 LLM 综合出的带意图程序写入技能正文。
+/// 服务端睡眠周期后 pass 调用（fail-soft：无 LLM 或调用失败时保留确定性
+/// markdown 兜底）；写路径经 Writer Actor。
+pub fn apply_synthesis(
+    conn: &Connection,
+    workspace_id: &str,
+    skill_id: &str,
+    markdown: &str,
+) -> Result<()> {
+    let now = crate::store::actor::now_rfc3339();
+    conn.execute(
+        "UPDATE procedural_skills SET skill_markdown = ?3, updated_at = ?4
+          WHERE id = ?1 AND workspace_id = ?2",
+        params![skill_id, workspace_id, markdown, now],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

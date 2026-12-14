@@ -32,6 +32,8 @@ const STATE_STYLE: Record<string, string> = {
   draft: "bg-[var(--hover)] text-[var(--muted)]",
   needs_reverify: "bg-[var(--warn-bg)] text-[var(--warn-fg)]",
   deprecated: "bg-[var(--danger-bg)] text-[var(--danger-fg)]",
+  // E3 质量门拒绝态（2026-12-14）：留审计痕迹，不混进 draft 队列
+  rejected: "bg-[var(--hover)] text-[var(--muted)] line-through",
 };
 
 const STATE_KEY: Record<string, MsgKey> = {
@@ -39,6 +41,7 @@ const STATE_KEY: Record<string, MsgKey> = {
   draft: "skills.state.draft",
   needs_reverify: "skills.state.needs_reverify",
   deprecated: "skills.state.deprecated",
+  rejected: "skills.state.rejected",
 };
 
 const inputCls =

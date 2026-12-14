@@ -165,6 +165,10 @@ pub struct CycleReport {
     pub crystals_created: usize,
     pub skills_promoted: Vec<String>,
     pub skills_failed_dry_run: Vec<String>,
+    /// E3 质量门拒绝的链（run_id；单工具重复等，留 eval 痕）
+    pub skills_rejected: Vec<String>,
+    /// E5 待服务端 LLM 综合覆写 markdown 的技能 id（确定性口径兜底）
+    pub synth_candidates: Vec<String>,
     pub eval_runs_written: usize,
     pub brief_updated: bool,
     pub wiki_refreshed: bool,
@@ -181,8 +185,9 @@ pub fn run_cycle(
     // 1) 知识结晶
     let cryst = triage_distill::crystallize_scan(conn, workspace_id, &now, outbox)?;
 
-    // 2) Skill 晋升（Dry-run 沙箱回放）
-    let (promoted, failed, evals) = promote_ready_chains(conn, workspace_id, &now)?;
+    // 2) Skill 晋升（Dry-run 沙箱回放 + E3 质量门 + E2 已处理标记）
+    let (promoted, failed, rejected, synth_candidates, evals) =
+        promote_ready_chains(conn, workspace_id, &now)?;
 
     // 3) AI 晨报（只动 ai_brief_md）
     let brief_updated = update_ai_brief(conn, workspace_id)?;
@@ -197,6 +202,8 @@ pub fn run_cycle(
         crystals_created: cryst.crystals_created,
         skills_promoted: promoted,
         skills_failed_dry_run: failed,
+        skills_rejected: rejected,
+        synth_candidates,
         eval_runs_written: evals,
         brief_updated,
         wiki_refreshed,
@@ -260,10 +267,18 @@ fn promote_ready_chains(
     conn: &Connection,
     workspace_id: &str,
     now: &str,
-) -> Result<(Vec<String>, Vec<String>, usize)> {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>, usize)> {
+    // 已处理标记（E2，零 schema 变更）：eval_runs.details_json.chain_run_id。
+    // 旧行为 passed 假 → promoted_skill_id 不回填 → 候选查询每周期命中同一批
+    // 链重放+插 eval（生产实测 446 行全 passed=0 的无界增长循环）。
     let mut stmt = conn.prepare(
         "SELECT id, tool_chain_sig, success_count FROM tool_chain_runs
-         WHERE workspace_id = ?1 AND success_count >= ?2 AND promoted_skill_id = ''",
+         WHERE workspace_id = ?1 AND success_count >= ?2 AND promoted_skill_id = ''
+           AND NOT EXISTS (
+             SELECT 1 FROM eval_runs e
+              WHERE e.workspace_id = tool_chain_runs.workspace_id
+                AND e.eval_kind = 'skill_dry_run'
+                AND json_extract(e.details_json, '$.chain_run_id') = tool_chain_runs.id)",
     )?;
     let candidates: Vec<ChainCandidate> = stmt
         .query_map(params![workspace_id, TOOLCHAIN_PROMOTION_SUCCESSES], |r| {
@@ -278,9 +293,32 @@ fn promote_ready_chains(
 
     let mut promoted = Vec::new();
     let mut failed = Vec::new();
+    let mut rejected = Vec::new();
+    let mut synth_candidates = Vec::new();
     let mut evals = 0usize;
 
     for cand in candidates {
+        // E3 质量门（2026-12-14 用户拍板）：单工具重复不是「同一种做法」
+        // （生产实证：三连 Bash、三连 memory_propose 都被提为候选）——
+        // distinct 工具 < 2 拒绝；拒绝写 eval 留痕，chain_run_id 标记同时
+        // 停掉复核循环。
+        let distinct: std::collections::HashSet<&str> = cand
+            .tool_chain_sig
+            .split('>')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if distinct.len() < 2 {
+            let details = serde_json::json!({
+                "sandbox": "dry-run",
+                "tool_chain_sig": cand.tool_chain_sig,
+                "chain_run_id": cand.run_id,
+                "reason": "single_tool_repeat",
+            });
+            insert_eval_row(conn, workspace_id, &cand.run_id, false, 0.0, &details, &now)?;
+            evals += 1;
+            rejected.push(cand.run_id);
+            continue;
+        }
         let traces = replay_traces(conn, workspace_id, &cand.tool_chain_sig)?;
         let (steps_json, passed_steps, total_steps) = dry_run_replay(conn, workspace_id, &traces)?;
         let (trigger, object_id, action_id) = chain_bindings(conn, workspace_id, &traces);
@@ -289,13 +327,11 @@ fn promote_ready_chains(
         let is_new = existing.is_none();
         let skill_id = existing.unwrap_or_else(|| format!("sk_{}", ulid::Ulid::new()));
 
+        // E4（2026-12-14）：正文不再灌录像原文（工具输入含命令/路径/文件内容，
+        // bloat + 敏感内容滞留技能文本）；录像细节只留 steps_json。
         let skill_md = format!(
-            "# {trigger}\n\n工具链 `{}`，录像回放 {} 步，成功 {}/{}。\n\n{}\n",
-            cand.tool_chain_sig,
-            total_steps,
-            passed_steps,
-            total_steps,
-            steps_json
+            "# 工具链 {}\n\nDry-run 回放 {} 步，通过 {} 步。Dry-run 为结构校验（绑定存在性与录像无错误标记），非真实工具执行。\n\n逐步录像与结论见 steps_json。\n",
+            cand.tool_chain_sig, total_steps, passed_steps
         );
         let deps = bindings_deps(conn, workspace_id, &object_id, &action_id);
         let source_ids: Vec<String> = traces.iter().map(|(id, ..)| id.clone()).collect();
@@ -309,7 +345,10 @@ fn promote_ready_chains(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'deterministic_steps', ?9, ?10, ?11, 'draft', ?12, 1, ?13)",
                 params![
                     skill_id, workspace_id,
-                    format!("工具链 {}", short_sig(&cand.tool_chain_sig)),
+                    // E1（2026-12-14）：全 sig 入名——旧 short_sig take(8) 让
+                    // Bash>Bash>Bash / Bash>Bash>Write / Bash>Bash>Read 显示成
+                    // 同一个「工具链 Bash>Bas」，审阅队列里候选无法区分。
+                    format!("工具链 {}", cand.tool_chain_sig),
                     trigger, object_id, action_id, cand.tool_chain_sig, skill_md,
                     steps_json, deps.to_string(), serde_json::to_string(&source_ids)?,
                     cand.success_count, now,
@@ -332,24 +371,23 @@ fn promote_ready_chains(
         } else {
             passed_steps as f64 / total_steps as f64
         };
-        let passed = total_steps > 0 && passed_steps == total_steps && !trigger.is_empty();
+        // E2（2026-12-14）：工具链配方没有本体绑定/触发文本（录像输入是
+        // command/file_path 一类），要求 trigger 非空会让 'verified' 对该
+        // recipe_kind 永不可达（生产 16 条 draft 全卡死）。质量已由 E3 在
+        // 候选阶段把关；此处只看录像完整性。
+        let passed = total_steps > 0 && passed_steps == total_steps;
         let details = serde_json::json!({
             "sandbox": "dry-run",
             "tool_chain_sig": cand.tool_chain_sig,
+            "chain_run_id": cand.run_id,
             "steps": total_steps,
             "passed_steps": passed_steps,
             "success_count_at_promotion": cand.success_count,
         });
-        conn.execute(
-            "INSERT INTO eval_runs (id, workspace_id, eval_kind, target_id, passed, score, metrics_json, details_json, created_at)
-             VALUES (?1, ?2, 'skill_dry_run', ?3, ?4, ?5, '{}', ?6, ?7)",
-            params![
-                format!("ev_{}", ulid::Ulid::new()),
-                workspace_id, skill_id, i64::from(passed), score,
-                details.to_string(), now,
-            ],
-        )?;
+        insert_eval_row(conn, workspace_id, &skill_id, passed, score, &details, &now)?;
         evals += 1;
+        // E5：确定性 markdown 可被服务端后 pass 的 LLM 综合覆写
+        synth_candidates.push(skill_id.clone());
 
         if passed {
             conn.execute(
@@ -366,7 +404,33 @@ fn promote_ready_chains(
         }
     }
 
-    Ok((promoted, failed, evals))
+    Ok((promoted, failed, rejected, synth_candidates, evals))
+}
+
+/// eval_runs 单行写入（晋升证据链 + E2 已处理标记共用）。
+fn insert_eval_row(
+    conn: &Connection,
+    workspace_id: &str,
+    target_id: &str,
+    passed: bool,
+    score: f64,
+    details: &serde_json::Value,
+    now: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO eval_runs (id, workspace_id, eval_kind, target_id, passed, score, metrics_json, details_json, created_at)
+         VALUES (?1, ?2, 'skill_dry_run', ?3, ?4, ?5, '{}', ?6, ?7)",
+        params![
+            format!("ev_{}", ulid::Ulid::new()),
+            workspace_id,
+            target_id,
+            i64::from(passed),
+            score,
+            details.to_string(),
+            now,
+        ],
+    )?;
+    Ok(())
 }
 
 /// 录像：链路的成功轨迹（无错误标记、非 tombstone，按 seq 序）。
@@ -588,10 +652,6 @@ fn existing_skill(conn: &Connection, workspace_id: &str, sig: &str) -> Option<St
     .ok()
 }
 
-fn short_sig(sig: &str) -> String {
-    sig.chars().take(8).collect()
-}
-
 // ── AI 晨报（禁改人工置顶区） ──────────────────────────────
 
 /// 「新增记忆」计数口径（2026-12-13 晨报盲区修复）：**今天 born-active** 的
@@ -674,7 +734,7 @@ mod tests {
             "INSERT INTO event_traces
              (id, stream_id, seq, workspace_id, event_type, actor, tool_chain_sig,
               input_json, expected_outcome, actual_outcome, origin_uri, created_at)
-             VALUES (?1, 's1', ?2, 'ws', 'tool_result', 'agent', 'sig-4step',
+             VALUES (?1, 's1', ?2, 'ws', 'tool_result', 'agent', 'Bash>Submit',
                      ?3, 'ok', 'ok', 'o://1', 't')",
             params![
                 format!("evt_{i}"),
@@ -691,7 +751,7 @@ mod tests {
         .unwrap();
         c.execute(
             "INSERT INTO tool_chain_runs (id, workspace_id, tool_chain_sig, success_count, first_trace_id, first_seen_at, last_seen_at)
-             VALUES ('tcr_1', 'ws', 'sig-4step', 1, 'evt_1', 't', 't')
+             VALUES ('tcr_1', 'ws', 'Bash>Submit', 1, 'evt_1', 't', 't')
              ON CONFLICT(workspace_id, tool_chain_sig) DO UPDATE SET success_count = success_count + 1",
             [],
         )
@@ -768,6 +828,94 @@ mod tests {
             .unwrap();
         assert_eq!(state, "draft");
         // 录像错误轨迹也算失败步骤
+    }
+
+    /// E3 质量门（2026-12-14）：单工具重复拒绝——不建技能、eval 留痕
+    /// （chain_run_id 标记），第二周期不复核（停掉无界 eval 增长循环）。
+    #[test]
+    fn single_tool_repeat_chain_is_rejected_without_skill() {
+        let mut c = conn();
+        c.execute(
+            "INSERT INTO tool_chain_runs
+               (id, workspace_id, tool_chain_sig, success_count, first_trace_id, first_seen_at, last_seen_at)
+             VALUES ('tcr_r1', 'ws', 'Bash>Bash>Bash', 3, 'evt_r1', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let mut outbox = Vec::new();
+        let rep = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert_eq!(rep.skills_rejected.len(), 1);
+        assert!(rep.skills_promoted.is_empty() && rep.skills_failed_dry_run.is_empty());
+        let n_skills: i64 = c
+            .query_row("SELECT COUNT(*) FROM procedural_skills", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n_skills, 0, "single-tool repeat must not create a skill");
+        let (passed, details): (i64, String) = c
+            .query_row(
+                "SELECT passed, details_json FROM eval_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(passed, 0);
+        assert!(details.contains("single_tool_repeat") && details.contains("tcr_r1"));
+
+        // 已处理标记：第二周期不再命中该链
+        let rep2 = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert_eq!(rep2.eval_runs_written, 0);
+    }
+
+    /// E2/E1/E4（2026-12-14）：无 trigger 的工具链也能 verified（门已由 E3
+    /// 把质量）；名字全 sig；正文不灌录像原文；promoted_skill_id 回填。
+    #[test]
+    fn triggerless_tool_chain_promotes_with_full_name_and_clean_markdown() {
+        let mut c = conn();
+        for (i, tool) in ["Bash", "Read", "Bash"].iter().enumerate() {
+            c.execute(
+                "INSERT INTO event_traces
+                 (id, stream_id, seq, workspace_id, event_type, actor, tool_chain_sig,
+                  input_json, expected_outcome, actual_outcome, origin_uri, created_at)
+                 VALUES (?1, 's1', ?2, 'ws', 'tool_result', 'agent', 'Bash>Read>Bash',
+                         ?3, 'ok', 'ok', 'o://1', 't')",
+                params![format!("evt_t{i}"), i + 1, format!("{{\"tool\": \"{tool}\", \"input\": \"x\"}}")],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO tool_chain_runs
+               (id, workspace_id, tool_chain_sig, success_count, first_trace_id, first_seen_at, last_seen_at)
+             VALUES ('tcr_t1', 'ws', 'Bash>Read>Bash', 3, 'evt_t0', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let mut outbox = Vec::new();
+        let rep = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert_eq!(rep.skills_promoted.len(), 1);
+        assert_eq!(rep.synth_candidates.len(), 1);
+        let (state, name, md, promoted): (String, String, String, String) = c
+            .query_row(
+                "SELECT s.state, s.name, s.skill_markdown, r.promoted_skill_id
+                   FROM procedural_skills s
+                   JOIN tool_chain_runs r ON r.tool_chain_sig = s.tool_chain_sig",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "verified", "triggerless chain must reach verified (E2)");
+        assert_eq!(name, "工具链 Bash>Read>Bash", "full sig in name (E1)");
+        assert!(!promoted.is_empty(), "promoted_skill_id backfilled (E2)");
+        assert!(md.contains("steps_json") && !md.contains("\"tool\":"), "no raw recording in body (E4): {md}");
+    }
+
+    #[test]
+    fn synth_parse_strips_fences_and_rejects_empty() {
+        use crate::cognition::llm::{parse_synth, synth_prompt};
+        assert_eq!(
+            parse_synth("```markdown\n# 意图\n\n- 第一步\n```").as_deref(),
+            Some("# 意图\n\n- 第一步")
+        );
+        assert_eq!(parse_synth("   "), None);
+        assert!(synth_prompt("A>B", "steps").contains("A>B"));
     }
 
     #[test]

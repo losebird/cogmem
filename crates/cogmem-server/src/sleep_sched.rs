@@ -32,6 +32,61 @@ pub async fn run_sleep_cycle(state: &Arc<AppState>) -> Vec<CycleReport> {
     .await;
     match reports {
         Ok(Ok(reports)) => {
+            // E5（2026-12-14 用户拍板）：LLM 综合后 pass——配了 LLM 时把录像
+            // 摘要成带意图的真步骤覆写技能正文；未配置/调用失败保留确定性
+            // markdown 兜底（fail-soft）。候选先收集再逐个 await，读连接不
+            // 跨 await 点。
+            if let Some(router) = state.llm.clone() {
+                let cands: Vec<(String, String)> = reports
+                    .iter()
+                    .flat_map(|r| {
+                        r.synth_candidates
+                            .iter()
+                            .map(|s| (r.workspace_id.clone(), s.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                for (ws, skill_id) in cands {
+                    let fetched: Option<(String, String)> = {
+                        let conn = match state.engine.read_conn() {
+                            Ok(c) => c,
+                            Err(_) => continue,
+                        };
+                        conn.query_row(
+                            "SELECT tool_chain_sig, substr(steps_json, 1, 4000)
+                               FROM procedural_skills
+                              WHERE id = ?1 AND workspace_id = ?2",
+                            rusqlite::params![skill_id, ws],
+                            |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            },
+                        )
+                        .ok()
+                    };
+                    let Some((sig, steps)) = fetched else { continue };
+                    match cogmem_core::cognition::llm::synth_skill(&router, &sig, &steps).await {
+                        Ok(synth) => {
+                            let md = format!(
+                                "# 工具链 {}\n\n{}\n\n---\n\n确定性口径：dry-run 结构校验；逐步录像见 steps_json。\n",
+                                sig, synth
+                            );
+                            let engine = state.engine.clone();
+                            let sid = skill_id.clone();
+                            let ws2 = ws.clone();
+                            let _ = engine.writer().write_json(move |conn| {
+                                cogmem_core::store::skills::apply_synthesis(
+                                    conn, &ws2, &sid, &md,
+                                )?;
+                                Ok(serde_json::json!({ "skill_id": sid }))
+                            });
+                            tracing::info!(skill = %skill_id, "skill markdown synthesized");
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "skill synthesis skipped (fail-soft)")
+                        }
+                    }
+                }
+            }
             for r in &reports {
                 state.events.publish(CogEvent::DigestReady {
                     workspace_id: r.workspace_id.clone(),

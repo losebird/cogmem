@@ -1815,3 +1815,44 @@ materials cat / HTML 转义口径 / NotFound / grep 覆盖）；全量 **424 过
 活体验证；十问之外附带收口：hook UTF-8 stdin 根因、历史乱码往返修复+备份、
 投影 v5 重投。遗留记档：routes.rs:693 既有 noop 警告、整页任务通知空页罕见
 边、双重 corrupt cell 只脱一层。
+
+---
+
+## 产品十问后续 · 技能功能审查与 E 批修复（2026-12-14，用户拍板 E1–E5 + 存量批量拒）
+
+**触发**：用户见技能页 14 条「工具链」候选（名字截断碰撞）问「这真的是正确的
+吗」。审查结论：**管道是活的**（A 批 #10 修复后 0→16 候选，端到端跑通），但
+四缺陷一设计问题——
+1. **晋升门对工具链配方永不可达**：`passed` 要求 trigger 非空，而工具链录像
+   输入无 query 类键 → 16 条全卡 draft、`verified` 不可达；
+2. **夜间复核循环**：passed 假 → `promoted_skill_id` 不回填 → 候选查询每周期
+   命中同一批链重放+插 eval；实测 **446 行全 passed=0**，无界增长；
+3. **名字 8 字符截断碰撞**：`short_sig` take(8) 让三个不同 sig 显示同名，
+   审阅队列里候选无法区分；
+4. **录像原文灌进技能正文**：空标题 + 全量录像 JSON（命令/路径/文件内容）；
+5. **设计**：门槛数次数不数质量——三连 Bash、三连 memory_propose 都成候选。
+
+**修复（E1–E5）**：E1 名字全 sig（截断交 UI 省略号）；E2 工具链配方不要求
+trigger，eval `details_json.chain_run_id` 作已处理标记（零 schema 变更）+
+候选查询 `NOT EXISTS` 排除——循环停；E3 质量门 distinct 工具 ≥2，单工具重复
+拒绝且 eval 留痕 `single_tool_repeat`；E4 技能正文改人类可读摘要（全 sig +
+步数 + dry-run 口径），录像只留 `steps_json`；E5 LLM 综合后 pass（服务端
+sleep_sched：配了 LLM 把录像摘要成带意图真步骤覆写正文，
+`skills::apply_synthesis`；未配置/失败回落确定性 markdown，fail-soft）。
+UI 增 `rejected` 状态徽章（zh「已拒（质量门）」/ en「Rejected (quality
+gate)」），i18n 784 键。
+
+**存量处置（用户拍板：按新口径批量拒、有意义者留人审）**：daemon 停跑清理
+脚本——3 条单工具 draft → `rejected`；16 条名字修全 sig；阈值链插
+legacy-hold eval 标记（24 条）停复核，legacy draft 保持 draft 留人审不自动
+翻转。**纠错如实记档**：初版脚本把低于阈值的链也误标（57 标记），会误排除
+其未来晋升资格——已删 <3 的标记（剩 24 全在阈值链上）。
+
+**验证**：全量 **427/0**（+3：单工具拒+不复核 / 无 trigger verified+全 sig 名+
+干净正文 / synth 解析）；golden_eval sig 改多工具形态（24/24）；活体 3/3：
+13 draft + 3 rejected + 全 sig 名 / `sleep/run` evals=0 / 周期后状态不翻转。
+release 重建 + daemon 换装（pid 48992 / 端口 62365，杀后复核进程表）。
+证据归档 `.verify-evidence/2026-12-14-batch-e/`。
+
+**边界如实记档**：E5 综合只在新晋升触发（legacy 已标记，存量零 LLM 成本）；
+rejected 技能留审计痕迹不删除；低于阈值链保留未来晋升资格。

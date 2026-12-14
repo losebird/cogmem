@@ -1319,7 +1319,7 @@ fn golden_toolchain_three_successes_dryrun_promotion() {
             "amount": 1200
         }));
         req.novelty_flag = i == 0;
-        req.tool_chain_sig = "sig-4step".into();
+        req.tool_chain_sig = "Bash>Submit>Order".into(); // E3 质量门要求 distinct 工具 ≥2（单工具 sig 不再晋升）
         req.actual_outcome = "单据创建成功".into();
         let r = engine.writer().observe(req).unwrap();
         if i == 0 {

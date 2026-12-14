@@ -110,6 +110,7 @@ export const zh = {
   "skills.state.verified": "已验证",
   "skills.state.needs_reverify": "待重验",
   "skills.state.deprecated": "已弃用",
+  "skills.state.rejected": "已拒（质量门）",
   "skills.warn.short": "依赖失效",
   "skills.warn.reverify": "依赖或本体已变更，重验通过前不会推荐上手态。",
   "skills.detail.close": "关闭",
@@ -961,6 +962,7 @@ export const en: Record<MsgKey, string> = {
   "skills.state.verified": "Verified",
   "skills.state.needs_reverify": "Needs reverify",
   "skills.state.deprecated": "Deprecated",
+  "skills.state.rejected": "Rejected (quality gate)",
   "skills.warn.short": "deps invalid",
   "skills.warn.reverify":
     "Dependencies or ontology changed; this skill is not recommended for ready-to-hand until it passes reverification.",

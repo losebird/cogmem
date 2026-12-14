@@ -91,6 +91,47 @@ pub async fn critique(router: &LlmRouter, context: &Value) -> Result<CriticOutco
     })
 }
 
+// ── Skill 综合（E5，2026-12-14 用户拍板）──────────────────────────────
+
+/// 综合提示词：把工具链录像压成带意图的可复用程序。明确禁带完整命令
+/// 原文——录像正文不得原样灌进技能文本（缺陷 4 的正面约束）。
+pub fn synth_prompt(sig: &str, steps_excerpt: &str) -> String {
+    format!(
+        "你是 CogMem 的技能综合器。下面是某条工具链录像的结构化摘要（工具序列与每步输入截断）。\n\
+         请综合成一段可复用的操作程序：markdown，先一句意图概述，再按步骤列出每步目的与关键参数提示。\n\
+         不要编造录像中没有的步骤；不要包含完整命令原文；控制在 400 字内。\n\
+         只输出 markdown 正文。\n\n\
+         工具序列：{sig}\n\n录像摘要：\n{excerpt}",
+        sig = sig,
+        excerpt = steps_excerpt
+    )
+}
+
+/// 解析综合结果：剥代码围栏；空结果视为失败（调用方回落确定性口径）。
+pub fn parse_synth(text: &str) -> Option<String> {
+    let t = text.trim();
+    let t = t
+        .strip_prefix("```markdown")
+        .or_else(|| t.strip_prefix("```"))
+        .unwrap_or(t);
+    let t = t.strip_suffix("```").unwrap_or(t).trim();
+    if t.is_empty() {
+        return None;
+    }
+    Some(t.chars().take(2000).collect())
+}
+
+/// 调用 reflex 模型综合技能程序；超时与降级由调用方决定（fail-soft）。
+pub async fn synth_skill(
+    router: &LlmRouter,
+    sig: &str,
+    steps_excerpt: &str,
+) -> Result<String> {
+    let reply = router.complete(&synth_prompt(sig, steps_excerpt), false).await?;
+    parse_synth(&reply.text)
+        .ok_or_else(|| crate::error::CogMemError::Invalid("synth reply empty".into()))
+}
+
 // ── Rerank ─────────────────────────────────────────────────────────────
 
 pub struct RerankOutcome {

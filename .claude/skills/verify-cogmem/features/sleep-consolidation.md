@@ -13,6 +13,14 @@
 - `SL-2` wiki 日刷：睡眠周期 step 4 `refresh_wiki_daily`——active=0 跳过；
   `MAX(generated_at)` 已是今天（UTC 日）跳过；否则 `wiki::generate`。旧世界只有
   路由按需触发，主题页冻结在最后一次手动生成的日期。CycleReport 带 `wiki_refreshed`。
+- `SL-3` 晋升质量门与已处理标记（2026-12-14 E 批）：distinct 工具 <2 的链
+  拒绝晋升（不建技能、eval 留痕 `reason=single_tool_repeat`）；`passed` 不再要求
+  trigger 非空（工具链配方无本体绑定，旧口径让 `verified` 永不可达）；eval
+  `details_json.chain_run_id` 即已处理标记——候选查询 `NOT EXISTS` 排除，停掉
+  「passed 假 → 不回填 → 每周期重放」的无界 eval 增长循环（生产实测 446 行全 0）。
+- `SL-4` LLM 综合后 pass（E5，fail-soft）：配了 LLM 时把录像摘要成带意图的
+  真步骤覆写技能正文（`skills::apply_synthesis`）；未配置/调用失败保留确定性
+  markdown 兜底。技能正文不灌录像原文（E4）：录像细节只留 `steps_json`。
 
 ## How to get to it (user POV)
 
@@ -49,6 +57,13 @@ Preconditions: 隔离 `--home` 实例（基线前提）；工作区 `ws-verify-s
   4. 同日再 `POST /v1/sleep/run` → `wiki_refreshed: false`（日门正确行为）。
 
   可观察结果：主题页日期 = 运行日；同日二次运行不刷。
+
+- **质量门拒绝与已处理标记（SL-3）** — 隔离 home 用 SQL fixture 种单工具链
+  （`tool_chain_runs.tool_chain_sig='Bash>Bash>Bash'`、success_count=3）→ 等安静窗
+  → `POST /v1/sleep/run` → 报告含 `skills_rejected` 且 `GET /v1/skills` 不增技能行；
+  同日再跑 → `eval_runs_written=0`（chain_run_id 已处理标记）。对照组：多工具链
+  （`Bash>Read>Bash` ×3、输入无 query 类键）→ 技能 `state='verified'`、名字为全 sig、
+  `tool_chain_runs.promoted_skill_id` 回填。
 
 ## Gotchas
 

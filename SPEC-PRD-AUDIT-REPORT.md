@@ -1639,3 +1639,57 @@ queue_status 同口径 COUNT）；首页 NotificationStrip 补「入档 {d} ·
 **验证**：全量 **417 过 / 0 败**；release 重建（23:39）+ daemon 换装
 （pid 33068）；digest 端点新字段实测在位（distill_candidates_pending=0、
 draft_memories=5）。
+
+---
+
+## 产品十问根因分析与 A 批修复（2026-12-14，用户拍板「先根因后修复、A 批先做」）
+
+**触发**：用户带截图提出 10 项产品问题，要求先按第一性原理给出根本原因、
+再动手。逐项分析结论：绝大多数不是「机制缺失」，而是**机制在、但没人触发
+或没人喂**——与「写进去读不出」同族的接线层断裂。十项分批：A=#1 晨报表述、
+#9 wiki 日刷、#10 链签名生产者、#5 watcher 持久化；B=#3 时间精度、#6
+attempts 标签语义、#2 活动流治理、#8 图密度控制；C=#7 文档管理 API+UI；
+D=#4 VFS 范围（需用户拍板）。
+
+**A 批四条根因**：
+
+1. **晨报表数口径**（sleep_worker `count_new_memories`）：原 SQL 只数
+   「今天创建且已 active」。审阅晋升型记忆（propose 落 draft、次日
+   decide→archive 转正）永远数不进去——昨天入档的五条教训在晨报里显示
+   0 条。写入发生了、计数口径漏了。修复：`created_at=今天且 active` **或**
+   `updated_at=今天且 epistemics.adoption='digest_promoted' 且 muted=0`
+   （非 crystal 不变）。
+2. **wiki 日刷无执行者**：`wiki::generate` 只有路由触发（按需），主题页
+   冻结在最后一次手动生成的日期——「每日刷新」承诺没有执行体。修复：睡眠
+   周期新增 step 4 `refresh_wiki_daily`——active=0 跳过；`MAX(generated_at)`
+   已是今天（UTC 日）跳过；否则 generate。CycleReport 增 `wiki_refreshed`。
+   **边界如实记档**：无标签语料 collect 出零主题 → generated_at 恒 NULL →
+   每 tick 重试（无害；无状态列记录「已试过」，成噪可加列）。
+3. **工具链签名无生产者**（#10，「为什么没有技能」的结构性根因）：晋升链
+   `tool_chain_runs success_count≥3 → 睡眠晋升` 完整存在，但 observe 路径
+   从不送 `tool_chain_sig`（客户端/hook 送空串），台账恒零行——hook-only
+   部署里技能晋升**数学上不可达**（生产库 tool_chain_runs=0、
+   procedural_skills=0 实证）。修复：observe 服务端在 sig 为空且
+   event_type=tool_result 时，从同流最近 ≤3 条 tool_result 的工具名按旧→新
+   以 '>' 连接推导；客户端显式 sig 不覆盖；turn 事件不推导。
+4. **watcher 状态仅内存**（threads.rs WatcherCtl）：用户手动启动线程监控后，
+   daemon 重启（换装/重启机）即归零「未监控」——状态在 Mutex 里不在库里，
+   用户以为开着、其实每次升级就丢。修复：start 写 `watcher.running` 旗标
+   文件（best-effort，失败仅 warn），stop 删除；daemon 启动检查旗标自动
+   恢复（MCP 早退路径之后）。
+
+**验证**：全量 **421 过 / 0 败**（+4：晨报口径、wiki 日门、链台账阈值、
+显式 sig/turn 遗留行为守护）。隔离实例（`--home` 独立目录，生产 daemon
+未动）活体：watcher start→旗标文件→杀 daemon→重启→`running:true` 自动
+恢复→stop→旗标删除；9 次 observe（A,B,C×3）→ `tool_chain_runs 'A>B>C'
+count=3` 且 trace 行携带 sig；propose→archive→睡眠周期后晨报「新增记忆：
+1 条」；播种带标签 unit 后 sleep/run → `wiki_refreshed:true`、topics
+`[('label:报销', 今天)]`。生产 daemon 已换装新二进制（pid 47044 / 端口
+60071），hook 送 `input_json.tool` → 真实序列自此刻入台账。
+
+**边界如实记档**：#10 喂入的真实链在隔离实例当周期即走到晋升尝试
+（`skills_failed_dry_run=1`，隔离环境无 LLM 干跑失败）——喂入链路已通，
+干跑能否通过取决于环境的 LLM 配置；wiki 无标签语料的每-tick 重试边界如上。
+
+**提交**：a6ec721（actor.rs / sleep_worker.rs / threads.rs / main.rs /
+tests/tool_chain_sig.rs）。B/C/D 批按用户拍板顺序待做。

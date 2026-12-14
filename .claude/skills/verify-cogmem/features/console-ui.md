@@ -25,6 +25,15 @@
   `操作失败: missing or invalid bearer token`；带令牌 → 批量审阅徽章
   `1` + `待处理：提案 1` + 队列行渲染种子提案。旧 "Bearer Token 输入框"
   形态已随 UI 演进消失，别再按它断言。
+- `UI-6` B 批治理面（2026-12-14 已实测，CDP 10/10 断言）：
+  「我的活动」tab 默认只呈现人本事件——前端给 `/v1/traces` 传
+  `types=turn,human_edit,breakdown,impasse`，「含工具流水」开关去掉该
+  参数展开 tool_call/tool_result（服务端 types 白名单与游标分页正交，
+  缺省 = 全量遗留行为）；阅读列时间戳为本地 `MM-DD HH:MM:SS`（`fmtTs`，
+  完整 ISO 在 title）；事件标题 JSON 载荷（`{"prompt":…}`）可读化为
+  prompt 原文，截断 JSON 走捞取兜底；蒸馏队列仅真重试时显示
+  「重试 {n} 次」；图谱视图密度控制 = 图例可点类型显隐 + 连接数门槛
+  select。脚本范本 `batch_b_ui.mjs`（chat-scratch 有副本）。
 
 ## How to get to it (user POV)
 
@@ -125,3 +134,9 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例。
   数据渲染验证前先 `POST /v1/onboarding/complete`（公开端点），否则测到的是向导。
 - **审阅队列的"理由/标题"列显示的是提案 `reason` 字段**，不是 payload 里的
   title——种子数据要让 reason 独特好断言（payload title 在展开行里）。
+- **「我的活动」治理视图不呈现 `<task-notification>` 任务通知**（宿主系统
+  管道经 UserPromptSubmit 注入，不是人的活动；数据层原样保留）。别断言
+  它在场；该过滤与「含工具流水」开关正交（开关只改 types 参数）。
+- **历史乱码 trace 不修复**：2026-12-14 前 `observe_hook.py` 按 Windows
+  locale（GBK）解码 stdin，非 ASCII prompt 写入即乱码；修复后新数据干净。
+  断言 prompt 可读性时区分历史行（乱码但可读化生效）与新行。

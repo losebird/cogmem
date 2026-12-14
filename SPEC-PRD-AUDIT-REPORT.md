@@ -1693,3 +1693,51 @@ count=3` 且 trace 行携带 sig；propose→archive→睡眠周期后晨报「�
 
 **提交**：a6ec721（actor.rs / sleep_worker.rs / threads.rs / main.rs /
 tests/tool_chain_sig.rs）。B/C/D 批按用户拍板顺序待做。
+
+---
+
+## 产品十问 · B 批修复（2026-12-14，#3 时间精度 / #6 重试语义 / #2 活动治理 / #8 图密度）
+
+**触发**：十问分析续批，用户拍板 A 批后接 B 批。
+
+**根因与修复**：
+
+1. **#3 时间线未精确到分秒**：呈现层三处 `slice(0,10)` 只留日期
+   （首页 ItemCard / 身份视图 / 知识库树成员）。新增 `fmtTs`（本地时区
+   `MM-DD HH:MM:SS`），完整 ISO 原值走 title 悬停——阅读列不挤、溯源不丢。
+2. **#6「尝试 N 次」噪音且语义不明**：`attempts` 是队列任务的消费次数
+   （处理前先落账、跨重试保留），一次成功也显示「尝试 1 次」。改为仅
+   `attempts > 1` 时显示「重试 {n} 次」（n = attempts − 1）。
+3. **#2 活动流被工具流水刷屏**：生产实测 tool_result 占 trace 96%
+   （2997/3110）。三层修复——
+   - **服务端**：`/v1/traces` 增 `types` CSV 白名单（与游标分页正交；缺省
+     不过滤 = 遗留行为）；前端「我的活动」默认只传人本类型
+     （turn/human_edit/breakdown/impasse），「含工具流水」开关按需展开；
+   - **呈现层**：`readableEventTitle` 把 `{"prompt":…}` JSON 标题取回
+     prompt 原文；截断 JSON 走正则捞取兜底（还原基本转义、尾部 … 如实
+     标记）；同时 traces 的 input 兜底窗口 120→500——生产 104 条 turn 里
+     71 条被 120 窗口拦腰截半成非法 JSON，可读化失效的主因；
+   - **数据治理**：`<task-notification>` 任务通知（宿主系统管道经
+     UserPromptSubmit 注入为 prompt）治理视图不呈现，数据层原样保留。
+4. **#8 图谱拥挤**：GraphView 增密度控制——节点类型显隐（图例可点）+
+   连接数门槛选择（全部/≥1/≥2/≥3）；二者与边家族过滤同在 view 数据层，
+   sim/adj/draw/3D 同口径受益。
+
+**附带根因修复（hook 编码，#2 验证时发现）**：活动流非 ASCII prompt 整串
+乱码——`observe_hook.py` 的 `json.load(sys.stdin)` 在 Windows 按 locale
+（GBK）解码 stdin，而宿主以 UTF-8 传入；生产 trace 乱码即此。改读
+`sys.stdin.buffer` 显式 UTF-8 解码。行为验证含负向探针（旧路径在本环境
+必乱码）+ UserPromptSubmit/PostToolUse 中文双用例。**边界如实记档**：
+历史乱码行不修复——写入时已 corrupt，往返修复有风险，留用户拍板。
+
+**验证**：全量 **422 过 / 0 败**（+1 `traces_types_filter_whitelist`）。
+API 活体（生产 daemon）：白名单只回人本类型 / 缺省含 tool_result（遗留）
+/ tombstone 恒排除 / 过滤 × 游标分页页不重叠。CDP UI 活体（headless
+Chrome，token 只经环境变量；截图存 chat-scratch `batch_b_ui/`）：10 断言
+全 PASS——分秒时间戳双视图、视图无 `{"prompt":` 原文、开关展开工具行、
+「尝试 N 次」消失、密度控件在位且图例点击节点数下降。release 重建 ×3 +
+daemon 换装（终态 pid 45636 / 端口 57030）。
+
+**边界如实记档**：历史乱码行不修复（上）；整页全为任务通知时治理视图
+空页（has_more 仍 true，切 tab/开关即恢复）——罕见边；routes.rs:693 既有
+noop_method_call 警告只记不修（非本批引入）。

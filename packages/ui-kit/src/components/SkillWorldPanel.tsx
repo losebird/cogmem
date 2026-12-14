@@ -447,6 +447,17 @@ export default function SkillWorldPanel({
             }
           />
           <p className="mb-3 max-w-2xl text-sm text-[var(--muted)]">{t("skills.intro.desc")}</p>
+          {/* E 批可见性（2026-12-14）：状态汇总行——rejected 行排序在列表末，
+              没有汇总行时治理状态的变化在首屏完全不可见（用户实证「没有任何改变」） */}
+          {skills !== null && (
+            <p className="mb-3 text-xs text-[var(--muted)]">
+              {t("skills.summary", {
+                d: (skills ?? []).filter((s) => s.state === "draft").length,
+                r: (skills ?? []).filter((s) => s.state === "rejected").length,
+                v: (skills ?? []).filter((s) => s.state === "verified").length,
+              })}
+            </p>
+          )}
           {/* FX2 追加块：空态点名两个数据来源，创建按钮直达表单 */}
           {(skills ?? []).length === 0 && skills !== null && (
             <div className="rounded-lg border border-dashed border-[var(--border)] p-4">

@@ -94,6 +94,7 @@ export const zh = {
   "skills.subtitle": "从你的经验中提炼出的可复用流程",
   "skills.intro.desc":
     "同一种做法在会话里反复出现时，夜间巩固 worker 会在 Dry-run 沙箱回放后提出技能候选。",
+  "skills.summary": "待审 {d} · 已拒 {r} · 已验证 {v}",
   "skills.load": "加载目录",
   "skills.dryrun": "Dry-run 沙箱回放",
   "skills.tab.ops": "运行与运维",
@@ -945,6 +946,7 @@ export const en: Record<MsgKey, string> = {
   "skills.subtitle": "Reusable routines distilled from your experience",
   "skills.intro.desc":
     "When an action repeats across sessions, the nightly consolidation worker proposes a skill candidate after a dry-run sandbox replay.",
+  "skills.summary": "{d} awaiting review · {r} rejected · {v} verified",
   "skills.load": "Load catalog",
   "skills.dryrun": "Dry-run replay",
   "skills.tab.ops": "Runtime & ops",

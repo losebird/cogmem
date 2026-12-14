@@ -13,11 +13,15 @@
 - `SL-2` wiki 日刷：睡眠周期 step 4 `refresh_wiki_daily`——active=0 跳过；
   `MAX(generated_at)` 已是今天（UTC 日）跳过；否则 `wiki::generate`。旧世界只有
   路由按需触发，主题页冻结在最后一次手动生成的日期。CycleReport 带 `wiki_refreshed`。
-- `SL-3` 晋升质量门与已处理标记（2026-12-14 E 批）：distinct 工具 <2 的链
-  拒绝晋升（不建技能、eval 留痕 `reason=single_tool_repeat`）；`passed` 不再要求
-  trigger 非空（工具链配方无本体绑定，旧口径让 `verified` 永不可达）；eval
-  `details_json.chain_run_id` 即已处理标记——候选查询 `NOT EXISTS` 排除，停掉
-  「passed 假 → 不回填 → 每周期重放」的无界 eval 增长循环（生产实测 446 行全 0）。
+- `SL-3` 晋升质量门与已处理标记（2026-12-14 E 批 + 门口径收紧）：两类链不
+  进队列——distinct 工具 <2（`reason=single_tool_repeat`）与**纯工具名链**
+  （录像既无本体绑定 object_id/action_id 也无 query 类触发键；收紧为用户拍板：
+  纯工具名链不承载「做法」语义；`reason=pure_tool_chain_no_binding`）。拒绝均
+  不建技能、eval 留痕；`passed` 不要求 trigger 非空（有绑定的链看录像完整性）；
+  eval `details_json.chain_run_id` 即已处理标记——候选查询 `NOT EXISTS` 排除，
+  停掉「passed 假 → 不回填 → 每周期重放」的无界 eval 增长循环（生产实测
+  446 行全 0）。收紧后只有带语义绑定（object_id/action_id/query 类键）的链
+  才可能晋升；存量 16 条纯链 draft 已批量 rejected 留痕（队列清空）。
 - `SL-4` LLM 综合后 pass（E5，fail-soft）：配了 LLM 时把录像摘要成带意图的
   真步骤覆写技能正文（`skills::apply_synthesis`）；未配置/调用失败保留确定性
   markdown 兜底。技能正文不灌录像原文（E4）：录像细节只留 `steps_json`。

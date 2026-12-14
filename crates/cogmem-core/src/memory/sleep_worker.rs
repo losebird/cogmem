@@ -320,8 +320,24 @@ fn promote_ready_chains(
             continue;
         }
         let traces = replay_traces(conn, workspace_id, &cand.tool_chain_sig)?;
-        let (steps_json, passed_steps, total_steps) = dry_run_replay(conn, workspace_id, &traces)?;
+        // 门口径收紧（2026-12-14 用户拍板）：纯工具名链不进队列——录像既无
+        // 本体绑定（object_id/action_id）也无触发文本（query 类键）时，只是
+        // 通用工具名的重复（hook 流水的常态形态），不承载「做法」语义；
+        // 拒绝留痕，chain_run_id 标记停复核。
         let (trigger, object_id, action_id) = chain_bindings(conn, workspace_id, &traces);
+        if trigger.is_empty() && object_id.is_empty() && action_id.is_empty() {
+            let details = serde_json::json!({
+                "sandbox": "dry-run",
+                "tool_chain_sig": cand.tool_chain_sig,
+                "chain_run_id": cand.run_id,
+                "reason": "pure_tool_chain_no_binding",
+            });
+            insert_eval_row(conn, workspace_id, &cand.run_id, false, 0.0, &details, &now)?;
+            evals += 1;
+            rejected.push(cand.run_id);
+            continue;
+        }
+        let (steps_json, passed_steps, total_steps) = dry_run_replay(conn, workspace_id, &traces)?;
 
         let existing = existing_skill(conn, workspace_id, &cand.tool_chain_sig);
         let is_new = existing.is_none();
@@ -865,10 +881,10 @@ mod tests {
         assert_eq!(rep2.eval_runs_written, 0);
     }
 
-    /// E2/E1/E4（2026-12-14）：无 trigger 的工具链也能 verified（门已由 E3
-    /// 把质量）；名字全 sig；正文不灌录像原文；promoted_skill_id 回填。
+    /// E2/E1/E4（2026-12-14）：有绑定（触发文本）的工具链 verified；名字全
+    /// sig；正文不灌录像原文；promoted_skill_id 回填。
     #[test]
-    fn triggerless_tool_chain_promotes_with_full_name_and_clean_markdown() {
+    fn bound_tool_chain_promotes_with_full_name_and_clean_markdown() {
         let mut c = conn();
         for (i, tool) in ["Bash", "Read", "Bash"].iter().enumerate() {
             c.execute(
@@ -877,7 +893,11 @@ mod tests {
                   input_json, expected_outcome, actual_outcome, origin_uri, created_at)
                  VALUES (?1, 's1', ?2, 'ws', 'tool_result', 'agent', 'Bash>Read>Bash',
                          ?3, 'ok', 'ok', 'o://1', 't')",
-                params![format!("evt_t{i}"), i + 1, format!("{{\"tool\": \"{tool}\", \"input\": \"x\"}}")],
+                params![
+                    format!("evt_t{i}"),
+                    i + 1,
+                    format!("{{\"tool\": \"{tool}\", \"input\": \"x\", \"query\": \"跑测试链\"}}")
+                ],
             )
             .unwrap();
         }
@@ -905,6 +925,45 @@ mod tests {
         assert_eq!(name, "工具链 Bash>Read>Bash", "full sig in name (E1)");
         assert!(!promoted.is_empty(), "promoted_skill_id backfilled (E2)");
         assert!(md.contains("steps_json") && !md.contains("\"tool\":"), "no raw recording in body (E4): {md}");
+    }
+
+    /// 门口径收紧（2026-12-14 用户拍板）：纯工具名链（录像无本体绑定/触发
+    /// 文本）不进队列——拒绝留痕、不建技能、不复核。
+    #[test]
+    fn pure_tool_chain_never_enters_queue() {
+        let mut c = conn();
+        for (i, tool) in ["Bash", "Read", "Grep"].iter().enumerate() {
+            c.execute(
+                "INSERT INTO event_traces
+                 (id, stream_id, seq, workspace_id, event_type, actor, tool_chain_sig,
+                  input_json, expected_outcome, actual_outcome, origin_uri, created_at)
+                 VALUES (?1, 's1', ?2, 'ws', 'tool_result', 'agent', 'Bash>Read>Grep',
+                         ?3, 'ok', 'ok', 'o://1', 't')",
+                params![format!("evt_p{i}"), i + 1, format!("{{\"tool\": \"{tool}\", \"input\": \"x\"}}")],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO tool_chain_runs
+               (id, workspace_id, tool_chain_sig, success_count, first_trace_id, first_seen_at, last_seen_at)
+             VALUES ('tcr_p1', 'ws', 'Bash>Read>Grep', 3, 'evt_p0', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let mut outbox = Vec::new();
+        let rep = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert_eq!(rep.skills_rejected.len(), 1);
+        assert!(rep.skills_promoted.is_empty());
+        let n_skills: i64 = c
+            .query_row("SELECT COUNT(*) FROM procedural_skills", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n_skills, 0, "pure tool-name chain must not enter the queue");
+        let details: String = c
+            .query_row("SELECT details_json FROM eval_runs", [], |r| r.get(0))
+            .unwrap();
+        assert!(details.contains("pure_tool_chain_no_binding"), "{details}");
+        let rep2 = run_cycle(&mut c, "ws", &mut outbox).unwrap();
+        assert_eq!(rep2.eval_runs_written, 0);
     }
 
     #[test]

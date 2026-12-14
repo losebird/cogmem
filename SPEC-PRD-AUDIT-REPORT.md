@@ -1856,3 +1856,32 @@ release 重建 + daemon 换装（pid 48992 / 端口 62365，杀后复核进程�
 
 **边界如实记档**：E5 综合只在新晋升触发（legacy 已标记，存量零 LLM 成本）；
 rejected 技能留审计痕迹不删除；低于阈值链保留未来晋升资格。
+
+---
+
+## 门口径收紧 · 纯工具名链不进队列（2026-12-14 用户拍板，E 批后续）
+
+**触发**：用户见技能页「没有任何改变」→ 根因是焊接顺序事故（release 构建早于
+vite，served bundle 为旧 UI）+ rejected 行排序末位旧 bundle 回落 draft 徽章；
+修可见性（首屏汇总行 + rejected 徽章焊入）后，用户进一步拍板收紧门口径：
+**纯工具名链不进队列**。
+
+**收紧内容**：晋升门在 distinct≥2 之外增加绑定判据——录像输入既无本体绑定
+（object_id/action_id）也无触发文本（query/q/task/message/text）即拒绝，
+`reason=pure_tool_chain_no_binding`，不建技能、eval 留痕、chain_run_id 标记停
+复核。此后只有带语义绑定的链（本体动作流/带查询键的流）才可能晋升；hook 流水
+的常态形态（`{tool, input}`）永不进队列。
+
+**存量清理**（daemon 停跑）：13 条多工具纯链 draft → `rejected` + eval 留痕
+（`pure_tool_chain_no_binding_legacy_sweep`）；与 E 批 3 条单工具合计 16 条
+rejected，**队列清空**（draft=0）。判据 SQL 与代码门同口径（七键 NOT EXISTS）。
+
+**验证**：全量 **428/0**（+1 `pure_tool_chain_never_enters_queue`：拒绝留痕/
+不建技能/不复核；E 批晋升测试改绑触发键变体 `bound_tool_chain_promotes_…`）；
+活体：技能 API `states={rejected:16}`、draft=0（pid 48532 / 端口 55982）。
+证据归档 `.verify-evidence/2026-12-14-batch-e/`（cleanup2 脚本+结果+活体 txt）。
+
+**边界如实记档**：收紧后技能队列的自动来源基本归零（hook 流水无绑定）——技能
+将主要来自本体绑定流、手动创建与 curator 提案；这是用户拍板的取舍（噪音不进
+队列优先于队列丰富度）。会话 MCP 进程号在本会话内更换过（44448→45296，宿主
+重启所致），换装纪律按进程表 CommandLine 判别，未误杀。

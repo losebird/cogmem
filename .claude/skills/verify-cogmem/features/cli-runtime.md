@@ -21,6 +21,11 @@
   **2026-12-13 已实测**：stdout/stderr 零 key 泄漏、credentials.json 内容核验、
   空 key / 非法 provider 均 exit 1 且不覆盖既有文件。0600 是 unix 分支，
   Windows 无等价权限面（边界如实）。
+- `CLI-6` 线程 watcher 持久化（2026-12-14 A 批 #5）：`watcher/start` 写
+  `$VHOME/watcher.running` 旗标（best-effort，失败仅 warn）、`watcher/stop` 删除；
+  daemon 启动检查旗标自动恢复监控。旧状态只活在内存 Mutex 里，每次 daemon 重启
+  （换装/重启机）都归零「监控未启动」——用户以为开着、其实每次升级就丢。
+  已实测（隔离实例：start→旗标→杀 daemon→重启→`running:true`→stop→旗标删除）。
 
 ## How to get to it (user POV)
 
@@ -106,6 +111,12 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例；`$VHOME` 是本次�
 
   **边界**：0600 权限是 `cfg(unix)` 分支——Windows 上无等价权限面，
   这条断言只在 unix 成立；"重启 daemon 后生效"是 CLI 自述，未在此验证。
+
+- **watcher 跨重启保持（CLI-6）** — `POST /v1/threads/watcher/start`（admin）→
+  `$VHOME/watcher.running` 落盘；杀 daemon（pid 取本次 `runtime.json`，**绝不按
+  进程名杀**）后同 home 重启 → `GET /v1/threads/watcher/status` →
+  `running: true`（自动恢复）；`POST /v1/threads/watcher/stop` → 旗标文件删除。
+  可观察结果：旗标文件随 start/stop 生灭；重启后 status 自述 running。
 
 ## Gotchas
 

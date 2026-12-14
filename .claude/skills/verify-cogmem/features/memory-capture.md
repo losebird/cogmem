@@ -34,6 +34,12 @@
   无 styles.xml 时 styleId `HeadingN` 形态兜底）与 pptx title/ctrTitle 占位符
   按标题分节——节标题进 chunk title 与语义单元元数据，各节内容独立 RYOW 可搜。
   已实测（两节 docx → `chunks: 2`）。
+- `MEM-10` 工具链签名推导（2026-12-14 A 批 #10）：observe 时 `tool_chain_sig` 为空
+  且 `event_type=tool_result` → 服务端从同流最近 ≤3 条 `tool_result` 的工具名按旧→新
+  以 `>` 连接推导；客户端显式 sig 不覆盖；turn 事件不推导。旧世界无生产者（客户端
+  送空串），台账恒零行——hook-only 部署里技能晋升（success_count≥3）数学上不可达。
+  已实测（隔离实例 9 observe → `('A>B>C', 3)`；生产 hook 送 `input_json.tool` 自
+  2026-12-14 起真实入台账）。
 
 ## How to get to it (user POV)
 
@@ -167,6 +173,15 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
   （键就是档位名，没有 `read_only_token` 这种命名——取错得空串，会变成 401 假通过，
   详见 SKILL.md 的 Drive 节）。无令牌则 `401`。
 
+- **工具链台账到晋升阈值（MEM-10）** — 9 次 `POST /v1/observe`（三轮 A,B,C；
+  `input_json.tool` 依次 A/B/C，`event_type=tool_result`，body 走文件）→
+  `sqlite3 "$VHOME/cogmem.db" "SELECT tool_chain_sig, success_count FROM tool_chain_runs WHERE workspace_id='ws-verify-mem' AND tool_chain_sig='A>B>C'"`
+  → `A>B>C|3`（晋升阈值 `TOOLCHAIN_PROMOTION_SUCCESSES=3`）；且最新 trace 行的
+  `tool_chain_sig` 携带推导值。对照组：显式送 `tool_chain_sig:"CLIENT>SIG"` 的
+  observe 不被服务端覆盖；`event_type:"turn"` 的行 sig 为空。
+  可观察结果：台账计数到阈值 + trace 携带 sig（晋升链下游干跑需 LLM 环境，
+  隔离无 LLM 时 `skills_failed_dry_run` 是失败路径的诚实呈现，不是台账缺陷）。
+
 ## Gotchas
 
 - **不要在 Git Bash 命令行里内联中文 body。** 会被转成非法码点，服务端回
@@ -177,6 +192,9 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例并过了 Doctor；`$A`
   `caller_id`、`input_json` 等可省。
 - **`event_type` 取值有限**：`turn` / `tool_call` / `tool_result` / `human_edit` /
   `breakdown` / `impasse`。乱填不会被拒但门控行为不确定。
+- **链签名推导窗是滑动 ≤3**：只数同流最近 3 条 `tool_result` 的工具名；配方里
+  混入 turn/tool_call 不会进窗但会干扰你对「最近 3 条」的直觉计数。显式 sig 优先
+  于推导（服务端不覆盖客户端值）——对照组别省。
 - **`skip_known` 不是失败。** 见上。为了"让记忆出现"而调 `surprise_score` 会让证明作废。
 - **search 的 `snippet` 是截断的**，可能从 JSON 中间切开（形如
   `be validated with --dry-run…"}`）。不要据此判断内容丢失——用 `ref_id` 对齐。

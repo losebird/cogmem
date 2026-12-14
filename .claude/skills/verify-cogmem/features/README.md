@@ -45,11 +45,12 @@
 
 | ID | 功能 | 文件 | 实测状态 |
 |---|---|---|---|
-| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性；2026-12-13 复测脱敏/索引覆盖/溯源，增补 MEM-9 文档章节树） |
+| MEM | 记忆写入与检索（RYOW、双门控） | [memory-capture.md](memory-capture.md) | 已跑通（含持久性；2026-12-13 复测脱敏/索引覆盖/溯源，增补 MEM-9 文档章节树；2026-12-14 增补 MEM-10 链签名推导） |
 | ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（2026-12-13 增补 ONT-7 受控刷新；ONT-5 非空推导闭环并修复契约断裂） |
 | PRE | 行动预检与 Impasse 仲裁 | [precheck-impasse.md](precheck-impasse.md) | 已跑通（PRE-1~7） |
-| CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级；2026-12-13 增补 CLI-5 llm-setup 含错误路径） |
+| CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级；2026-12-13 增补 CLI-5 llm-setup 含错误路径；2026-12-14 增补 CLI-6 watcher 持久化） |
 | UI | `/ui` 控制台 | [console-ui.md](console-ui.md) | 已跑通（外壳 + 带令牌数据渲染 + B/C 批治理面，CDP 方法） |
+| SL | 睡眠巩固（晨报口径 / wiki 日刷） | [sleep-consolidation.md](sleep-consolidation.md) | 已跑通（2026-12-14 A 批 #1/#9 隔离活体） |
 
 全部五个功能于 2026-12-07 在隔离 `--home` 上实测，证据见
 `.verify-evidence/2026-12-07-observe-ryow.md` 与
@@ -58,6 +59,8 @@ MEM 于 2026-12-13 复测：当日修复的检索/脱敏缺陷落地为三条新
 MEM-7 索引覆盖、MEM-8 命中溯源、MEM-4 扩展结构化脱敏，证据见
 `.verify-evidence/2026-12-13-mem-redaction-index-provenance.md`；
 对应不变量另有常设回归防线 `crates/cogmem-core/tests/behavioral_retrievability.rs`。
+2026-12-14 B/C/D 批与 A 批换装的验证产物归档于
+`.verify-evidence/2026-12-14-batch-bcd/`（截图、脚本副本、断言清单；令牌不入证据）。
 同日 C22/R9 缺口清零波增补 ONT-7（账号切换受控刷新）与 MEM-9（docx/pptx
 章节树），配方在隔离实例实测，证据见 `.verify-evidence/2026-12-13-c22-r9.md`。
 

@@ -1741,3 +1741,46 @@ daemon 换装（终态 pid 45636 / 端口 57030）。
 **边界如实记档**：历史乱码行不修复（上）；整页全为任务通知时治理视图
 空页（has_more 仍 true，切 tab/开关即恢复）——罕见边；routes.rs:693 既有
 noop_method_call 警告只记不修（非本批引入）。
+
+---
+
+## 产品十问 · C 批文档治理 + 历史乱码修复（2026-12-14，用户拍板「软删除+下钻 / 往返修复+备份」）
+
+**C 批根因与修复**（#7「资料无法管理」）：`/v1/ingest/documents` 聚合列表
+与资料视图已在，但**缺每行管理动作**——只能看（文件名/状态/分块数/时间），
+不能下钻看文档贡献了哪些记忆、不能忘记一份文档。修复：
+- `POST /v1/ingest/documents/forget`（admin）：该文档全部 context 记忆块置
+  `lifecycle_state='removed'`（检索/列表/聚合全口径排除；行保留可审计可回滚），
+  `ingested_documents.status` 同步 `'forgotten'`（登记行留审计痕迹）；返回
+  `{forgotten, filename}`；幂等（二次 forget = 0）。
+- `GET /v1/ingest/documents/units`（read_only）：下钻清单（含 removed，
+  lifecycle 原样呈现）。
+- 资料视图：每行「记忆」下钻展开（lifecycle 徽章 + gist + 分秒时间戳）+
+  「忘记」两步内联确认（防误触、可取消）；成功回执「已忘记 {n} 个记忆块」
+  并刷新列表。回滚口径（记档）：removed 行回 'active'、登记行回 'active'。
+
+**历史乱码修复**（B 批 #2 根因的后续处置，用户拍板往返修复+备份）：
+判据 `s.encode('gbk','strict') → b.decode('utf-8','strict')` 双成功且 r≠s
+（正常中文第二步失败、ASCII 被 r==s 跳过）→ 判为「UTF-8 被按 GBK 解码」的
+乱码，可精确还原。实跑 **250 cells** 修复（input_json/expected_outcome/
+actual_outcome 三列），原值入 `trace_mojibake_backup(trace_id, col, original,
+repaired, repaired_at)` 可反向 UPDATE 回滚。FTS 的 kind='trace' raw/content
+形态失效 → `PROJECTION_SCHEMA_VERSION` 4→5，daemon 启动守卫全量重投
+（user_version 实测 5）。验证：历史 turn prompt 还原干净（「我在 cogmem
+页面怎么没看到这 5 条批审队列？」）；备份 250 行。
+**边界如实记档**：少数 cell 为双重 corrupt（控制台 GBK stdout 经两层解码），
+往返只脱一层（较现状更接近真相，备份保留现状）；往返失败的 cell 不修。
+
+**过程事故与处置（换装叠进程）**：B 批换装脚本在 python subprocess 里传
+`taskkill //PID`——双斜杠是 MSYS bash 专属转义，非 MSYS 启动器下 taskkill
+报无效选项、kill **静默 no-op**（capture_output 吞报错）：11:45–12:39 同一
+生产 home 上叠了 5 个 daemon 并行（WAL + 单写者 Actor 兜住未坏数据，但
+sleep/wiki 周期重复、端口残留）。已按进程表清干净（仅留 MCP 44448 与生产
+42548）；坑记入记忆 gitbash-powershell-pid-gotchas #10：换装杀进程后必须
+复核进程表再往下走。
+
+**验证**：全量 **423 过 / 0 败**（+1 `doc_governance`：下钻 / 软删除形态 /
+scope 403 / 401 / 检索排除 / 聚合列表剔除 / 幂等）。CDP 隔离实例活体 **6/6**
+（列表两文档 → 下钻 2 块 → 两步确认 → 回执计数 → report.md 离开列表、
+other.md 不受波及）。B 面终二进制复核 10/10。release 重建 + daemon 换装
+（pid 42548 / 端口 55087）+ 投影 v5 重投。

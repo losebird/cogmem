@@ -1885,6 +1885,18 @@ rejected，**队列清空**（draft=0）。判据 SQL 与代码门同口径（�
 将主要来自本体绑定流、手动创建与 curator 提案；这是用户拍板的取舍（噪音不进
 队列优先于队列丰富度）。会话 MCP 进程号在本会话内更换过（44448→45296，宿主
 重启所致），换装纪律按进程表 CommandLine 判别，未误杀。
+### 验证补记（2026-12-14，用户拍板「9、10 都收掉」）
+
+- **10 · 清扫后技能页补证**：CDP 断言改计数无关正则后重跑生产 daemon——
+  首屏「待审 0 · 已拒 16 · 已验证 0」+ 划线 rejected 徽章，2/2 PASS；
+  截图归档 `.verify-evidence/2026-12-14-batch-e/batch_e_ui_post_sweep/`。
+- **9 · 绑定链晋升 + E5 fail-soft 隔离实例活体端到端**：显式 sig 播种绑定链
+  （query 触发键）×3 与纯工具名链×3 → sleep/run → 绑定链 verified + 全 sig 名 +
+  确定性正文（E4 口径）+ promoted_skill_id 回填；纯链拒绝留痕不进队列；
+  隔离无 LLM 凭据 → 综合后 pass 静默跳过（fail-soft 回落）。4/4 PASS，
+  脚本与输出归档同目录。**播种纠错如实记档**：首跑失败因未显式送 sig——
+  滑动窗推导在短流上不收敛到同一 sig（生产 37 次是真实长流窗口稳定所致）；
+  改显式 sig 后通过（台账聚合路径与 golden 测试同法）。
 
 ---
 
@@ -1963,15 +1975,68 @@ boundary-fixes/`（MANIFEST 含已知证据缺口）。
 `boundary_live.txt` 为会话输出逐字重建（scratch 原件被 teardown 覆写），
 断言与同轮 CDP 产物互证。
 
-### 验证补记（2026-12-14，用户拍板「9、10 都收掉」）
+---
 
-- **10 · 清扫后技能页补证**：CDP 断言改计数无关正则后重跑生产 daemon——
-  首屏「待审 0 · 已拒 16 · 已验证 0」+ 划线 rejected 徽章，2/2 PASS；
-  截图归档 `.verify-evidence/2026-12-14-batch-e/batch_e_ui_post_sweep/`。
-- **9 · 绑定链晋升 + E5 fail-soft 隔离实例活体端到端**：显式 sig 播种绑定链
-  （query 触发键）×3 与纯工具名链×3 → sleep/run → 绑定链 verified + 全 sig 名 +
-  确定性正文（E4 口径）+ promoted_skill_id 回填；纯链拒绝留痕不进队列；
-  隔离无 LLM 凭据 → 综合后 pass 静默跳过（fail-soft 回落）。4/4 PASS，
-  脚本与输出归档同目录。**播种纠错如实记档**：首跑失败因未显式送 sig——
-  滑动窗推导在短流上不收敛到同一 sig（生产 37 次是真实长流窗口稳定所致）；
-  改显式 sig 后通过（台账聚合路径与 golden 测试同法）。
+## 产品十问后续 · 边界收口 #4/#5（2026-12-14，用户拍板「4、5 都收掉」）
+
+**#4 family-B 乱码残存——验证性收口，零数据动作**：只读复核发现同族污染的
+3 条语义记忆（`报错:` 前缀完好、正文 U+FFFD/锟斤拷）`lifecycle_state` 已是
+**removed**——检索/列表/聚合全口径已排除，无需动作；mute 端点返回 404
+（非目标态），印证无写路径、未做任何写入。真正残存仅 76 trace 格（原始
+活动流水、无 mute 机制、明细面原样呈现）——不可逆边界，维持上一节
+family-B 定档。前节「3 条语义记忆正文同族污染……原样保留」的表述在此
+更正为「已 removed、退出召回面」。
+
+**#5 编译警告清零（workspace 全目标）**：51 条警告清到 **0**：
+- `cargo fix --workspace --lib --tests` 收 37 处机器可应用项（unused
+  imports / 不必要 mut / 未用变量）；
+- 人工 14 处：inspect/link_proposer 四处死初始化改确定初始化声明
+  （`let x: Vec<serde_json::Value>;`——E0283 暴露 `collect()` 目标类型
+  不可推，补显式类型）；`SkillRow.name` / `EntityRow.object_type` 死字段
+  连同 SELECT 列移除（列序前移）；`HeadingMode::Off` 仅 lib-test 测试构造，
+  `#[cfg_attr(not(test), allow(dead_code))]` 精确保留测试路径；sleep_worker
+  测试 `ensure_row` 补 `.unwrap()`（原为丢弃 Result）；`CogmemMcp.tool_router`
+  死字段移除——唯一读点在 lib-test（`tool_router_assembles`），测试改调
+  关联 fn `CogmemMcp::tool_router()` 证明宏装配；
+- 依赖声明：workspace 的 axum/tower-http 与 core 的 jsonschema/keyring/
+  anyhow 无代码消费，声明移除（root anyhow 保留——server 经 workspace
+  引用且在用）；
+- **事故如实记档**：cargo fix 把 telemetry.rs 三个仅 otlp feature 消费的
+  参数改 `_` 前缀，`--features otlp` 构建即断（E0425）；恢复原名 +
+  `#[cfg_attr(not(feature = "otlp"), allow(unused_variables))]` 精确抑制。
+  教训：cargo fix 的未用变量判定只看当前编译单元的 cfg，不认跨 feature
+  消费——feature 矩阵必须逐个 check 兜底；
+- **验证**：`cargo check --workspace --all-targets` **0 警告**；
+  `cargo check -p cogmem-server --features otlp` 0 警告 0 错；local-embed
+  feature 本机（windows-gnu）无预编译产物无法 check，但 core src 无
+  `cfg(feature = "local-embed")` 代码点，与 cargo fix 改名 victims 无交集；
+  全量套件 **443 过 / 0 败**（37 二进制；与清理前同计数，零行为回归）。
+  test 构建链接期仅余 `cogmem-desktop` 测试二进制的
+  `.rsrc merge failure: multiple non-default manifests` linker 注记——
+  清理前日志已在（既有、desktop 资源清单合并问题），非代码警告，
+  不在本清单范围，只记不修。release 重建（7m15s）+ daemon 换装
+  （pid 18140 / 端口 50412；exe mtime 22:03 与启动时刻一致；/ui 供给
+  index-gkhzjS7c.js 不变——本波无 UI 改动；MCP 45296 未触碰）。
+
+### 野旧 daemon 事故（22:00–22:05，本收口期间发现并处置）
+
+**发生链**：换装窗口（旧 daemon 49404 已停、新 daemon 未起）安装版 desktop
+（cogmem-desktop 48716）attach 失败，按侧车逻辑拉起**安装目录自带旧二进制**
+（`AppData\Local\CogMem\cogmem.exe`，12-11 构建，pid 48452，听 50382，
+**与 ~/.cogmem 共库**）；新 daemon（18140）起来后旧进程不退，双 daemon
+并跑约 2 分钟。
+**损害**（只读复核）：旧代码 sleep 周期在 22:01:58 / 22:04:58 重放 E 批前
+复核循环——重建 **13 条纯工具链 draft**（8 字符截断名，如 `工具链 Bash>Bas`）
++ 插入 **87 行复核 eval**；窗口内新 daemon 尚未跑周期，draft 未被门即时拒。
+**处置**：进程表核对 CommandLine（安装目录路径）后杀 48452（无重拉，进程表
+收敛 MCP 45296 + 18140）；按 E 批口径 13 条 draft → rejected + eval 留痕
+（`stray_old_daemon_requeue_sweep`，details 含 sig/skill_id/事故注记）；
+87 行事故 eval 保留为审计痕迹；终态 states={rejected:29}、draft=0。
+observe 窗口（22:00:58–22:03:54）hook 经 runtime.json 指向旧进程——该窗口
+trace 由旧代码写入（redact/gate 口径与新版一致，无残留损害），如实记档。
+**工作流边界（如实记档）**：换装窗口内安装版 desktop 会拉旧侧车共库——
+本环境换装纪律补一条：**新 daemon 起来后**再复核一次进程表（而非只杀旧后
+复核），发现野进程即杀；根因修（desktop 侧车版本校验 / attach 模式禁拉侧车）
+为 desktop 仓侧 v2 候选。证据：`.verify-evidence/2026-12-14-boundary-fixes/`
+（stray_daemon_cleanup.py/.txt、warnings_inventory.txt、check_after_fix3.txt、
+warnings_suite.txt）。

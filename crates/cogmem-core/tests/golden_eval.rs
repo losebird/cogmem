@@ -1045,7 +1045,7 @@ fn golden_skill_match_strict_gates() {
         (action_id, object_id)
     };
     {
-        let mut conn = engine.read_conn().unwrap();
+        let conn = engine.read_conn().unwrap();
         conn.execute(
             "INSERT INTO procedural_skills
              (id, workspace_id, name, trigger_description, target_object_id, target_action_id,
@@ -1387,7 +1387,7 @@ fn golden_toolchain_three_successes_dryrun_promotion() {
 #[test]
 fn golden_repeated_known_ops_zero_new_memory() {
     let (engine, dir) = temp_engine("repeat");
-    let ws = "ws-golden";
+    let _ws = "ws-golden";
 
     for i in 0..50 {
         let mut req = observe_req("stream-routine", "tool_result", serde_json::json!({"i": i}));

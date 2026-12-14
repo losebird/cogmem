@@ -2,7 +2,7 @@
 //! 供宿主 BusinessConnectors / Memory 面板展示。
 
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::error::Result;
 
@@ -60,7 +60,7 @@ pub fn inspect(conn: &Connection, p: &InspectParams) -> Result<serde_json::Value
                 },
             )
             .ok();
-        let mut actions = Vec::new();
+        let actions: Vec<serde_json::Value>;
         {
             let mut s = conn.prepare(
                 "SELECT id, action_name, risk_level, requires_confirmation FROM world_actions
@@ -80,7 +80,7 @@ pub fn inspect(conn: &Connection, p: &InspectParams) -> Result<serde_json::Value
     }
 
     // 系统级 / 全量摘要
-    let mut objects = Vec::new();
+    let objects: Vec<serde_json::Value>;
     {
         let (sql, use_sys) = match &p.system_id {
             Some(_) => (

@@ -735,7 +735,7 @@ mod tests {
         }
 
         let ws = "ws-roundtrip";
-        let mut src = migrated();
+        let src = migrated();
         src.execute(
             "INSERT INTO threads (id, workspace_id, source_host, title, imported_at)
              VALUES ('thr_1', ?1, 'claude-code', '报销制度讨论', '2026-12-09T00:00:00Z')",

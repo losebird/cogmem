@@ -1429,7 +1429,7 @@ mod tests {
     /// （与 gate/回填同实现，fail-soft）。
     #[test]
     fn decide_accept_anchors_entities_by_name() {
-        let mut c = conn();
+        let c = conn();
         c.execute(
             "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
              VALUES ('ent_juanwu', 'ws', '组织', '卷屋科技', '[]', '{}', 't')",

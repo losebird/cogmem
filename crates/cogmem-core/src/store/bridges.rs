@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn bridged_search_respects_scope_and_attributes() {
-        let mut c = conn();
+        let c = conn();
         seed(&c, "wsB", "su_b1", "learning", "跨区 桥接 知识");
         seed_trace(&c, "wsB", "evt_b1", "跨区 桥接 流水账");
         seed(&c, "wsA", "su_a1", "fact", "自有 知识");

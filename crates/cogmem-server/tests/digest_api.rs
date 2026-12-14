@@ -55,7 +55,7 @@ fn post(uri: &str, token: &str, body: Value) -> Request<Body> {
 
 /// 直接 SQL 播种语义单元（测试夹具；用户路径的 draft 由 propose_memory 产生）。
 fn seed_unit(env: &TestEnv, id: &str, gist: &str, state: &str) {
-    let mut conn = env.state.engine.read_conn().unwrap();
+    let conn = env.state.engine.read_conn().unwrap();
     conn.execute(
         "INSERT INTO semantic_units
          (id, workspace_id, unit_type, gist, content_sha256, origin_uri, lifecycle_state, created_at, updated_at, last_accessed_at)

@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn recall_surfaces_share_lifecycle_criteria() {
         use crate::store::projection::{FtsProjection, ProjectionEngine as _, ProjectionEvent};
-        let mut conn = Connection::open_in_memory().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS_EMBED).unwrap();

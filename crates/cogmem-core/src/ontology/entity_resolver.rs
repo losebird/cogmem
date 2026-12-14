@@ -67,25 +67,23 @@ pub struct XrefView {
 
 struct EntityRow {
     id: String,
-    object_type: String,
     canonical_name: String,
     match_keys: BTreeMap<String, String>,
 }
 
 fn load_entities(conn: &Connection, workspace_id: &str) -> Result<Vec<EntityRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, object_type, canonical_name, match_keys_json FROM canonical_entities
+        "SELECT id, canonical_name, match_keys_json FROM canonical_entities
          WHERE workspace_id = ?1 ORDER BY id",
     )?;
     let rows = stmt
         .query_map(params![workspace_id], |r| {
-            let keys_json: String = r.get(3)?;
+            let keys_json: String = r.get(2)?;
             let match_keys: BTreeMap<String, String> =
                 serde_json::from_str(&keys_json).unwrap_or_default();
             Ok(EntityRow {
                 id: r.get(0)?,
-                object_type: r.get(1)?,
-                canonical_name: r.get(2)?,
+                canonical_name: r.get(1)?,
                 match_keys,
             })
         })?

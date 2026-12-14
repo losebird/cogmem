@@ -179,7 +179,7 @@ pub fn apply_gate(
 
     // 同主题旧记忆：仅数值微调 → 默认不学成规则；实质变化 → supersede（EVOLVES）
     let similar = evolves::find_similar(conn, input.workspace_id, &gist, None)?;
-    if let Some((old_id, old_gist)) = similar.first() {
+    if let Some((_old_id, old_gist)) = similar.first() {
         if evolves::is_numeric_micro_adjustment(&old_gist, &gist) {
             return Ok(GateOutcome {
                 decision: "skip_known",
@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn error_event_learn_semantic_with_lineage_and_ryow() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let mut f = GateInputFields::new("evt_2");
         f.actual_stored = "创建单据失败：库存不足 error".into();
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn duplicate_content_only_increments_access_count() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let mut f = GateInputFields::new("evt_3");
         f.caller_surprise = 0.9; // 宿主标注的高价值偏好
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn numeric_micro_adjustment_not_learned() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let mut f = GateInputFields::new("evt_5");
         f.event_type = "human_edit".into();
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn novelty_chain_counts_toward_promotion() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let mut counts = vec![];
         for i in 0..3 {
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn machine_shaped_stdout_with_error_words_not_learned() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let mut f = GateInputFields::new("evt_m1");
         // 机器形态 stdout 含报错词（测试输出里的 "0 failed" 会误触报错门）：
@@ -540,7 +540,7 @@ mod tests {
     /// 新记忆落档即与相关旧记忆建 associate 边（图视图 unit↔unit 口径）。
     #[test]
     fn learn_semantic_links_associate_edge_to_similar_unit() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let mut f = GateInputFields::new("evt_as1");
         f.caller_surprise = 0.9;
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn failed_chain_does_not_count_success() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         let mut f = GateInputFields::new("evt_e1");
         f.tool_chain_sig = "sig-x".into();
@@ -581,7 +581,7 @@ mod tests {
     /// （零 LLM；gist 命中既有实体 → mentions 边）。
     #[test]
     fn learn_semantic_anchors_entities_by_name() {
-        let mut c = conn();
+        let c = conn();
         let mut outbox = Vec::new();
         c.execute(
             "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)

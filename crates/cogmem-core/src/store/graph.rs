@@ -639,7 +639,7 @@ mod tests {
     /// 写入时链接：同会话来源 + gist 相似两个信号都成立；无关单位不连。
     #[test]
     fn link_unit_connects_same_thread_and_similar_gists() {
-        let mut conn = conn_with_schema();
+        let conn = conn_with_schema();
         insert_unit_full(&conn, "a1", "采购付款红线制度", "thread://t1");
         insert_unit_full(&conn, "b1", "物流跟踪流程说明", "doc://x");
         insert_unit_full(&conn, "c1", "供应商资质审查规则", "thread://t1");
@@ -670,7 +670,7 @@ mod tests {
     /// 全量回填：同会话成团 + 幂等（二次运行零新增、无重复边）。
     #[test]
     fn link_associations_backfills_and_is_idempotent() {
-        let mut conn = conn_with_schema();
+        let conn = conn_with_schema();
         insert_unit_full(&conn, "t_a", "第一条会话记忆", "thread://t9");
         insert_unit_full(&conn, "t_b", "第二条会话记忆", "thread://t9");
         insert_unit_full(&conn, "t_c", "第三条会话记忆", "thread://t9");

@@ -9,7 +9,7 @@ use axum::extract::{Path, State};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::Json;
 use cogmem_core::cognition::context_assembler::{self, Intent};
 use cogmem_core::error::{CogMemError, Result};

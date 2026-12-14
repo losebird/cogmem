@@ -147,8 +147,10 @@ Preconditions: 按 SKILL.md 的 Launch 起了隔离实例。
   `observe_hook.py` 按 Windows locale（GBK）解码 stdin，非 ASCII prompt
   写入即乱码（family A，hook 已修、新数据干净）；其中 250 个可恢复格已
   往返修复+备份（`trace_mojibake_backup`、投影 v5 重投）；残存 76 trace 格
-  + 3 gist 为 family B（Windows 控制台 GBK stdout 在采集端被 UTF-8-replace
-  解码，U+FFFD 字节丢失）不可逆、原样保留。断言 prompt 可读性时区分三态。
+  为 family B（Windows 控制台 GBK stdout 在采集端被 UTF-8-replace 解码，
+  U+FFFD 字节丢失）不可逆、原样保留；同族污染的 3 条语义记忆已核实
+  `lifecycle_state='removed'`（检索/列表全口径排除，无需动作）。断言 prompt
+  可读性时区分三态。
   **判据坑**：往返判据（`gbk strict` → `utf-8 strict`）对正确中文有 ~2%
   巧合命中率（GBK 字节恰构成合法 UTF-8）——「可剥」≠「乱码」，迭代剥离前
   必须做方向核查（现值 vs 剥离产物的 CJK 语境）。

@@ -992,7 +992,7 @@ mod tests {
     #[test]
     fn ai_brief_never_touches_human_pinned() {
         let mut c = conn();
-        working_memory::ensure_row(&c, "ws", "default");
+        working_memory::ensure_row(&c, "ws", "default").unwrap();
         working_memory::put(
             &c,
             "ws",

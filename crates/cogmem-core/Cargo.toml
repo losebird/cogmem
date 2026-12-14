@@ -11,7 +11,6 @@ tokio-util = { workspace = true }
 rusqlite = { workspace = true }
 hawdb = { workspace = true }
 datalogic-rs = { workspace = true }
-jsonschema = { workspace = true }
 rig-core = { workspace = true, features = ["reqwest"] } # issue #4: DeepSeek 方言 HTTP 传输
 # fastembed/ort 无 x86_64-pc-windows-gnu 预编译产物（ONNX Runtime 官方仅支持 MSVC），
 # 故设为可选 feature `local-embed`；windows-gnu 上按 SPEC 铁律 8 走 BM25/API 降级路径。
@@ -21,7 +20,6 @@ pulldown-cmark = { workspace = true }
 encoding_rs = { workspace = true }
 zip = { workspace = true }
 quick-xml = { workspace = true }
-keyring = { workspace = true }
 aes-gcm = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
@@ -32,7 +30,6 @@ chrono = { workspace = true }
 ulid = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 [features]
 default = []

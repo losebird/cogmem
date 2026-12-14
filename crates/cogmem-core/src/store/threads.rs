@@ -954,7 +954,7 @@ mod tests {
         let (rows, total) = list_threads(&conn, "default", None, Some("报销"), 10, 0).unwrap();
         assert_eq!(total, 2);
         assert_eq!(rows.len(), 2);
-        let (rows, total) = list_threads(&conn, "default", None, Some("f2"), 10, 0).unwrap();
+        let (_rows, total) = list_threads(&conn, "default", None, Some("f2"), 10, 0).unwrap();
         assert_eq!(total, 1);
         let (rows, _) = list_threads(&conn, "default", None, Some("报销"), 1, 1).unwrap();
         assert_eq!(rows.len(), 1);

@@ -14,7 +14,7 @@ use axum::Json;
 use cogmem_core::error::{CogMemError, Result};
 use cogmem_core::store::projection::ProjectionEvent;
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::state::AppState;
@@ -464,7 +464,7 @@ fn commit(
             rusqlite::types::Value::Text(ws.to_string()),
         ];
         let mut placeholders = Vec::with_capacity(ids.len());
-        for (i, id) in ids.iter().enumerate() {
+        for (_i, id) in ids.iter().enumerate() {
             placeholders.push(format!("?{}", pv.len() + 1));
             pv.push(rusqlite::types::Value::Text(id.clone()));
         }

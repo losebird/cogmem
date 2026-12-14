@@ -19,7 +19,6 @@ use crate::ontology::entity_resolver;
 use crate::ontology::hop_planner;
 use crate::ontology::policy_eval::{Decision, PolicyFacts, evaluate};
 
-use std::collections::BTreeMap;
 
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -489,7 +488,7 @@ pub fn resolve_intervention(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
-    let Some((status, payload_json, revision)) = row else {
+    let Some((status, payload_json, _revision)) = row else {
         return Err(CogMemError::NotFound(format!(
             "intervention {intervention_id}"
         )));
@@ -691,7 +690,6 @@ fn ne(s: &Option<String>) -> Option<&str> {
 
 struct SkillRow {
     id: String,
-    name: String,
     trigger: String,
     target_object_id: Option<String>,
     target_action_id: Option<String>,
@@ -716,7 +714,7 @@ pub fn skill_match_with_query_embedding(
     qemb: Option<&[f32]>,
 ) -> Result<SkillMatchResponse> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, trigger_description, target_object_id, target_action_id,
+        "SELECT id, trigger_description, target_object_id, target_action_id,
                 bound_deps_json, state, trigger_embedding_json
          FROM procedural_skills
          WHERE workspace_id = ?1 AND state IN ('verified', 'draft')",
@@ -725,13 +723,12 @@ pub fn skill_match_with_query_embedding(
         .query_map(params![req.workspace_id], |r| {
             Ok(SkillRow {
                 id: r.get(0)?,
-                name: r.get(1)?,
-                trigger: r.get(2)?,
-                target_object_id: r.get(3)?,
-                target_action_id: r.get(4)?,
-                bound_deps_json: r.get(5)?,
-                state: r.get(6)?,
-                trigger_emb: r.get(7)?,
+                trigger: r.get(1)?,
+                target_object_id: r.get(2)?,
+                target_action_id: r.get(3)?,
+                bound_deps_json: r.get(4)?,
+                state: r.get(5)?,
+                trigger_emb: r.get(6)?,
             })
         })?
         .filter_map(|r| r.ok())

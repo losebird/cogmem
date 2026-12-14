@@ -10,7 +10,6 @@
 //! - 状态（enabled/attempts/last_ok/last_error/fail_streak）经
 //!   GET /v1/settings/parser-service/health 的 watchdog 块暴露。
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;

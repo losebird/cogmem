@@ -189,7 +189,7 @@ impl ProjectionEngine for FtsProjection {
                 id,
                 gist,
                 delta,
-                labels_json,
+                labels_json: _,
             } => Self::upsert(
                 conn,
                 "semantic",

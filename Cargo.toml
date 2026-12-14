@@ -10,8 +10,6 @@ license = "Apache-2.0"
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-axum = { version = "0.8", features = ["macros"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
 rmcp = { version = "3.12", features = ["server", "transport-io", "transport-streamable-http-server"] }
 # 体积瘦身（2026-12-13，Linux 50MiB 门禁越线 1.29MiB）：cogmem 只用基础
 # Cypher 查询（Database::query/query_with_params/checkpoint + Value），
@@ -24,13 +22,11 @@ rusqlite = { version = "0.32", features = ["bundled"] } # bundled 编译已含 -
 rig-core = "0.47"
 fastembed = "7.8"
 datalogic-rs = "5.9"
-jsonschema = "0.61" # 0.62+ 要求 regex ^1.13.2，与 hawdb-search 0.44 锁死的 regex =1.13.1 冲突
 calamine = "0.39"
 pulldown-cmark = "0.12"
 encoding_rs = "0.8" # 文档解码：UTF-8 严格检测失败 → GB18030 兜底（中文企业导出 txt/csv 多为 GBK）
 zip = "2"
 quick-xml = "0.37"
-keyring = "3"
 aes-gcm = "0.10"
 sha2 = "0.10"
 zeroize = { version = "1", features = ["derive"] }

@@ -11,7 +11,7 @@ use crate::state::{AppState, Scope};
 use cogmem_core::error::CogMemError;
 use axum::{Json, Router};
 use axum::extract::{Path, Query};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get};
 use serde::Deserialize;
 
 /// 路由 → 最低能力档位；`None` = 公开。

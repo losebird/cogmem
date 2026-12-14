@@ -104,6 +104,8 @@ pub fn start(name: &'static str) -> Guard {
 
 impl Guard {
     /// 记录低敏属性（工作区/决策类型等；检索词与记忆内容一律不入 span）。
+    /// 参数仅 otlp feature 下被消费——默认构建以 cfg_attr 抑制未用警告。
+    #[cfg_attr(not(feature = "otlp"), allow(unused_variables))]
     pub fn attr(&mut self, key: &'static str, value: impl Into<String>) {
         #[cfg(feature = "otlp")]
         {
@@ -116,6 +118,7 @@ impl Guard {
     }
 
     /// 标记失败（HTTP 层错误），随 span 结束导出。
+    #[cfg_attr(not(feature = "otlp"), allow(unused_variables))]
     pub fn error(&mut self, description: String) {
         #[cfg(feature = "otlp")]
         {

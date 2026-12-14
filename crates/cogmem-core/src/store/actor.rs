@@ -24,7 +24,7 @@ use super::okf::{self, ImportReport};
 use super::projection::{
     self, FtsProjection, ProjectionEngine, ProjectionEvent, ProjectionStatus,
 };
-use super::redact::{self, OFFLOAD_THRESHOLD, redact_text};
+use super::redact::{self, OFFLOAD_THRESHOLD};
 use super::working_memory::{WorkingMemory, WorkingMemoryPutReq, put as wm_put};
 use crate::memory::retrieval::{MuteReport, mute_semantic, unmute_semantic};
 use crate::memory::sleep_worker::{CycleReport, distinct_workspaces, run_cycle};

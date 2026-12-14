@@ -16,7 +16,7 @@
 //! 无此边界。
 
 use cogmem_core::cognition::arbiter::{
-    PrecheckRequest, SkillMatchRequest, precheck, skill_match,
+    PrecheckRequest, SkillMatchRequest, precheck,
     skill_match_with_query_embedding,
 };
 use cogmem_core::cognition::context_assembler::{Intent, assemble_with_query_embedding};
@@ -24,7 +24,6 @@ use cogmem_core::error::CogMemError;
 use cogmem_core::ontology::policy_compiler::{PolicyInput, propose_policy};
 use cogmem_core::ontology::proposal::insert_proposal;
 use cogmem_core::store::{backup, vfs};
-use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
@@ -50,7 +49,6 @@ async fn envelope(fut: tokio::task::JoinHandle<Result<Value, CogMemError>>) -> S
 #[derive(Clone)]
 pub struct CogmemMcp {
     state: AppState,
-    tool_router: ToolRouter<Self>,
 }
 
 /// Streamable HTTP 传输上的 MCP 服务类型（issue #8）。
@@ -62,10 +60,7 @@ pub type McpHttpService =
 
 impl CogmemMcp {
     pub fn new(state: AppState) -> Self {
-        Self {
-            state,
-            tool_router: Self::tool_router(),
-        }
+        Self { state }
     }
 
     /// stdio 服务循环（`cogmem mcp` 入口；进程生命周期 = MCP 会话）。
@@ -513,10 +508,9 @@ mod tests {
     #[test]
     fn tool_router_assembles() {
         // 路由表可构建即证明 #[tool_router] 宏装配成功（10 工具 + context_pack）
-        let (state, dir) = env();
-        let mcp = CogmemMcp::new(state);
+        let (_state, dir) = env();
         // ToolRouter 无同步枚举 API 时以 serve 前置构建为准
-        let _ = mcp.tool_router;
+        let _ = CogmemMcp::tool_router();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

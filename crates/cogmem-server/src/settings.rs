@@ -14,7 +14,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post};
 use axum::Json;
 use cogmem_core::config::credentials::{
     DEFAULT_REFLEX_MODEL, DEFAULT_SYNTHESIS_MODEL, Credentials,

@@ -262,7 +262,8 @@ fn read_zip_entry(
 /// 段落级标题信号源。
 #[derive(Clone, Copy)]
 enum HeadingMode<'a> {
-    /// 不做检测（兼容模式；表格结构测试直调用）。
+    /// 不做检测（兼容模式；表格结构测试直调用——lib 构建无生产构造点）。
+    #[cfg_attr(not(test), allow(dead_code))]
     Off,
     /// docx：w:pStyle 值 → 级别（styles.xml 映射 + styleId 形态兜底）。
     Docx(&'a std::collections::HashMap<String, u8>),

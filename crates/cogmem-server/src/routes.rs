@@ -17,7 +17,7 @@ use cogmem_core::error::CogMemError;
 use cogmem_core::ontology::entity_extract;
 use cogmem_core::ontology::proposal;
 use cogmem_core::store::actor::ObserveRequest;
-use cogmem_core::store::{backup, vfs, working_memory};
+use cogmem_core::store::{vfs, working_memory};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

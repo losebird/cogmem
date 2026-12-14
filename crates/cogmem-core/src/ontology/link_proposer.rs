@@ -56,7 +56,7 @@ pub fn propose_cross_system_links(
         .collect::<Vec<_>>();
 
     // 已存在的 link（任意状态）与待审提案签名
-    let mut existing_links: Vec<(String, String)> = Vec::new();
+    let existing_links: Vec<(String, String)>;
     {
         let mut s = conn.prepare(
             "SELECT from_object_id, to_object_id FROM world_links WHERE workspace_id = ?1",
@@ -66,7 +66,7 @@ pub fn propose_cross_system_links(
             .filter_map(|r| r.ok())
             .collect();
     }
-    let mut pending_sigs: Vec<String> = Vec::new();
+    let pending_sigs: Vec<String>;
     {
         let mut s = conn.prepare(
             "SELECT payload_json FROM world_proposals
@@ -79,7 +79,7 @@ pub fn propose_cross_system_links(
     }
 
     let mut out = Vec::new();
-    'outer: for (i, (id_a, sys_a, name_a, fields_a)) in objects.iter().enumerate() {
+    'outer: for (i, (id_a, sys_a, _name_a, fields_a)) in objects.iter().enumerate() {
         let fields_a: serde_json::Value = serde_json::from_str(fields_a).unwrap_or_default();
         let names_a: Vec<String> = fields_a
             .as_array()
@@ -164,7 +164,7 @@ pub fn propose_cross_system_links(
 mod tests {
     use super::*;
     use crate::ontology::sync_schema::{
-        ActionSchema, FieldSchema, LinkSchema, ObjectSchema, SchemaSyncInput, sync_schema,
+        FieldSchema, ObjectSchema, SchemaSyncInput, sync_schema,
     };
 
     fn conn() -> Connection {

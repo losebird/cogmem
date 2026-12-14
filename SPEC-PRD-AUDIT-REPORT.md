@@ -2045,7 +2045,17 @@ runtime.json，spawn 模式下「活体所有者 ≠ 本壳侧车 pid」即退�
 （5 分支单测：attach 不动 / 所有者即侧车不动 / 易主退场 / 所有者死不退 /
 无记录不退）。验证：desktop 5/5、全量套件 **444 过 / 0 败**（37 二进制，
 +1 `retire_sidecar_decision_guard`）、`cargo check --workspace --all-targets`
-0 警告。**安装副本随下次 installer 构建生效**（现装 48716 仍旧行为）。
+0 警告。**安装副本已重打并生效（2026-12-14 22:42，用户拍板「重打安装包 + 只装 E 盘」）**：
+`tauri build --bundles nsis`（tauri-cli 2.13.0 + 缓存 NSIS）产物 bundled 当前
+release 侧车（哈希与 `target/release/cogmem.exe` 逐字核对）；静默安装按注册表
+InstallLocation 落 `E:\Program Files\CogMem`（desktop+sidecar 均新构建），
+安装器拉起的 desktop（43952）以 attach 模式连 daemon、未拉侧车；开始菜单
+快捷方式与卸载注册表项均指 E:。**C 盘旧副本清理**：AppData\Local\CogMem
+自带 uninstaller 静默跑退出 0 但零动作（卸载键已被 E: 安装覆写指向 E:，
+它读键复核后静默放弃——E: 完好已复核），经进程表核对无自运行后直接删除；
+C: 仅余共享应用数据目录 `app.cogmem.desktop`（WebView2 运行时数据、按
+identifier 共享、E: 安装正在使用——非安装载荷，保留）。今后静默安装默认
+落 E:（注册表 InstallLocation）。
 证据：`.verify-evidence/2026-12-14-boundary-fixes/`
 （stray_daemon_cleanup.py/.txt、warnings_inventory.txt、check_after_fix3.txt、
 warnings_suite.txt、desktop_fix_suite.txt）。

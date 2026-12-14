@@ -2036,7 +2036,16 @@ observe 窗口（22:00:58–22:03:54）hook 经 runtime.json 指向旧进程—�
 trace 由旧代码写入（redact/gate 口径与新版一致，无残留损害），如实记档。
 **工作流边界（如实记档）**：换装窗口内安装版 desktop 会拉旧侧车共库——
 本环境换装纪律补一条：**新 daemon 起来后**再复核一次进程表（而非只杀旧后
-复核），发现野进程即杀；根因修（desktop 侧车版本校验 / attach 模式禁拉侧车）
-为 desktop 仓侧 v2 候选。证据：`.verify-evidence/2026-12-14-boundary-fixes/`
+复核），发现野进程即杀。
+**根因修（已落，apps/desktop/src/main.rs）**：根因是 desktop 壳 watcher
+只跟 webview 端口导航、所有者易主后不退场本壳侧车。现 watcher 每周期读
+runtime.json，spawn 模式下「活体所有者 ≠ 本壳侧车 pid」即退场侧车（webview
+由既有 Navigate 逻辑跟新所有者）；attach 模式绝不动；所有者陈旧/死亡不退场
+（侧车可能是唯一活服务，误杀即停服）。判定抽纯函数 `should_retire_sidecar`
+（5 分支单测：attach 不动 / 所有者即侧车不动 / 易主退场 / 所有者死不退 /
+无记录不退）。验证：desktop 5/5、全量套件 **444 过 / 0 败**（37 二进制，
++1 `retire_sidecar_decision_guard`）、`cargo check --workspace --all-targets`
+0 警告。**安装副本随下次 installer 构建生效**（现装 48716 仍旧行为）。
+证据：`.verify-evidence/2026-12-14-boundary-fixes/`
 （stray_daemon_cleanup.py/.txt、warnings_inventory.txt、check_after_fix3.txt、
-warnings_suite.txt）。
+warnings_suite.txt、desktop_fix_suite.txt）。

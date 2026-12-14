@@ -9,6 +9,9 @@
 //! 初始化脚本在页面脚本前把 admin token 写入 localStorage（`cogmem.token`，
 //! 即 `packages/ui-kit/src/api.ts` 的唯一取 token 途径）。
 //! 退出：级联停止本壳 spawn 的侧车；attach 来的既有守护进程绝不动它。
+//! 退场：watcher 周期读 runtime.json——spawn 模式下活体所有者易主（如换装
+//! 窗口新 daemon 接管）即退场本壳侧车，杜绝共库野进程（野旧 daemon 事故
+//! 根因修，2026-12-14）；所有者陈旧/死亡时不退场（侧车可能是唯一活服务）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -20,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::sync::{Arc, Mutex};
 
 /// Windows `CREATE_NO_WINDOW`：控制台子进程不新分配控制台窗口
 /// （GUI 子系统壳无控制台继承，否则 Windows 为侧车新建窗口显示守护进程日志）。
@@ -68,7 +72,11 @@ fn main() {
     let port = daemon.port;
     let token = daemon.auth_token;
 
-    let mut sidecar = sidecar;
+    // 侧车句柄共享槽：watcher 线程（退场判定）与退出级联共用一个所有权点；
+    // setup/run 两个 move 闭包各持一份克隆
+    let child_pid = sidecar.as_ref().map(|c| c.id());
+    let setup_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(sidecar));
+    let exit_slot = setup_slot.clone();
     tauri::Builder::default()
         .setup(move |app| {
             let url = url::Url::parse(&format!("http://127.0.0.1:{port}/ui"))
@@ -88,22 +96,42 @@ fn main() {
             .initialization_script(script)
             .build()
             .context("创建主窗口")?;
-            // 重启透明：watcher 线程跟随 daemon 重启（端口变化/短暂断连自动重连）
-            spawn_watcher(home.clone(), port, win.clone());
+            // 重启透明：watcher 线程跟随 daemon 重启（端口变化/短暂断连自动重连）；
+            // 兼做侧车退场判定（见 spawn_watcher）
+            spawn_watcher(home.clone(), port, win.clone(), setup_slot, child_pid);
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("tauri build 失败")
         .run(move |_app, event| {
-            // 级联停止：只杀本壳 spawn 的侧车（sidecar 为 None 即 attach 模式，不动）
+            // 级联停止：只杀本壳 spawn 的侧车（槽为 None 即 attach 模式或已退场，不动）
             if let tauri::RunEvent::Exit = event {
-                if let Some(mut child) = sidecar.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    eprintln!("[cogmem-desktop] 侧车已停止");
-                }
+                kill_sidecar(&exit_slot, "已停止");
             }
         });
+}
+
+/// 退场/级联杀侧车（共享槽 take 一次）：`reason` 仅入日志区分场景。
+fn kill_sidecar(slot: &Mutex<Option<Child>>, reason: &str) {
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("[cogmem-desktop] 侧车{reason}");
+        }
+    }
+}
+
+/// 侧车退场判定（纯函数，单测覆盖）：spawn 模式下本轮 runtime.json 的
+/// **活体**所有者不是本壳侧车 → 侧车已成共库野进程，立即退场（webview 由
+/// 既有 Navigate 逻辑跟新所有者）。attach 模式（child_pid=None）绝不动；
+/// 所有者陈旧/死亡（up=false）时本壳侧车可能是唯一活服务，**不退场**。
+/// （野旧 daemon 事故根因：换装窗口新 daemon 接管后侧车无人退场。）
+pub fn should_retire_sidecar(up: bool, child_pid: Option<u32>, rt_pid: Option<u32>) -> bool {
+    up
+        && child_pid.is_some()
+        && rt_pid.is_some()
+        && rt_pid != child_pid
 }
 
 /// watcher 决策（纯函数，单测覆盖）：给定当前端口/上轮存活态/状态页态/本轮
@@ -142,7 +170,13 @@ pub fn watch_action(
 /// 导航 webview（端口变化跟新端口；down→up 重载；连续断连上状态页）。
 /// token 不重种：初始化脚本随每个新文档重跑（携带启动 token；tokens.json
 /// 跨重启稳定——token 再生不跟随，边界见审计报告）。
-fn spawn_watcher(home: PathBuf, initial_port: u16, win: tauri::WebviewWindow) {
+fn spawn_watcher(
+    home: PathBuf,
+    initial_port: u16,
+    win: tauri::WebviewWindow,
+    sidecar_slot: Arc<Mutex<Option<Child>>>,
+    child_pid: Option<u32>,
+) {
     std::thread::spawn(move || {
         let mut current_port = initial_port;
         let mut prev_up = true;
@@ -155,6 +189,11 @@ fn spawn_watcher(home: PathBuf, initial_port: u16, win: tauri::WebviewWindow) {
                 .as_ref()
                 .map(|rt| pid_alive(rt.pid) && health_ok(rt.port))
                 .unwrap_or(false);
+            // 侧车退场（野旧 daemon 事故根因）：活体所有者易主后本壳侧车即共库
+            // 野进程——退场；webview 由下方 Navigate 逻辑跟新所有者
+            if should_retire_sidecar(up, child_pid, rt.as_ref().map(|rt| rt.pid)) {
+                kill_sidecar(&sidecar_slot, "已退场：所有权移至其他活体进程");
+            }
             let action = watch_action(
                 current_port,
                 prev_up,
@@ -482,6 +521,20 @@ mod tests {
             watch_action(57302, true, false, false, Some(62985)),
             WatchAction::ShowStatus
         );
+    }
+
+    #[test]
+    fn retire_sidecar_decision_guard() {
+        // attach 模式：绝不动
+        assert!(!should_retire_sidecar(true, None, Some(18140)));
+        // 所有者即本壳侧车：正常态，不退场
+        assert!(!should_retire_sidecar(true, Some(48452), Some(48452)));
+        // 活体所有者易主（换装窗口新 daemon 接管）：退场
+        assert!(should_retire_sidecar(true, Some(48452), Some(18140)));
+        // 所有者陈旧/死亡（up=false）：本壳侧车可能是唯一活服务，不退场
+        assert!(!should_retire_sidecar(false, Some(48452), Some(49404)));
+        // 无 runtime.json 记录：不退场
+        assert!(!should_retire_sidecar(true, Some(48452), None));
     }
 
     #[test]

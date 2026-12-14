@@ -823,6 +823,28 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 }
 
 /// observe 主路径：脱敏 → >8KB 卸载 → 事务内原子分配 seq → 落库 → Outbox。
+/// 工具链签名：同流最近 ≤3 个 tool_result 的工具名（含当前）按时间序以 '>'
+/// 连接。窗口滑动——重复同一操作序列时 sig 稳定，台账据此累计 success_count。
+/// current 为空 = 不推导（保持旧行为）。
+fn derive_chain_sig(conn: &Connection, ws: &str, stream: &str, current: &str) -> Result<String> {
+    if current.is_empty() {
+        return Ok(String::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(input_json, '$.tool') FROM event_traces
+         WHERE workspace_id = ?1 AND stream_id = ?2 AND event_type = 'tool_result'
+         ORDER BY seq DESC LIMIT 2",
+    )?;
+    let past: Vec<String> = stmt
+        .query_map(params![ws, stream], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|r| r.ok())
+        .flatten()
+        .collect(); // 新→旧
+    let mut tools: Vec<String> = past.into_iter().rev().collect(); // 旧→新
+    tools.push(current.to_string());
+    Ok(tools.join(">"))
+}
+
 fn handle_observe(
     conn: &mut Connection,
     req: &ObserveRequest,
@@ -877,6 +899,16 @@ fn handle_observe(
     )?;
     let id = format!("evt_{}", ulid::Ulid::new());
     let now = now_rfc3339();
+    // 工具链签名生产者（第一公里，2026-12-14）：客户端/hook 从不送 sig，
+    // 台账饿死零行，技能晋升（success_count≥3）在 hook-only 部署里数学上
+    // 永不触发。服务端从同流最近工具序列推导：至多末 3 个工具名以 '>'
+    // 连接。推导为空（无 tool 字段）保持旧行为——不 bump。
+    let mut chain_sig = req.tool_chain_sig.clone();
+    if chain_sig.is_empty() && req.event_type == "tool_result" {
+        let current = req.input_json.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        chain_sig = derive_chain_sig(&tx, &req.workspace_id, &req.stream_id, current)?;
+    }
+
     tx.execute(
         "INSERT INTO event_traces
          (id, stream_id, seq, workspace_id, caller_id, event_type, actor, tool_chain_sig,
@@ -891,7 +923,7 @@ fn handle_observe(
             req.caller_id,
             req.event_type,
             req.actor,
-            req.tool_chain_sig,
+            chain_sig.clone(),
             input_stored,
             expected_red,
             actual_stored,
@@ -913,7 +945,7 @@ fn handle_observe(
             workspace_id: &req.workspace_id,
             trace_id: &id,
             event_type: &req.event_type,
-            tool_chain_sig: &req.tool_chain_sig,
+            tool_chain_sig: &chain_sig,
             input_stored: &input_stored,
             expected_stored: &expected_red,
             actual_stored: &actual_stored,

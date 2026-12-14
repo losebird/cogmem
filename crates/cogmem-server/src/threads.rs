@@ -488,6 +488,13 @@ impl WatcherCtl {
             .map_err(|e| CogMemError::Io(e))?;
         let mut c = self.lock();
         c.handle = Some(handle);
+        // 持久化启动意图（2026-12-14「监视未启动」修复）：内存 Mutex 状态
+        // 随 daemon 重启丢失，手动启动一次后每次重启都要再点。标志文件
+        // 存在 → daemon 启动时自动恢复（main.rs）；stop 即用户明确意图，
+        // 删标志不再恢复。写失败不影响本次运行（best effort）。
+        if let Err(e) = std::fs::write(self.engine.home().join("watcher.running"), "") {
+            tracing::warn!("watcher flag write failed: {e}");
+        }
         Ok(())
     }
 
@@ -504,6 +511,7 @@ impl WatcherCtl {
         if let Some(h) = handle {
             let _ = h.join();
         }
+        let _ = std::fs::remove_file(self.engine.home().join("watcher.running"));
         Ok(())
     }
 

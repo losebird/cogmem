@@ -167,11 +167,12 @@ pub struct CycleReport {
     pub skills_failed_dry_run: Vec<String>,
     pub eval_runs_written: usize,
     pub brief_updated: bool,
+    pub wiki_refreshed: bool,
 }
 
 /// 对一个工作区执行完整巩固周期（写路径：Writer Actor 线程内调用）。
 pub fn run_cycle(
-    conn: &Connection,
+    conn: &mut Connection,
     workspace_id: &str,
     outbox: &mut Vec<ProjectionEvent>,
 ) -> Result<CycleReport> {
@@ -186,6 +187,11 @@ pub fn run_cycle(
     // 3) AI 晨报（只动 ai_brief_md）
     let brief_updated = update_ai_brief(conn, workspace_id)?;
 
+    // 4) wiki 主题页：至多每日重算一次（全量 DELETE+INSERT 幂等；日上限
+    //    防每 tick 全标签扫描）。旧行为：generate 只挂按需路由，主题页是
+    //    某次手动触发的快照——「从最一开始到现在只有一个主题」即此。
+    let wiki_refreshed = refresh_wiki_daily(conn, workspace_id)?;
+
     Ok(CycleReport {
         workspace_id: workspace_id.to_string(),
         crystals_created: cryst.crystals_created,
@@ -193,7 +199,39 @@ pub fn run_cycle(
         skills_failed_dry_run: failed,
         eval_runs_written: evals,
         brief_updated,
+        wiki_refreshed,
     })
+}
+
+/// wiki 主题页日刷新：最近生成不在今天才重算。无活跃记忆直接跳过（无物可
+/// 生成，也避免空主题集让 generated_at 恒 NULL 落入每 tick 重试）。已知
+/// 边界：有活跃记忆但全无标签/结晶时 generate 产出空主题集，generated_at
+/// 仍 NULL → 每 tick 重试（规模化触发器：标签缺失语料变大时补状态列）。
+fn refresh_wiki_daily(conn: &mut Connection, workspace_id: &str) -> Result<bool> {
+    let active: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM semantic_units
+             WHERE workspace_id = ?1 AND lifecycle_state = 'active'",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if active == 0 {
+        return Ok(false);
+    }
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT MAX(generated_at) FROM wiki_topics WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    if last.as_deref().map(|t| t.get(..10).unwrap_or(t)) == Some(utc_day().as_str()) {
+        return Ok(false);
+    }
+    crate::store::wiki::generate(conn, workspace_id)?;
+    Ok(true)
 }
 
 /// 全部工作区（tool_chain_runs ∪ semantic_units 出现过的 workspace）。
@@ -556,17 +594,29 @@ fn short_sig(sig: &str) -> String {
 
 // ── AI 晨报（禁改人工置顶区） ──────────────────────────────
 
+/// 「新增记忆」计数口径（2026-12-13 晨报盲区修复）：**今天 born-active** 的
+/// 记忆 + **今天经评审转正** 的记忆。旧口径只数前者——agent 提案的 draft
+///  born 为 draft、转正日 created_at 已过去，评审驱动的记忆流对晨报永久
+///  不可见（五条教训全被数零）。转正识别：epistemics.adoption=digest_promoted
+/// （转正路径写入）且 updated_at 为今天且未静音——静音也碰 updated_at 但不
+///  改 adoption，被此条件排除。
+pub fn count_new_memories(conn: &Connection, workspace_id: &str, today: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM semantic_units
+         WHERE workspace_id = ?1 AND unit_type != 'crystal'
+           AND lifecycle_state = 'active'
+           AND ( date(created_at) = ?2
+                 OR ( date(updated_at) = ?2 AND muted = 0
+                      AND json_extract(metadata_json, '$.epistemics.adoption') = 'digest_promoted' ) )",
+        params![workspace_id, today],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
 fn update_ai_brief(conn: &Connection, workspace_id: &str) -> Result<bool> {
     let today = utc_day();
-    let new_memories: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM semantic_units
-             WHERE workspace_id = ?1 AND unit_type != 'crystal'
-               AND lifecycle_state = 'active' AND date(created_at) = ?2",
-            params![workspace_id, today],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let new_memories = count_new_memories(conn, workspace_id, &today);
     let crystals: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM semantic_units
@@ -773,5 +823,85 @@ mod tests {
         let gate2 = SleepGate::new();
         gate2.note_activity();
         assert_eq!(gate2.check(), GateCheck::TooRecentActivity);
+    }
+}
+#[cfg(test)]
+mod batch_a_tests {
+    use super::*;
+
+    /// wiki 主题重算要 graph_node_stats（004）与 wiki_topics（005）；
+    /// 基础 MIGRATIONS（001）不含这两张表。
+    fn conn() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS_GRAPH).unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS_WIKI).unwrap();
+        c
+    }
+
+    fn ins(c: &mut Connection, id: &str, meta: &str, created: &str, updated: &str, muted: i64) {
+        c.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri, metadata_json,
+              lifecycle_state, trust_tier, muted, created_at, updated_at, last_accessed_at)
+             VALUES (?1, 'ws', 'learning', 'g', 'x', 'o', ?2, 'active', 'verified_memory', ?3, ?4, ?5, ?5)",
+            params![id, meta, muted, created, updated],
+        )
+        .unwrap();
+    }
+
+    /// 晨报口径：born-active 今天 + digest_promoted 今天转正计入；
+    /// 仅被静音触碰的旧记忆与未触碰旧记忆不计入。
+    #[test]
+    fn count_new_memories_criteria() {
+        let mut c = conn();
+        let now = crate::store::actor::now_rfc3339();
+        let today = now[..10].to_string();
+        let old = "2026-01-01T00:00:00.000Z";
+        ins(&mut c, "su_new", "{}", &now, &now, 0);
+        ins(
+            &mut c,
+            "su_prom",
+            r#"{"epistemics":{"adoption":"digest_promoted"}}"#,
+            old,
+            &now,
+            0,
+        );
+        ins(&mut c, "su_mute", "{}", old, &now, 1);
+        ins(&mut c, "su_old", "{}", old, old, 0);
+        assert_eq!(count_new_memories(&c, "ws", &today), 2);
+    }
+
+    /// wiki 日刷新：有活跃记忆的首次重算（标签产出主题）；同日第二次跳过。
+    /// 直测 refresh_wiki_daily 而非 run_cycle——后者带结晶/晋升副作用，
+    /// 依赖的 graph_node_stats 表不在内存库迁移集里。
+    #[test]
+    fn wiki_refresh_daily_gate() {
+        let mut c = conn();
+        c.execute(
+            "INSERT INTO semantic_units
+             (id, workspace_id, unit_type, gist, content_sha256, origin_uri, labels_json,
+              lifecycle_state, trust_tier, created_at, updated_at, last_accessed_at)
+             VALUES ('su_w', 'ws', 'learning', '报销制度', 'x', 'o', '[\"tagA\"]',
+                     'active', 'verified_memory', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            refresh_wiki_daily(&mut c, "ws").unwrap(),
+            "first refresh with active memories must regenerate"
+        );
+        let n_topics: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM wiki_topics WHERE workspace_id='ws'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(n_topics >= 1, "label must produce a topic");
+        assert!(
+            !refresh_wiki_daily(&mut c, "ws").unwrap(),
+            "same-day second refresh must skip"
+        );
     }
 }

@@ -75,6 +75,15 @@ async fn main() -> AnResult<()> {
         return Ok(());
     }
 
+    // threads watcher 持久恢复：用户曾手动启动过（标志文件由 WatcherCtl::start
+    // 写入、stop 删除）则跟随 daemon 重启自动恢复——内存控制态随重启丢失曾
+    // 让「监视未启动」每次重启重现。首扫在 watcher 线程内，不阻塞启动。
+    if state.engine.home().join("watcher.running").exists() {
+        if let Err(e) = state.threads_watcher.start() {
+            tracing::warn!("watcher resume failed: {e}");
+        }
+    }
+
     let app = routes::router((*state).clone());
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port))

@@ -49,7 +49,7 @@
 | ONT | 本体提案与批准 | [ontology-proposals.md](ontology-proposals.md) | 已跑通（2026-12-13 增补 ONT-7 受控刷新；ONT-5 非空推导闭环并修复契约断裂） |
 | PRE | 行动预检与 Impasse 仲裁 | [precheck-impasse.md](precheck-impasse.md) | 已跑通（PRE-1~7） |
 | CLI | 守护进程发现与降级召回 | [cli-runtime.md](cli-runtime.md) | 已跑通（含降级；2026-12-13 增补 CLI-5 llm-setup 含错误路径） |
-| UI | `/ui` 控制台 | [console-ui.md](console-ui.md) | 已跑通（外壳 + 带令牌数据渲染 + 2026-12-14 B 批治理面，CDP 方法） |
+| UI | `/ui` 控制台 | [console-ui.md](console-ui.md) | 已跑通（外壳 + 带令牌数据渲染 + B/C 批治理面，CDP 方法） |
 
 全部五个功能于 2026-12-07 在隔离 `--home` 上实测，证据见
 `.verify-evidence/2026-12-07-observe-ryow.md` 与

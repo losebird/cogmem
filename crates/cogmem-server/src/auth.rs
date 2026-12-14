@@ -162,6 +162,9 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         // 语料摄取仅 admin（外部注入受控，SPEC §5.1 防指令注入）
         ("POST", "/v1/ingest/document") => Some(Scope::Admin),
         ("GET", "/v1/ingest/documents") => Some(Scope::ReadOnly),
+        ("GET", "/v1/ingest/documents/units") => Some(Scope::ReadOnly),
+        // 文档忘记 = 软删除治理动作（units→removed），仅 admin
+        ("POST", "/v1/ingest/documents/forget") => Some(Scope::Admin),
         ("POST", "/v1/memories/propose") => Some(Scope::Admin),
         ("POST", "/v1/threads/retitles") => Some(Scope::Admin),
         ("GET", "/v1/export") | ("POST", "/v1/restore") => Some(Scope::Admin),

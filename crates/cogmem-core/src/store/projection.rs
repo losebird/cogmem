@@ -22,8 +22,10 @@ use crate::error::Result;
 /// 不再混入正文污染 BM25 打分与 snippet）；
 /// v4：索引内容先还原字面转义再分词（`\n` 粘连 token 修复），
 /// 旧索引的 content 列形态已失效，需全量重投；
+/// v5：历史 trace 乱码往返修复（2026-12-14，hook GBK 解码缺陷）后
+/// kind='trace' 的 raw/content 形态已失效，需全量重投；
 /// 版本守卫在守护进程启动时自动全量重投迁移旧库。
-pub const PROJECTION_SCHEMA_VERSION: u64 = 4;
+pub const PROJECTION_SCHEMA_VERSION: u64 = 5;
 
 /// 投影变更事件（写者事务内收集，commit 后同步 drain 到各投影）。
 #[derive(Debug, Clone)]

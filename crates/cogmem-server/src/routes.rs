@@ -76,6 +76,8 @@ pub fn router(state: AppState) -> Router {
         // 文档摄取（issue #5）
         .route("/v1/ingest/document", post(ingest_document))
         .route("/v1/ingest/documents", get(list_documents))
+        .route("/v1/ingest/documents/units", get(document_units))
+        .route("/v1/ingest/documents/forget", post(forget_document))
         .route("/v1/ingest/tasks/{id}", get(ingest_task_status))
         // SSE 事件流（issue #2）：实时流 + 游标轮询
         .route("/v1/events", get(events_sse))
@@ -1492,6 +1494,97 @@ async fn list_documents(State(state): State<AppState>, Query(q): Query<Documents
         Ok(Err(e)) => err(e),
         Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
     }
+}
+
+#[derive(Deserialize)]
+struct UnitsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    filename: String,
+}
+
+/// `GET /v1/ingest/documents/units` — 文档下钻（read_only）：该文档的全部
+/// context 记忆块（含 removed，lifecycle 原样呈现），供「资料」视图下钻。
+async fn document_units(
+    State(state): State<AppState>,
+    Query(q): Query<UnitsQuery>,
+) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let filename = q.filename.trim().to_string();
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, unit_type, lifecycle_state, created_at, updated_at,
+                    substr(gist, 1, 160)
+               FROM semantic_units
+              WHERE workspace_id = ?1 AND unit_type = 'context'
+                AND json_extract(metadata_json, '$.filename') = ?2
+              ORDER BY created_at DESC",
+        )?;
+        let units = stmt
+            .query_map(rusqlite::params![ws, filename], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "unit_type": r.get::<_, String>(1)?,
+                    "lifecycle_state": r.get::<_, String>(2)?,
+                    "created_at": r.get::<_, String>(3)?,
+                    "updated_at": r.get::<_, String>(4)?,
+                    "gist": r.get::<_, String>(5)?,
+                }))
+            })?
+            .filter_map(|r| r.ok())
+            .collect::<Vec<_>>();
+        Ok(json!({ "units": units }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ForgetBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    filename: String,
+}
+
+/// `POST /v1/ingest/documents/forget` — 忘记文档（admin；软删除，2026-12-14
+/// 用户拍板）：该文档全部 context 记忆块置 lifecycle_state='removed'
+/// （检索/列表/文档聚合全口径排除；行保留可审计可回滚），ingested_documents.
+/// status 同步 'forgotten'（登记行留审计痕迹）。
+/// 回滚口径：相关 removed 行回 'active'、登记行回 'active'。
+async fn forget_document(
+    State(state): State<AppState>,
+    Json(body): Json<ForgetBody>,
+) -> Response {
+    let engine = state.engine.clone();
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let filename = body.filename.trim().to_string();
+    if filename.is_empty() {
+        return err(CogMemError::Invalid("filename is required".into()));
+    }
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let now = cogmem_core::store::actor::now_rfc3339();
+            let forgotten = conn.execute(
+                "UPDATE semantic_units SET lifecycle_state = 'removed', updated_at = ?3
+                  WHERE workspace_id = ?1 AND unit_type = 'context'
+                    AND json_extract(metadata_json, '$.filename') = ?2
+                    AND lifecycle_state != 'removed'",
+                rusqlite::params![ws, filename, now],
+            )?;
+            conn.execute(
+                "UPDATE ingested_documents SET status = 'forgotten', updated_at = ?3
+                  WHERE workspace_id = ?1 AND filename = ?2",
+                rusqlite::params![ws, filename, now],
+            )?;
+            Ok(json!({ "forgotten": forgotten, "filename": filename }))
+        })
+    });
+    json_task_result(fut).await
 }
 
 /// 生效期日期边界归一：RFC3339（任意时区偏移）→ UTC 毫秒 Z；纯日期

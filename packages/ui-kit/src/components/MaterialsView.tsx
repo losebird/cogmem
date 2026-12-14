@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type ReactElement } from "react";
+import { Fragment, useCallback, useEffect, useState, type ReactElement } from "react";
 import { useI18n, type MsgKey } from "../i18n";
 import { api, getWs } from "../api";
+import { fmtTs } from "../i18n/tokens";
 import { EmptyState } from "../shell/EmptyState";
 import { PageHeader, Spinner } from "../shell/ui";
 import { useIngestTask } from "../useIngestTask";
@@ -30,6 +31,21 @@ const STATUS_LABEL: Record<string, MsgKey> = {
   pending: "materials.status.pending",
 };
 
+/** 文档下钻的记忆块行（/v1/ingest/documents/units）。 */
+interface UnitRow {
+  id: string;
+  unit_type: string;
+  lifecycle_state: string;
+  created_at: string;
+  gist: string;
+}
+
+const LIFECYCLE_LABEL: Record<string, MsgKey> = {
+  active: "materials.lifecycle.active",
+  draft: "materials.lifecycle.draft",
+  removed: "materials.lifecycle.removed",
+};
+
 /** 资料视图（原型「文档导入/解析」面）：入档文档按 filename 聚合 + 摄取入口
     + 文档级治理（生效期/废止替代，PRD P0；过期与未生效文档检索期自动屏蔽）。 */
 export default function MaterialsView(): ReactElement {
@@ -44,6 +60,51 @@ export default function MaterialsView(): ReactElement {
   const [supersedes, setSupersedes] = useState("");
   // 视觉 OCR 异步任务：逐页转录进度（progress 非空时进度行显示「第 i/N 页」）
   const { progress, track } = useIngestTask();
+  // C 批文档治理（2026-12-14 用户拍板）：下钻（每文档记忆块）+ 忘记
+  // （软删除：units→removed、登记行 forgotten；两步内联确认防误触）
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [units, setUnits] = useState<UnitRow[] | null>(null);
+  const [confirmForget, setConfirmForget] = useState<string | null>(null);
+  const [forgetBusy, setForgetBusy] = useState(false);
+
+  const toggleDrill = (filename: string) => {
+    if (expanded === filename) {
+      setExpanded(null);
+      setUnits(null);
+      return;
+    }
+    setExpanded(filename);
+    setUnits(null);
+    api
+      .get(
+        `/v1/ingest/documents/units?workspace_id=${encodeURIComponent(getWs())}&filename=${encodeURIComponent(filename)}`,
+      )
+      .then((v: { units?: UnitRow[] }) => setUnits(v.units ?? []))
+      .catch(() => setUnits([]));
+  };
+
+  const doForget = (filename: string) => {
+    setForgetBusy(true);
+    api
+      .post("/v1/ingest/documents/forget", { workspace_id: getWs(), filename })
+      .then((v: { forgotten?: number }) => {
+        setNotice({
+          tone: "neutral",
+          text: t("materials.forget.ok", { n: v.forgotten ?? 0 }),
+        });
+        setConfirmForget(null);
+        setExpanded(null);
+        setUnits(null);
+        load();
+      })
+      .catch((e: Error) =>
+        setNotice({
+          tone: "danger",
+          text: `${t("materials.forget.fail")}: ${String(e.message ?? e)}`,
+        }),
+      )
+      .finally(() => setForgetBusy(false));
+  };
 
   const load = useCallback(() => {
     api
@@ -203,11 +264,13 @@ export default function MaterialsView(): ReactElement {
               <th className="py-1.5 font-medium">{t("materials.col.status")}</th>
               <th className="py-1.5 font-medium">{t("materials.col.chunks")}</th>
               <th className="py-1.5 font-medium">{t("materials.col.last")}</th>
+              <th className="py-1.5 font-medium">{t("materials.col.actions")}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border)]">
             {docs.map((d) => (
-              <tr key={d.filename}>
+              <Fragment key={d.filename}>
+              <tr>
                 <td className="py-2 [overflow-wrap:anywhere]">{d.filename}</td>
                 <td className="py-2">
                   <span
@@ -228,7 +291,86 @@ export default function MaterialsView(): ReactElement {
                 <td className="py-2 font-mono text-[var(--muted)]">
                   {(d.last_ingested ?? "").slice(0, 19).replace("T", " ")}
                 </td>
+                <td className="py-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                      title={t("materials.drill.hint")}
+                      onClick={() => toggleDrill(d.filename)}
+                    >
+                      {expanded === d.filename
+                        ? t("materials.drill.close")
+                        : t("materials.drill")}
+                    </button>
+                    {confirmForget === d.filename ? (
+                      <>
+                        <button
+                          className="rounded border border-[var(--warn-border)] bg-[var(--warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--warn-fg)] disabled:opacity-50"
+                          title={t("materials.forget.hint")}
+                          disabled={forgetBusy}
+                          onClick={() => doForget(d.filename)}
+                        >
+                          {t("materials.forget.confirm")}
+                        </button>
+                        <button
+                          className="px-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                          onClick={() => setConfirmForget(null)}
+                        >
+                          ✕
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--warn-fg)]"
+                        title={t("materials.forget.hint")}
+                        onClick={() => setConfirmForget(d.filename)}
+                      >
+                        {t("materials.forget")}
+                      </button>
+                    )}
+                  </div>
+                </td>
               </tr>
+              {expanded === d.filename && (
+                <tr>
+                  <td colSpan={5} className="bg-[var(--hover)] px-3 py-2">
+                    {units === null ? (
+                      <Spinner />
+                    ) : units.length === 0 ? (
+                      <span className="text-xs text-[var(--muted)]">
+                        {t("materials.units.empty")}
+                      </span>
+                    ) : (
+                      <ul className="space-y-1">
+                        {units.map((u) => (
+                          <li key={u.id} className="flex items-start gap-2 text-xs">
+                            <span
+                              className={
+                                "shrink-0 rounded px-1.5 py-0.5 text-[10px] " +
+                                (u.lifecycle_state === "removed"
+                                  ? STATUS_STYLE.superseded
+                                  : STATUS_STYLE.active)
+                              }
+                            >
+                              {t(LIFECYCLE_LABEL[u.lifecycle_state] ?? "materials.lifecycle.active")}
+                            </span>
+                            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                              {u.gist}
+                            </span>
+                            <span
+                              className="shrink-0 font-mono text-[var(--muted)]"
+                              title={u.created_at}
+                            >
+                              {fmtTs(u.created_at)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </td>
+                </tr>
+              )}
+              </Fragment>
             ))}
           </tbody>
         </table>

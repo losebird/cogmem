@@ -34,6 +34,12 @@
   prompt 原文，截断 JSON 走捞取兜底；蒸馏队列仅真重试时显示
   「重试 {n} 次」；图谱视图密度控制 = 图例可点类型显隐 + 连接数门槛
   select。脚本范本 `batch_b_ui.mjs`（chat-scratch 有副本）。
+- `UI-7` C 批文档治理（2026-12-14 隔离实例已实测，CDP 6/6）：资料视图每行
+  「记忆」下钻（`GET /v1/ingest/documents/units`，含 removed、lifecycle 原样）
+  + 「忘记」两步内联确认（`POST /v1/ingest/documents/forget`，admin，软删除：
+  units→removed + 登记行 status='forgotten'，幂等）；被忘记文档离开聚合列表。
+  脚本范本 `batch_c_ui.mjs`。**注意**：忘记是破坏性动作，只在隔离实例跑；
+  隔离 home 先 `POST /v1/onboarding/complete` 绕首启向导门。
 
 ## How to get to it (user POV)
 

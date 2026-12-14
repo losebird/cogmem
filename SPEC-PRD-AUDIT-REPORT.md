@@ -2045,7 +2045,11 @@ runtime.json，spawn 模式下「活体所有者 ≠ 本壳侧车 pid」即退�
 （5 分支单测：attach 不动 / 所有者即侧车不动 / 易主退场 / 所有者死不退 /
 无记录不退）。验证：desktop 5/5、全量套件 **444 过 / 0 败**（37 二进制，
 +1 `retire_sidecar_decision_guard`）、`cargo check --workspace --all-targets`
-0 警告。**安装副本已重打并生效（2026-12-14 22:42，用户拍板「重打安装包 + 只装 E 盘」）**：
+0 警告；**活体验证 9/9**（隔离 home 双探针，`retire_live.py`）：正探针——
+desktop spawn 侧车后新 daemon 接管隔离 home → 侧车进程消失 + stderr 逐字
+「侧车已退场：所有权移至其他活体进程」+ desktop 存活；负探针——attach 模式
+下所有者易主**绝不杀**（既有 daemon 仍活、无退场日志）；测试进程与隔离
+home 清理干净（进程表复核）。**安装副本已重打并生效（2026-12-14 22:42，用户拍板「重打安装包 + 只装 E 盘」）**：
 `tauri build --bundles nsis`（tauri-cli 2.13.0 + 缓存 NSIS）产物 bundled 当前
 release 侧车（哈希与 `target/release/cogmem.exe` 逐字核对）；静默安装按注册表
 InstallLocation 落 `E:\Program Files\CogMem`（desktop+sidecar 均新构建），

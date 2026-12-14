@@ -1886,6 +1886,83 @@ rejected，**队列清空**（draft=0）。判据 SQL 与代码门同口径（�
 队列优先于队列丰富度）。会话 MCP 进程号在本会话内更换过（44448→45296，宿主
 重启所致），换装纪律按进程表 CommandLine 判别，未误杀。
 
+---
+
+## 产品十问后续 · 边界缺陷收口（2026-12-14，用户拍板「把剩下的边界缺陷也修了」）
+
+**范围**：B/C/E 批收口记档遗留的五项边界缺陷（#4 noop 警告、#5 整页通知空页、
+#6 双重乱码格、#7 redacted 语义、#8 MCP 二进制边界）逐项处置；其中 #6 经证据
+推翻原修复方案、转验证性收口，#8 为架构边界只定档记档。
+
+1. **#4 routes.rs noop 警告**：`result.gate.decision.clone()` → `.to_string()`
+   （tracing attribute 位要 String，Copy 类型 `.clone()` 是 no-op）。**附带收口**：
+   验证时发现同族另两处（非原记录清单、12-12 批引入，如实报告）——
+   `tests/api.rs` `let ro = ro.clone()` 与 `tests/adversarial_security.rs`
+   `let agent = agent.clone()`（`&str` 引用拷贝；删行后调用点 `Some(&ro)` 经
+   deref coercion 原样成立，行为零变）。重编译输出 noop_method_call 清零；
+   两测试二进制单独复跑（6/0 + 35/0）。lib 其余 12 条警告（dead_code/
+   unused_mut 族）不在本清单，未动。
+2. **#5 整页任务通知空页**：Home.tsx `loadTab` 改 async 多跳自动推进——
+   「我的活动」治理过滤整页滤空且 `has_more` 仍 true 时，以 `next_before`
+   游标顺序续取（≤8 跳防病理数据死循环），拿到非空页才渲染；8 跳仍空如实
+   空态并停分页。**竞态加固**：多跳循环放大既有「陈旧响应覆盖新 tab」竞态
+   窗口，加请求代际守卫（`loadGen` ref）——切 tab/新请求后旧响应作废，
+   try/catch/finally 三出口全覆盖。
+3. **#6 双重乱码格**：验证性收口，**零 DB 写入**（原计划「迭代剥离修复」被
+   证据推翻）：
+   - 生产库 3469 行全量只读复核（v1 同判据：`gbk strict` 往返 + r≠s）：
+     可剥 ≥2 次（真双重乱码）= **0**——v1 的 250 格单次剥离已把全部可恢复格
+     带到正确文本；
+   - 恰可剥 1 次 = 5 格，全是 v1 已修格，且方向核查**反向**：现值是正确中文
+     （`watermark|水印|ocr`、`3D 投影`，与用户 grep 意图上下文一致），剥离
+     产物反是乱码（`ˮӡ`、`ͶӰ`）——判据对正确中文有 ~2% 巧合命中率
+     （GBK 字节恰构成合法 UTF-8），再剥会破坏已修结果；
+   - v1 备份表交叉核对：245/250 格现值 == repaired 且不可剥（稳定）；
+   - 真正不可修残存 = **family B**：Windows 控制台 GBK stdout 在**采集端**
+     （宿主 Bash 工具）被 UTF-8-replace 解码（taskkill「成功: 已终止」→
+     `?ɹ?: ???ֹ`；C9 B9 恰为合法 UTF-8 幸存成 ɹ），U+FFFD/锟斤拷 = 字节
+     丢失，cogmem 侧不可逆：76 trace 格（73 含 U+FFFD、5 含锟斤拷）+ 3 条
+     语义记忆正文同族污染（`报错:` 等前缀完好）；
+   - semantic_units.gist 全表核查：10 个可剥格全是同型假阳性（`学习:` 前缀
+     正确文本）；
+   - **结论**：不存在「仍乱码且可安全修复」的格——v2 迭代剥离脚本未写
+     （写出来即破坏性）；family B 定档为宿主采集边界（family A 根因 hook
+     UTF-8 stdin 已 B 批修复、无新增；family B 发生在 cogmem 写入之前）。
+4. **#7 redacted=1 语义**：`stats.rs traces_handler` doc 注释定档（=1 表示
+   正文写入时已脱敏、原文不留存、仅留审计行；检索/FTS 只索引脱敏后文本）；
+   UI ItemCard 徽章 + 悬停提示（`home.badge.redacted`/`.hint`，i18n 787 键
+   双语齐）；E2E `traces_redacted_flag_surfaces`（API 原样透出 redacted=true、
+   未脱敏行 false）。生产存量 133 条 redacted trace（tool_result 124 +
+   tombstone 9）——徽章在「含工具流水」展开视图可见（默认人本白名单无此类）。
+5. **#8 MCP 进程内二进制边界**：架构边界、非待修缺陷——`mcp.rs` 模块文档
+   定档：stdio 进程内直开 Engine，工具描述/指令文本由**会话启动时的二进制**
+   提供；daemon 换装后已在线 MCP 会话不自动升级，新契约自宿主重启 MCP
+   （或新会话）起生效；Streamable HTTP `/mcp` 与 daemon 同进程、无此边界。
+   零代码改动。
+
+**验证**：全量套件 **443 过 / 0 败**（37 二进制含 doc-tests；+1
+`traces_redacted_flag_surfaces`；两处附带收口测试文件单独复跑）；tsc /
+i18n 787 键 / vite 全绿（bundle `index-gkhzjS7c.js`，含代际守卫）；
+release 重建（5m42s）+ daemon 换装（pid 49404 / 端口 52903；exe mtime 21:23
+与启动时刻一致、内嵌 bundle 标记核对；/ui 供给 index-gkhzjS7c.js，换装前
+生产为 index-C6O7HD8D.js；MCP 45296 未触碰、换装后进程表复核）；隔离活体
+（temp home `cogmem-boundary`，真库/真 MCP 不动）：播种 3 标记 turn + 1 卡号
+探针 turn + 20 任务通知 turn → API 层 **5/5**（observe redacted=true / 第一页
+全通知 + has_more / 第二页 3 标记 + 1 脱敏且 REDACTED_CARD 原文不留存）+
+CDP UI **8/8**（自动推进越过整页通知、3 标记可见、通知不进治理视图、
+「已脱敏」徽章渲染、卡号原文不可见；含首启引导跳过步——全新 home 首跑 6
+FAIL 即此遮罩，排查脚本归档）+ 生产换装冒烟 **3/3**（活动 tab 点击、内容
+渲染、无错误横幅；首页渲染截图无回归）。隔离实例清理（进程表核对
+CommandLine 后杀 + home 删）。证据归档 `.verify-evidence/2026-12-14-
+boundary-fixes/`（MANIFEST 含已知证据缺口）。
+
+**边界如实记档**：自动推进 ≤8 跳——病理数据（连续 >8 页全通知）停在如实
+空态而非无限取数；family B 的 76+3 格原样保留（U+FFFD 字节丢失不可逆，
+回滚口径仍见 `trace_mojibake_backup`）；两处测试文件附带收口不在原记录
+清单（12-12 批引入），单独报告；lib 其余 12 条既有警告未动（非本清单）；
+`boundary_live.txt` 为会话输出逐字重建（scratch 原件被 teardown 覆写），
+断言与同轮 CDP 产物互证。
+
 ### 验证补记（2026-12-14，用户拍板「9、10 都收掉」）
 
 - **10 · 清扫后技能页补证**：CDP 断言改计数无关正则后重跑生产 daemon——

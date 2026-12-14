@@ -97,7 +97,6 @@ async fn injection_in_params_is_inert_against_deterministic_rules() {
 
     let pre = |params: Value| {
         let app = app.clone();
-        let agent = agent.clone();
         async move {
             let r = app
                 .oneshot(req(

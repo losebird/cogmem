@@ -692,7 +692,7 @@ async fn observe(State(state): State<AppState>, Json(req): Json<ObserveRequest>)
     let engine = state.engine.clone();
     match tokio::task::spawn_blocking(move || engine.writer().observe(req)).await {
         Ok(Ok(result)) => {
-            g.attr("gate_decision", result.gate.decision.clone());
+            g.attr("gate_decision", result.gate.decision.to_string());
             let m = &state.metrics;
             m.observe_total.fetch_add(1, Ordering::Relaxed);
             // 双门控决策计数（surprise_pass_rate 口径见 state::Metrics）

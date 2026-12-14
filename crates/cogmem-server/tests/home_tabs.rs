@@ -477,3 +477,33 @@ async fn traces_types_filter_whitelist() {
     assert_eq!(v3["items"].as_array().unwrap().len(), 4);
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+/// redacted 语义可见化（边界缺陷 7）：写入时已脱敏的 trace 必须在
+/// /v1/traces 原样透出 redacted 标志，UI 据此渲染「已脱敏」徽章
+/// （语义定档见 stats.rs traces_handler 文档注释）。
+#[tokio::test]
+async fn traces_redacted_flag_surfaces() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let app = router(env.state.clone());
+    {
+        let conn = env.state.engine.read_conn().unwrap();
+        seed_trace(&conn, "tr_red", "default", "tool_result", "", "{\"secret\": \"x\"}", "2026-12-10T09:00:00.000Z");
+        seed_trace(&conn, "tr_clean", "default", "turn", "", "{\"prompt\":\"hi\"}", "2026-12-10T08:00:00.000Z");
+        conn.execute("UPDATE event_traces SET redacted = 1 WHERE id = 'tr_red'", [])
+            .unwrap();
+    }
+    let v = body_json(
+        app.oneshot(req("GET", "/v1/traces", Some(admin.as_str()), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 2);
+    let red = items.iter().find(|i| i["id"] == "tr_red").unwrap();
+    let clean = items.iter().find(|i| i["id"] == "tr_clean").unwrap();
+    assert_eq!(red["redacted"], true, "redacted=1 must surface on the traces API");
+    assert_eq!(clean["redacted"], false, "untouched traces stay unflagged");
+    std::fs::remove_dir_all(&env.dir).ok();
+}

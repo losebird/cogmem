@@ -7,6 +7,13 @@
 //!
 //! 工具返回统一信封 `{ok: true, ...} | {ok: false, error}`。DB 访问经
 //! `spawn_blocking` + Writer Actor（单写者/RYOW 铁律不变）。
+//!
+//! 架构边界（2026-12-14 定档，非待修缺陷）：stdio 模式进程内直开 Engine
+//! （本进程自持写者 Actor，与 daemon 共享同一库文件，跨进程并发由 SQLite
+//! WAL + 文件锁承担）。因此工具描述/指令文本由**会话启动时的二进制**提供
+//! ——daemon 换装后，已在线的 MCP 会话不自动升级，新契约自宿主重启 MCP
+//! （或新会话）起生效。Streamable HTTP 模式（`/mcp`）与 daemon 同进程，
+//! 无此边界。
 
 use cogmem_core::cognition::arbiter::{
     PrecheckRequest, SkillMatchRequest, precheck, skill_match,

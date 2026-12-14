@@ -268,6 +268,10 @@ pub async fn timeline_handler(
 /// 首页「我的活动」tab）。title 为结果摘要（输入兜底）500 字符截断；
 /// 机器形态内容不过滤——明细面就是要看原文，呈现层负责折叠。
 ///
+/// `redacted` 字段语义（2026-12-14 定档）：=1 表示该 trace 正文在写入时已脱敏
+/// （密钥形态被掩码、原文不留存），仅留审计行；检索/FTS 只索引脱敏后文本；
+/// UI 以「已脱敏」徽章可见化（Home.tsx ItemCard）。
+///
 /// `types`：逗号分隔 event_type 白名单（如 `turn,human_edit,breakdown,impasse`）；
 /// 缺省/空 = 不过滤（全量明细，遗留行为）。首页「我的活动」默认只传
 /// 人本事件——生产实测 tool_result 占 trace 96%（2997/3110），工具流水

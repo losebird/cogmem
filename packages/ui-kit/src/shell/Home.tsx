@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
 import { eventTypeLabel, fmtTs, readableEventTitle, unitTypeLabel } from "../i18n/tokens";
@@ -86,6 +86,16 @@ function ItemCard({ f, onOpen }: { f: any; onOpen?: () => void }) {
             {String(f.caller_id)}
           </span>
         )}
+        {/* 脱敏语义可见化（2026-12-14）：redacted=1 = 正文写入时已脱敏、原文不留存，
+            仅留审计行——徽章 + 悬停提示，用户能区分「脱敏行」与「完整行」 */}
+        {f.redacted && (
+          <span
+            className="shrink-0 rounded border border-[var(--border)] px-1.5 py-0.5 text-xs text-[var(--muted)]"
+            title={t("home.badge.redacted.hint")}
+          >
+            {t("home.badge.redacted")}
+          </span>
+        )}
         <span
           className="ml-auto shrink-0 text-xs text-[var(--muted)]"
           title={String(f.at ?? "")}
@@ -158,24 +168,33 @@ export function Home({
   const [hasMore, setHasMore] = useState(false);
   const [listBusy, setListBusy] = useState(false);
   const [listErr, setListErr] = useState("");
+  /** 请求代际：自动推进是多跳循环，切 tab/新请求后旧响应必须作废，
+   *   否则陈旧 items/cursor 会覆盖新 tab 的状态（既有竞态，循环放大窗口）。 */
+  const loadGen = useRef(0);
 
   const loadTab = useCallback(
-    (tabId: string, before: string | null, off: number, append: boolean) => {
+    async (tabId: string, before: string | null, off: number, append: boolean) => {
+      const gen = ++loadGen.current;
       setListBusy(true);
       setListErr("");
       const ws = encodeURIComponent(getWs());
-      const cur = before ? `&before=${encodeURIComponent(before)}` : "";
-      const url =
-        tabId === "memories"
-          ? `/v1/memories?workspace_id=${ws}&state=active&sort=newest&limit=${TAB_PAGE}&offset=${off}`
-          : tabId === "all"
-            ? `/v1/timeline?workspace_id=${ws}&limit=${TAB_PAGE}${cur}`
-            : `/v1/traces?workspace_id=${ws}&limit=${TAB_PAGE}${cur}${
-                actAllTypes ? "" : "&types=turn,human_edit,breakdown,impasse"
-              }`;
-      api
-        .get(url)
-        .then((v: any) => {
+      // ISSUE 5 修复（2026-12-14）：「我的活动」治理过滤整页滤空（如最近 20 条
+      // 全为任务通知）且尚有下一页时自动推进游标续取（≤8 跳防病理数据死循环），
+      // 不把空页交给用户。
+      let curBefore = before;
+      try {
+        for (let hop = 0; hop <= 8; hop++) {
+          const cur = curBefore ? `&before=${encodeURIComponent(curBefore)}` : "";
+          const url =
+            tabId === "memories"
+              ? `/v1/memories?workspace_id=${ws}&state=active&sort=newest&limit=${TAB_PAGE}&offset=${off}`
+              : tabId === "all"
+                ? `/v1/timeline?workspace_id=${ws}&limit=${TAB_PAGE}${cur}`
+                : `/v1/traces?workspace_id=${ws}&limit=${TAB_PAGE}${cur}${
+                    actAllTypes ? "" : "&types=turn,human_edit,breakdown,impasse"
+                  }`;
+          const v: any = await api.get(url);
+          if (gen !== loadGen.current) return; // 更新代请求已接管：丢弃陈旧响应
           const raw = Array.isArray(v?.items) ? v.items : [];
           // /v1/memories 的行形状（gist/created_at）映射到阅读列条目卡
           const got =
@@ -191,21 +210,29 @@ export function Home({
               : tabId === "activity"
                 ? raw.filter((i: any) => !isTaskNotification(i.title))
                 : raw;
-          if (tabId === "memories") {
-            const total = v?.total ?? 0;
-            setOffset(off);
-            setHasMore(off + got.length < total);
-          } else {
-            setCursor(v?.next_before ?? null);
-            setHasMore(!!v?.has_more);
+          const more =
+            tabId === "memories" ? off + got.length < (v?.total ?? 0) : !!v?.has_more;
+          if (tabId === "activity" && got.length === 0 && more && hop < 8) {
+            curBefore = v?.next_before ?? null;
+            if (!curBefore) break;
+            continue;
           }
+          if (tabId === "memories") setOffset(off);
+          else setCursor(v?.next_before ?? null);
+          setHasMore(more);
           setItems((prev) => (append ? [...prev, ...got] : got));
-        })
-        .catch((e: any) => {
-          setListErr(String(e.message ?? e));
-          if (!append) setItems([]);
-        })
-        .finally(() => setListBusy(false));
+          return;
+        }
+        // 连续 8 跳仍空：如实空态并停分页
+        setHasMore(false);
+        if (!append) setItems([]);
+      } catch (e: any) {
+        if (gen !== loadGen.current) return;
+        setListErr(String(e.message ?? e));
+        if (!append) setItems([]);
+      } finally {
+        if (gen === loadGen.current) setListBusy(false);
+      }
     },
     [actAllTypes],
   );

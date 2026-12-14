@@ -1852,7 +1852,6 @@ async fn memories_bulk_commit_ryow_projection() {
     // 检索基线：双在册
     let hits = |q: String| {
         let app = app.clone();
-        let ro = ro.clone();
         async move {
             let r = app
                 .oneshot(req("GET", &format!("/v1/search?q={q}&workspace_id=ws-bulkry"), Some(&ro), None, None))

@@ -2063,3 +2063,51 @@ identifier 共享、E: 安装正在使用——非安装载荷，保留）。今
 证据：`.verify-evidence/2026-12-14-boundary-fixes/`
 （stray_daemon_cleanup.py/.txt、warnings_inventory.txt、check_after_fix3.txt、
 warnings_suite.txt、desktop_fix_suite.txt）。
+
+---
+
+## 产品十问后续 · v2 三项收口（2026-12-15，用户拍板「先做三个纯工程项」）
+
+**范围**：五个 v2 候选中的三个纯工程项；关系归并与实体/对象级图谱边出设计
+方案另行审后实施（不在本波）。
+
+1. **回填限流**：`spawn_entity_extraction` 加进程级信号量
+   （`EXTRACT_MAX_CONCURRENCY=2`，backfill 与摄取钩子共用）——超额并发排队
+   （背压非拒绝），小规模行为不变。测试 `extraction_concurrency_capped`：
+   mock 网关每次 complete 持 250ms 并记并发峰值（每连接一线程——串行 accept
+   会让计数失真、峰值恒 1，验证中修正），6 文档并发摄取：**peak=2**（无限流
+   会是 6），6 文档最终全锚定 12 边。**测试事故记档**：首版测试 6 份内容近同
+   文档被摄取层内容哈希去重幂等合并成 1 单元（units=1，误读为限流异常），
+   改互异内容。
+2. **token 再生跟随**：desktop watcher 每周期重读 runtime.json，auth_token
+   变化即重种 webview localStorage（`reseed_script`，token 经 JSON 序列化防
+   breakout；初始化脚本与重种共用同一函数）+ 日志「token 已重种」。边界：
+   只覆盖 desktop 壳；用户自有浏览器标签不覆盖（如实记档）。测试
+   `token_reseed_decision_and_script_escaping`（判定 + 引号/反斜杠/换行转义）；
+   **活体 5/5**（隔离 home）：desktop attach A 种 T1 → 杀 A + 删 tokens.json +
+   起 B 再生 T2 → desktop 日志重种、双方存活、零残留。
+3. **match_entities 索引化**：迁移 014 `(workspace_id, updated_at)` 复合索引
+   （取行与签名探针共用）+ 工作区级匹配缓存：签名 = (COUNT(*),
+   MAX(updated_at), MIN(id), MAX(id))，不符即重建——六个写站点无需挂失效
+   钩子；匹配逻辑与旧路径逐字同（精确/包含三档 + 排序封顶），语义不变。
+   单库进程（daemon/MCP 各一库）无跨库污染面；多库同进程（测试）靠四分量
+   签名区分。测试 `match_cache_rebuilds_on_write_and_index_present`（RYOW
+   重建 + 索引在位）；既有 `match_entities_ranks_and_caps` 语义零回归。
+
+**验证**：全量套件 **447/0**（37 二进制，+3 新测试）；desktop 6/6；core
+entity_extract 18/0；活体：token 重种 5/5、侧车退场 9/9（前节）。release
+重建 + daemon 换装（pid 49220 / 端口 52498；迁移 014 启动自动应用，生产
+75 行实体表索引在位复核）；installer 重打（bundled 侧车哈希 `01e55b43` 与
+target/release 逐字一致）+ E: 静默安装（desktop `0771ef57` / sidecar
+`01e55b43`）+ desktop 重启（45996，attach 模式未拉侧车）。
+
+**installer 事故记档**：`setup.exe /S` 经 MSYS bash 直调时 `/S` 被 MSYS 转成
+路径型参数，安装器进 UI 模式挂起（可见窗口「CogMem 安装」、CPU 空转）；杀挂
+起进程改 `powershell Start-Process -ArgumentList "/S" -Wait` 后安装成功
+（exit 0、哈希核对一致）。坑记档：静默安装参数走 powershell/引号串，别经
+MSYS bash 直传 `/S`。
+
+**边界如实记档**：限流上限 2 为进程级常量（网关吞吐调整需改常量复验）；
+token 重种只覆盖 desktop 壳（浏览器标签为手动边界）；match 缓存签名为启发式
+探针（四分量，跨库碰撞概率可忽略，单库进程无此风险）；desktop bin 的
+`.rsrc merge failure` linker 注记既有（仅链接期出现，非新警告）。

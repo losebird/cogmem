@@ -63,7 +63,67 @@ pub fn ls(conn: &Connection, workspace_id: &str, path: &str) -> Result<Vec<VfsEn
             VfsEntry { name: "entities".into(), kind: "dir", size: 0, ..Default::default() },
             VfsEntry { name: "world".into(), kind: "dir", size: 0, ..Default::default() },
             VfsEntry { name: "skills".into(), kind: "dir", size: 0, ..Default::default() },
+            // D 批（2026-12-14 用户拍板）：透视面补齐 wiki 主题页与资料文档
+            // 两类资产——VFS 覆盖全部记忆资产，不再「看着不全面」。
+            VfsEntry { name: "wiki".into(), kind: "dir", size: 0, ..Default::default() },
+            VfsEntry { name: "materials".into(), kind: "dir", size: 0, ..Default::default() },
         ]),
+        // D 批：/wiki = 主题页（body_md 即 md，cat 直取）
+        "/wiki" | "/wiki/" => {
+            let mut stmt = conn.prepare(
+                "SELECT slug, title, source_count FROM wiki_topics
+                 WHERE workspace_id = ?1 ORDER BY kind, title",
+            )?;
+            let rows = stmt
+                .query_map(params![workspace_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .filter_map(|r| r.ok())
+                .map(|(slug, title, n)| VfsEntry {
+                    name: format!("{slug}.md"),
+                    kind: "file",
+                    size: 0,
+                    preview: Some(format!("{title} · {n} sources")),
+                })
+                .collect();
+            Ok(rows)
+        }
+        // D 批：/materials = 已摄取文档（与 /v1/ingest/documents 同口径：
+        // context 块按 filename 聚合、排除 removed；文件名原样作条目名）
+        "/materials" | "/materials/" => {
+            let mut stmt = conn.prepare(
+                "SELECT json_extract(metadata_json, '$.filename') AS f,
+                        COUNT(*) AS n, MAX(created_at) AS last
+                   FROM semantic_units
+                  WHERE workspace_id = ?1 AND unit_type = 'context'
+                    AND lifecycle_state != 'removed'
+                  GROUP BY f ORDER BY last DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![workspace_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .filter_map(|r| r.ok())
+                .map(|(f, n, last)| VfsEntry {
+                    name: f,
+                    kind: "file",
+                    size: 0,
+                    preview: Some(format!(
+                        "{n} chunks · {}",
+                        last.chars().take(10).collect::<String>()
+                    )),
+                })
+                .collect();
+            Ok(rows)
+        }
         "/working" | "/working/" => Ok(vec![VfsEntry {
             name: "today.md".into(),
             kind: "file",
@@ -276,6 +336,10 @@ fn cat_window(
         render_belief(conn, workspace_id, id)?
     } else if let Some(id) = path.strip_prefix("/skills/").map(|s| s.trim_end_matches(".md")) {
         render_skill(conn, workspace_id, id)?
+    } else if let Some(slug) = path.strip_prefix("/wiki/").map(|s| s.trim_end_matches(".md")) {
+        render_wiki_topic(conn, workspace_id, slug)?
+    } else if let Some(f) = path.strip_prefix("/materials/") {
+        render_material(conn, workspace_id, f)?
     } else {
         return Err(CogMemError::NotFound(path.to_string()));
     };
@@ -527,6 +591,57 @@ fn render_skill(conn: &Connection, workspace_id: &str, id: &str) -> Result<Strin
     })
 }
 
+/// D 批：/wiki/<slug>.md —— 主题页正文（body_md 即生成态 md，直取不重渲染）。
+fn render_wiki_topic(conn: &Connection, workspace_id: &str, slug: &str) -> Result<String> {
+    let body: String = conn
+        .query_row(
+            "SELECT body_md FROM wiki_topics WHERE workspace_id = ?1 AND slug = ?2",
+            rusqlite::params![workspace_id, slug],
+            |r| r.get(0),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows =>
+                CogMemError::NotFound(format!("/wiki/{slug}.md")),
+            other => other.into(),
+        })?;
+    Ok(body)
+}
+
+/// D 批：/materials/<filename> —— 文档分块 gist 清单（lifecycle 原样、
+/// 时间取日期段；与聚合列表同口径排除 removed）。
+fn render_material(conn: &Connection, workspace_id: &str, filename: &str) -> Result<String> {
+    let mut stmt = conn.prepare(
+        "SELECT lifecycle_state, created_at, substr(gist, 1, 300)
+           FROM semantic_units
+          WHERE workspace_id = ?1 AND unit_type = 'context'
+            AND json_extract(metadata_json, '$.filename') = ?2
+          ORDER BY created_at",
+    )?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map(params![workspace_id, filename], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    if rows.is_empty() {
+        return Err(CogMemError::NotFound(format!("/materials/{filename}")));
+    }
+    let mut out = format!("# {filename}\n\n{} chunk(s)\n\n", rows.len());
+    for (lc, at, gist) in rows {
+        out.push_str(&format!(
+            "- [{}] {}: {}\n",
+            lc,
+            at.chars().take(10).collect::<String>(),
+            gist
+        ));
+    }
+    Ok(out)
+}
+
 /// `fs_grep`：在虚拟文件内容中做大小写不敏感子串搜索（Phase 1 轻量实现）。
 pub fn grep(
     conn: &Connection,
@@ -592,6 +707,34 @@ pub fn grep(
             .collect();
         for id in ids {
             paths.push(format!("/beliefs/{id}.md"));
+        }
+    }
+    // D 批：wiki 主题页与资料文档纳入 grep 搜索面
+    if prefix.is_empty() || prefix.starts_with("/wiki") {
+        let mut stmt = conn.prepare(
+            "SELECT slug FROM wiki_topics WHERE workspace_id = ?1 ORDER BY kind, title",
+        )?;
+        let slugs: Vec<String> = stmt
+            .query_map(params![workspace_id], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for s in slugs {
+            paths.push(format!("/wiki/{s}.md"));
+        }
+    }
+    if prefix.is_empty() || prefix.starts_with("/materials") {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT json_extract(metadata_json, '$.filename') AS f
+               FROM semantic_units
+              WHERE workspace_id = ?1 AND unit_type = 'context'
+                AND lifecycle_state != 'removed'",
+        )?;
+        let files: Vec<String> = stmt
+            .query_map(params![workspace_id], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for f in files {
+            paths.push(format!("/materials/{f}"));
         }
     }
 
@@ -660,6 +803,67 @@ mod tests {
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
         let out = cat(&conn, "ws", "/working/today.md", Some(9999), Path::new(".")).unwrap();
         assert!(out.contains("truncated at 200 lines") || out.lines().count() <= 201);
+    }
+
+    /// D 批（2026-12-14）：透视面补齐 /wiki 与 /materials——根列表、
+    /// cat 渲染（body_md 直取 / 分块 gist 清单）、grep 搜索面、
+    /// 未命中 NotFound。
+    #[test]
+    fn vfs_wiki_and_materials_families() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_WIKI).unwrap();
+        conn.execute(
+            "INSERT INTO wiki_topics
+               (workspace_id, slug, kind, title, summary_md, body_md, source_count, generated_at)
+             VALUES ('ws', 'label:报销', 'label', '报销', '报销制度', '# 报销\n\n制度正文', 1, 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO semantic_units
+               (id, workspace_id, unit_type, gist, content_sha256, origin_uri,
+                lifecycle_state, metadata_json, created_at, updated_at, last_accessed_at)
+             VALUES ('u_m1', 'ws', 'context', '报销制度第一块', 'x', 't', 'active',
+                     '{\"filename\": \"baoxiao.md\"}', 't', 't', 't')",
+            [],
+        )
+        .unwrap();
+
+        // 根列表含新两族
+        let root = ls(&conn, "ws", "/").unwrap();
+        let names: Vec<&str> = root.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"wiki") && names.contains(&"materials"), "{names:?}");
+
+        // /wiki 列表 + cat 直取 body_md
+        let wl = ls(&conn, "ws", "/wiki").unwrap();
+        assert_eq!(wl.len(), 1);
+        assert_eq!(wl[0].name, "label:报销.md");
+        let body = cat(&conn, "ws", "/wiki/label:报销.md", None, Path::new(".")).unwrap();
+        assert!(body.contains("制度正文"));
+        // HTML 转义口径不变
+        assert!(!body.contains("<script>"));
+
+        // /materials 列表 + cat 分块清单
+        let ml = ls(&conn, "ws", "/materials").unwrap();
+        assert_eq!(ml.len(), 1);
+        assert_eq!(ml[0].name, "baoxiao.md");
+        assert!(ml[0].preview.as_deref().unwrap().contains("1 chunks"));
+        let mat = cat(&conn, "ws", "/materials/baoxiao.md", None, Path::new(".")).unwrap();
+        assert!(mat.contains("报销制度第一块") && mat.contains("[active]"));
+
+        // 未命中 NotFound
+        assert!(cat(&conn, "ws", "/wiki/nope.md", None, Path::new(".")).is_err());
+        assert!(cat(&conn, "ws", "/materials/nope.md", None, Path::new(".")).is_err());
+
+        // grep 搜索面覆盖新两族
+        let hits = grep(&conn, "ws", "制度", "", None, Path::new(".")).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert!(
+            paths.iter().any(|p| p.starts_with("/wiki/"))
+                && paths.iter().any(|p| p.starts_with("/materials/")),
+            "{paths:?}"
+        );
     }
 
     /// C5：VFS /entities/ 投影（SPEC §3.1.4 字面缺口清零）——列表 +

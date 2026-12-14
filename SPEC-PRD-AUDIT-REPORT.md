@@ -1784,3 +1784,34 @@ scope 403 / 401 / 检索排除 / 聚合列表剔除 / 幂等）。CDP 隔离实�
 （列表两文档 → 下钻 2 块 → 两步确认 → 回执计数 → report.md 离开列表、
 other.md 不受波及）。B 面终二进制复核 10/10。release 重建 + daemon 换装
 （pid 42548 / 端口 55087）+ 投影 v5 重投。
+
+---
+
+## 产品十问 · D 批 VFS 透视补齐（2026-12-14，用户拍板「补 /wiki + /materials」）
+
+**根因**：VFS 透视根原只有六族——working / traces / beliefs（=语义记忆）/
+entities / world / skills——缺 **wiki 主题页**（#9 涉及资产）与**已摄取文档**
+（#7 涉及资产）两类；透视面未覆盖全部记忆资产，是「看着不全面」的直接原因。
+
+**修复**（ls + cat 两面，grep 前缀同步扩展；UI 零改动——VfsPanel 是路径驱动
+通用树浏览器）：
+- 根增 `wiki`、`materials` 两目录；
+- `/wiki`：主题页为可 cat 的 md 文件（`body_md` 即生成态 md，直取不重渲染），
+  preview = 标题 · 来源数；
+- `/materials`：文档为文件（与 `/v1/ingest/documents` 同口径：context 块按
+  filename 聚合、排除 removed），cat 渲染分块 gist 清单（lifecycle 原样 +
+  日期段）；
+- grep 搜索面纳入新两族（路径枚举同步）；未命中 slug/filename → NotFound
+  口径不变。
+
+**验证**：+1 单测 `vfs_wiki_and_materials_families`（根列表 / wiki cat /
+materials cat / HTML 转义口径 / NotFound / grep 覆盖）；全量 **424 过 / 0 败**。
+生产活体 4/4：根八族在位；`/wiki` 42 主题、cat 渲染 body_md；`/materials`
+3 文档、cat 渲染 137 分块清单。release 重建 + daemon 换装（pid 6636 / 端口
+59236）——换装杀进程后**复核进程表**确认旧 pid 消失（B 批叠进程事故的
+对策纪律，首次按新纪律执行）。
+
+**十问收口**：A（#1/9/10/5）+ B（#3/6/2/8）+ C（#7）+ D（#4）全部修复并
+活体验证；十问之外附带收口：hook UTF-8 stdin 根因、历史乱码往返修复+备份、
+投影 v5 重投。遗留记档：routes.rs:693 既有 noop 警告、整页任务通知空页罕见
+边、双重 corrupt cell 只脱一层。

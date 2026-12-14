@@ -626,11 +626,28 @@ export default function GraphView(): ReactElement {
 
   // ── 边家族过滤（链/锚定/关系边显隐）：数据层过滤，sim/adj/draw/3D 同口径 ──
   const [hiddenFams, setHiddenFams] = useState<Record<string, boolean>>({});
+  // ── 密度控制（ISSUE 8）：节点类型显隐（图例可点）+ 连接数门槛 ──
+  // 与边家族过滤同在 view 数据层：sim/adj/draw/3D 全部同口径受益。
+  const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set());
+  const [minDegree, setMinDegree] = useState(0);
   const view = useMemo(() => {
     if (!ov) return null;
-    const edges = ov.edges.filter((e) => !hiddenFams[edgeGroup(e)]);
-    return { ...ov, edges };
-  }, [ov, hiddenFams]);
+    const nodes = ov.nodes.filter(
+      (n) => !hiddenTypes.has(n.unit_type) && n.degree >= minDegree,
+    );
+    const ids = new Set(nodes.map((n) => n.id));
+    const edges = ov.edges.filter(
+      (e) => !hiddenFams[edgeGroup(e)] && ids.has(e.source) && ids.has(e.target),
+    );
+    return { ...ov, nodes, edges };
+  }, [ov, hiddenFams, hiddenTypes, minDegree]);
+  const toggleType = (ty: string) =>
+    setHiddenTypes((h) => {
+      const n = new Set(h);
+      if (n.has(ty)) n.delete(ty);
+      else n.add(ty);
+      return n;
+    });
   const famCounts = useMemo(() => {
     const c = { chain: 0, anchor: 0, rel: 0 };
     for (const e of ov?.edges ?? []) c[edgeGroup(e)]++;
@@ -1187,6 +1204,22 @@ export default function GraphView(): ReactElement {
                 {label} {famCounts[g]}
               </button>
             ))}
+            <label
+              className="ml-2 flex items-center gap-1 text-xs text-[var(--muted)]"
+              title={t("graph.density.hint")}
+            >
+              {t("graph.density")}
+              <select
+                value={minDegree}
+                onChange={(e) => setMinDegree(Number(e.target.value))}
+                className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-1.5 py-1 text-xs text-[var(--fg)]"
+              >
+                <option value={0}>{t("graph.density.all")}</option>
+                <option value={1}>≥ 1</option>
+                <option value={2}>≥ 2</option>
+                <option value={3}>≥ 3</option>
+              </select>
+            </label>
           </div>
         )}
         {view && tab === "3d" && (
@@ -1263,13 +1296,22 @@ export default function GraphView(): ReactElement {
                 <p className="mb-1.5 font-medium text-[var(--fg)]">{t("graph.legend.title")}</p>
                 <div className="grid grid-cols-2 gap-x-3 gap-y-1">
                   {typesPresent.map((ty) => (
-                    <span key={ty} className="flex items-center gap-1.5 text-[var(--muted)]">
+                    <button
+                      key={ty}
+                      type="button"
+                      onClick={() => toggleType(ty)}
+                      title={t("graph.legend.click")}
+                      className={
+                        "flex items-center gap-1.5 text-left text-[var(--muted)] transition-opacity " +
+                        (hiddenTypes.has(ty) ? "opacity-35" : "hover:opacity-75")
+                      }
+                    >
                       <span
                         className="inline-block h-2.5 w-2.5 rounded-full"
                         style={{ background: TYPE_COLORS[ty] ?? TYPE_FALLBACK }}
                       />
                       {ty}
-                    </span>
+                    </button>
                   ))}
                 </div>
                 <p className="mt-1.5 border-t border-[var(--border)] pt-1.5 text-[var(--muted)]">

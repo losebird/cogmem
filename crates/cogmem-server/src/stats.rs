@@ -6,7 +6,7 @@
 use chrono::{Duration, Utc};
 use cogmem_core::error::Result;
 use cogmem_core::textshape::is_machine_shaped;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
 use serde_json::{json, Value};
 
 /// 日历窗口天数：13 周 × 7 行。
@@ -267,29 +267,79 @@ pub async fn timeline_handler(
 /// `GET /v1/traces` — 我的活动：事件流水明细（read_only；排除 tombstone；
 /// 首页「我的活动」tab）。title 为结果摘要（输入兜底）500 字符截断；
 /// 机器形态内容不过滤——明细面就是要看原文，呈现层负责折叠。
+///
+/// `types`：逗号分隔 event_type 白名单（如 `turn,human_edit,breakdown,impasse`）；
+/// 缺省/空 = 不过滤（全量明细，遗留行为）。首页「我的活动」默认只传
+/// 人本事件——生产实测 tool_result 占 trace 96%（2997/3110），工具流水
+/// 经前端开关按需展开。白名单与游标分页正交（过滤在 LIMIT 之前生效）。
+#[derive(Deserialize)]
+pub struct TracesQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    /// 每页条数上限（clamp 1..100 默认 30）
+    #[serde(default)]
+    limit: Option<i64>,
+    /// created_at 游标（排他）：只返回比它更早的条目；缺省 = 最近页
+    #[serde(default)]
+    before: Option<String>,
+    /// event_type 白名单（CSV）；缺省 = 全量
+    #[serde(default)]
+    types: Option<String>,
+}
+
 pub async fn traces_handler(
     State(state): State<AppState>,
-    Query(q): Query<PageQuery>,
+    Query(q): Query<TracesQuery>,
 ) -> Response {
     let limit = q.limit.unwrap_or(30).clamp(1, 100);
     let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
     let before = q.before.filter(|s| !s.trim().is_empty());
+    let types: Vec<String> = q.types
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let engine = state.engine.clone();
     let fut = tokio::task::spawn_blocking(move || -> Result<Value> {
         let conn = engine.read_conn()?;
-        let mut stmt = conn.prepare(
+        // 动态占位符组装：types 非空才追加 IN (…) 白名单子句；参数按 SQL
+        // 顺序绑定（ws → types… → before → limit+1）。绑定值走 Value 枚举，
+        // LIMIT 保持整数类型。
+        let mut sql = String::from(
             "SELECT id, event_type, caller_id, actor, tool_chain_sig,
                     substr(COALESCE(NULLIF(actual_outcome, ''), NULLIF(expected_outcome, ''),
-                                    substr(input_json, 1, 120)), 1, 500),
+                                    substr(input_json, 1, 500)), 1, 500),
                     created_at, surprise_score, novelty_flag, redacted
                FROM event_traces
-              WHERE workspace_id = ?1 AND event_type != 'tombstone'
-                AND (?2 IS NULL OR created_at < ?2)
-              ORDER BY created_at DESC LIMIT ?3",
-        )?;
+              WHERE workspace_id = ? AND event_type != 'tombstone'",
+        );
+        // 注：input 兜底窗口 120→500（与文档化截断口径一致）——turn 事件的
+        // title 走 input_json 兜底，120 字符把长 prompt 的 JSON 截半成非法
+        // JSON，呈现层无法可读化（生产实测 71/104 条 turn 受影响）。
+        let mut vals: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(ws)];
+        if !types.is_empty() {
+            sql.push_str(" AND event_type IN (");
+            for (i, ty) in types.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+                vals.push(rusqlite::types::Value::Text(ty.clone()));
+            }
+            sql.push(')');
+        }
+        if let Some(b) = before.as_deref() {
+            sql.push_str(" AND created_at < ?");
+            vals.push(rusqlite::types::Value::Text(b.to_string()));
+        }
+        sql.push_str(" ORDER BY created_at DESC LIMIT ?");
+        vals.push(rusqlite::types::Value::Integer(limit + 1));
+        let mut stmt = conn.prepare(&sql)?;
         // 多取 1 条判定 has_more（经典 +1 法），再截断到 limit
         let mut items: Vec<Value> = stmt
-            .query_map(params![ws, before, limit + 1], |r| {
+            .query_map(params_from_iter(vals), |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "event_type": r.get::<_, String>(1)?,

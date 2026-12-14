@@ -271,8 +271,11 @@ export default function DistillQueue(): ReactElement {
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
                   <span>{t("distill.col.candidates")}: {it.candidate_count}</span>
-                  {it.attempts > 0 && (
-                    <span>{t("distill.attempts", { n: it.attempts })}</span>
+                  {/* attempts 是队列任务的消费次数（处理前先落账、跨重试
+                      保留）；单次成功 = 1 次消费、零重试——只在真有重试时
+                      显示「重试 N 次」（N = attempts − 1），消除「尝试 1 次」噪音 */}
+                  {it.attempts > 1 && (
+                    <span>{t("distill.retries", { n: it.attempts - 1 })}</span>
                   )}
                   {it.state === "failed" && it.last_error && (
                     <span className="text-[var(--danger-fg)]">{it.last_error}</span>

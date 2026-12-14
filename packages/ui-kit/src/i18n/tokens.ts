@@ -61,6 +61,42 @@ export function epistemicsAdoptionLabel(t: T, a: string): string {
   return a;
 }
 
+/** 时间戳展示（ISSUE 3）：本地时区 `MM-DD HH:MM:SS`——时间线精确到分秒；
+   完整原值（ISO/UTC）走 title 悬停，不挤阅读列。非法/缺失回退空串。 */
+export function fmtTs(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/** 事件标题可读化（ISSUE 2 呈现层）：hook 送来的 title 多为 JSON 载荷——
+   `{"prompt": …}`（turn）取 prompt 原文；其余形状原样返回（机器形态仍由
+   ItemCard 折叠进「原始内容」披露，明细面不丢原文）。
+   截断兜底：title 有服务端截断窗口，长 prompt 的 JSON 会被拦腰截半成非法
+   JSON——正则捞 prompt 前缀并还原基本转义，尾部以 … 如实标记截断。 */
+export function readableEventTitle(raw: string): string {
+  const t = raw.trim();
+  if (!t.startsWith("{")) return raw;
+  try {
+    const o = JSON.parse(t);
+    if (o && typeof o.prompt === "string" && o.prompt.trim()) return o.prompt.trim();
+    return raw;
+  } catch {
+    /* 非法 JSON（多为截断）：走捞取兜底 */
+  }
+  const m = /"prompt"\s*:\s*"([\s\S]*)$/.exec(t);
+  if (!m) return raw;
+  const s = m[1].replace(/\\(u[0-9a-fA-F]{4}|.)/g, (_mm, g: string) => {
+    if (g[0] === "u") return String.fromCharCode(parseInt(g.slice(1), 16));
+    if (g === "n" || g === "r") return "\n";
+    if (g === "t") return "\t";
+    return g; // " \ / 等：还原本字符
+  });
+  return s.trim() ? s.trim() + "…" : raw;
+}
+
 /** 归因悬停提示：speaker · adoption · basis 键值（仅溯源在示的信息，诚实呈现）。 */
 export function epistemicsTooltip(t: T, ep: Epistemics | null | undefined): string {
   if (!ep?.speaker) return "";

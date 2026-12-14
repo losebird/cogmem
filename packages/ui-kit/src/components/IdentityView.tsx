@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactElement } from "react";
 import { useI18n } from "../i18n";
-import { unitTypeLabel } from "../i18n/tokens";
+import { fmtTs, unitTypeLabel } from "../i18n/tokens";
 import { api, getWs } from "../api";
 import { EmptyState } from "../shell/EmptyState";
 import { PageHeader } from "../shell/ui";
@@ -70,8 +70,11 @@ export default function IdentityView(): ReactElement {
                       {unitTypeLabel(t, m.unit_type)}
                     </span>
                     <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">{m.gist}</span>
-                    <span className="shrink-0 font-mono text-[11px] text-[var(--muted)]">
-                      {(m.created_at ?? "").slice(0, 10)}
+                    <span
+                      className="shrink-0 font-mono text-[11px] text-[var(--muted)]"
+                      title={m.created_at ?? ""}
+                    >
+                      {fmtTs(m.created_at)}
                     </span>
                   </li>
                 ))}

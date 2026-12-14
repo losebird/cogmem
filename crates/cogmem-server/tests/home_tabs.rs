@@ -416,3 +416,64 @@ async fn traces_list_pagination_and_scope() {
     assert!(p2.iter().all(|i| !ids1.contains(i["id"].as_str().unwrap())));
     std::fs::remove_dir_all(&env.dir).ok();
 }
+
+/// types 白名单过滤（ISSUE 2 服务端面）：首页「我的活动」默认只传人本
+/// 事件类型，工具流水经开关按需展开。断言：白名单生效且降序、tombstone
+/// 恒排除、游标分页与过滤正交、缺省 types = 全量（遗留行为不变）。
+#[tokio::test]
+async fn traces_types_filter_whitelist() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let app = router(env.state.clone());
+    {
+        let conn = env.state.engine.read_conn().unwrap();
+        seed_trace(&conn, "tr_tf_turn", "default", "turn", "", "{\"prompt\":\"hi\"}", "2026-12-10T09:04:00.000Z");
+        seed_trace(&conn, "tr_tf_tr", "default", "tool_result", "", "{\"stdout\":\"ok\"}", "2026-12-10T09:03:00.000Z");
+        seed_trace(&conn, "tr_tf_he", "default", "human_edit", "", "edited", "2026-12-10T09:02:00.000Z");
+        seed_trace(&conn, "tr_tf_tc", "default", "tool_call", "", "{\"tool\":\"t\"}", "2026-12-10T09:01:00.000Z");
+        seed_trace(&conn, "tr_tf_tomb", "default", "tombstone", "", "{}", "2026-12-10T09:05:00.000Z");
+    }
+
+    // 白名单：turn+human_edit → 只剩两条、时间降序；tombstone 恒排除
+    let v = body_json(
+        app.clone()
+            .oneshot(req(
+                "GET",
+                "/v1/traces?types=turn,human_edit",
+                Some(admin.as_str()),
+                None,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["tr_tf_turn", "tr_tf_he"], "whitelist must filter and keep DESC order: {items:?}");
+
+    // 游标分页 × 过滤正交：游标早于白名单内最旧条目 → 空页
+    let v2 = body_json(
+        app.clone()
+            .oneshot(req(
+                "GET",
+                "/v1/traces?types=turn,human_edit&before=2026-12-10T09:02:00.000Z",
+                Some(admin.as_str()),
+                None,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(v2["items"].as_array().unwrap().is_empty());
+    assert_eq!(v2["has_more"], false);
+
+    // 缺省 types：全部 4 条非 tombstone（遗留行为不变）
+    let v3 = body_json(
+        app.oneshot(req("GET", "/v1/traces", Some(admin.as_str()), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v3["items"].as_array().unwrap().len(), 4);
+    std::fs::remove_dir_all(&env.dir).ok();
+}

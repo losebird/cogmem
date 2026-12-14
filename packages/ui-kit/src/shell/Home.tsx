@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactElement } from "react";
 import { api, getWs } from "../api";
 import { useI18n } from "../i18n";
-import { eventTypeLabel, unitTypeLabel } from "../i18n/tokens";
+import { eventTypeLabel, fmtTs, readableEventTitle, unitTypeLabel } from "../i18n/tokens";
 import type { ViewId } from "./nav";
 import { Icon } from "./icons";
 import { Btn, Card, NotificationStrip, Spinner, StatTile, TabRow } from "./ui";
@@ -39,6 +39,13 @@ function previewOf(s: string, max = 72): string {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
+/** 任务通知是宿主系统管道（Claude Code 后台任务通知经 UserPromptSubmit
+   注入为 prompt），不是人的活动——「我的活动」治理视图不呈现；数据层
+   原样保留（API/trace 明细面仍可查）。 */
+function isTaskNotification(title: unknown): boolean {
+  return String(title ?? "").includes("<task-notification>");
+}
+
 /** 三 tab 分页尺寸。 */
 const TAB_PAGE = 20;
 
@@ -47,7 +54,10 @@ const TAB_PAGE = 20;
 function ItemCard({ f, onOpen }: { f: any; onOpen?: () => void }) {
   const { t } = useI18n();
   const title: string = String(f.title ?? "");
-  const machine = isMachineShaped(title);
+  // ISSUE 2 呈现层：JSON 载荷取可读标题（turn 的 prompt 原文）；机器形态
+  // 判定作用于可读化后的文本，折叠披露里仍是原文（明细面不丢数据）。
+  const shown = readableEventTitle(title);
+  const machine = isMachineShaped(shown);
   const badge =
     f.kind === "memory"
       ? unitTypeLabel(t, String(f.unit_type ?? "fact"))
@@ -76,8 +86,11 @@ function ItemCard({ f, onOpen }: { f: any; onOpen?: () => void }) {
             {String(f.caller_id)}
           </span>
         )}
-        <span className="ml-auto shrink-0 text-xs text-[var(--muted)]">
-          {String(f.at ?? "").slice(0, 10)}
+        <span
+          className="ml-auto shrink-0 text-xs text-[var(--muted)]"
+          title={String(f.at ?? "")}
+        >
+          {fmtTs(String(f.at ?? ""))}
         </span>
       </div>
       {machine ? (
@@ -96,7 +109,7 @@ function ItemCard({ f, onOpen }: { f: any; onOpen?: () => void }) {
         </details>
       ) : (
         <p className="mt-1 line-clamp-4 [overflow-wrap:anywhere] text-[var(--fg)]/90">
-          {title}
+          {shown}
         </p>
       )}
     </div>
@@ -121,6 +134,11 @@ export function Home({
   const [days, setDays] = useState<ActivityDay[] | null>(null);
   const [digest, setDigest] = useState<any>(null);
   const [tab, setTab] = useState("all");
+  // 「我的活动」治理（ISSUE 2）：生产 trace 实测 96% 是工具流水
+  // （tool_result 2997 / turn 104）——默认只看人本事件（turn/human_edit/
+  // breakdown/impasse），tool_call/tool_result 原始流水经「含工具流水」
+  // 开关按需展开（服务端 types 过滤，游标分页不受过滤影响）。
+  const [actAllTypes, setActAllTypes] = useState(false);
   // P9 追加：首页追加（labs 隔离；后端开关未开时 feed/briefing 为 null）
   const [extras, setExtras] = useState<any>(null);
   // omni 捕获条（原型时间轴超级输入区）：记一笔/问知识库/导入文档三模式
@@ -152,7 +170,9 @@ export function Home({
           ? `/v1/memories?workspace_id=${ws}&state=active&sort=newest&limit=${TAB_PAGE}&offset=${off}`
           : tabId === "all"
             ? `/v1/timeline?workspace_id=${ws}&limit=${TAB_PAGE}${cur}`
-            : `/v1/traces?workspace_id=${ws}&limit=${TAB_PAGE}${cur}`;
+            : `/v1/traces?workspace_id=${ws}&limit=${TAB_PAGE}${cur}${
+                actAllTypes ? "" : "&types=turn,human_edit,breakdown,impasse"
+              }`;
       api
         .get(url)
         .then((v: any) => {
@@ -168,7 +188,9 @@ export function Home({
                   at: i.created_at,
                   trust_tier: i.trust_tier,
                 }))
-              : raw;
+              : tabId === "activity"
+                ? raw.filter((i: any) => !isTaskNotification(i.title))
+                : raw;
           if (tabId === "memories") {
             const total = v?.total ?? 0;
             setOffset(off);
@@ -185,7 +207,7 @@ export function Home({
         })
         .finally(() => setListBusy(false));
     },
-    [],
+    [actAllTypes],
   );
 
   useEffect(() => {
@@ -533,6 +555,20 @@ export function Home({
               { id: "activity", label: t("home.tabs.activity") },
             ]}
           />
+          {tab === "activity" && (
+            <button
+              onClick={() => setActAllTypes((v) => !v)}
+              title={t("home.act.tools.hint")}
+              className={
+                "rounded-full border px-2.5 py-1 text-xs transition-opacity " +
+                (actAllTypes
+                  ? "border-[var(--accent)] text-[var(--accent)]"
+                  : "border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)]")
+              }
+            >
+              {t("home.act.tools")}
+            </button>
+          )}
           <button
             onClick={onOpenSearch}
             title={t("home.search.title")}

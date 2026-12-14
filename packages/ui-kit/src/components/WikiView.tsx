@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
 import { api, getBase, getToken, getWs } from "../api";
-import { unitTypeLabel } from "../i18n/tokens";
+import { fmtTs, unitTypeLabel } from "../i18n/tokens";
 import { useI18n, type MsgKey } from "../i18n";
 import { EmptyState } from "../shell/EmptyState";
 import { Btn, Card, PageHeader, TabRow } from "../shell/ui";
@@ -469,8 +469,11 @@ export default function WikiView(): ReactElement {
                             <span className="rounded border border-[var(--border)] bg-[var(--hover)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
                               {unitTypeLabel(t, m.unit_type)}
                             </span>
-                            <span className="text-xs text-[var(--muted)]">
-                              {m.created_at.slice(0, 10)}
+                            <span
+                              className="text-xs text-[var(--muted)]"
+                              title={m.created_at}
+                            >
+                              {fmtTs(m.created_at)}
                             </span>
                             {m.labels.map((l) => (
                               <span

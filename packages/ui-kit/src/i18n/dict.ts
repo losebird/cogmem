@@ -75,6 +75,8 @@ export const zh = {
   "home.tabs.all": "全部时间线",
   "home.tabs.memories": "记忆与洞察",
   "home.tabs.activity": "我的活动",
+  "home.act.tools": "含工具流水",
+  "home.act.tools.hint": "默认只显示会话、人工编辑与受阻/僵局信号；打开后追加 tool_call/tool_result 原始流水",
   "home.timeline.empty.all": "暂无时间线条目；记忆与活动写入后会出现在这里。",
   "home.timeline.empty.memories": "暂无记忆；用上方「记一笔」快记，或导入文档。",
   "home.timeline.empty.activity": "暂无活动明细；宿主接入并开始工作后会出现在这里。",
@@ -260,7 +262,7 @@ export const zh = {
   "distill.state.queued": "排队中",
   "distill.state.done": "已完成",
   "distill.state.failed": "失败",
-  "distill.attempts": "尝试 {n} 次",
+  "distill.retries": "重试 {n} 次",
   "distill.col.candidates": "候选",
   "distill.candidates.title": "分诊审阅",
   "distill.candidates.hint": "每条候选三选一：采纳 / 合入演化 / 丢弃",
@@ -303,6 +305,9 @@ export const zh = {
   "graph.filter.anchor": "锚定边",
   "graph.filter.rel": "关系边",
   "graph.filter.hint": "点击显隐该类边",
+  "graph.density": "密度",
+  "graph.density.all": "全部",
+  "graph.density.hint": "只显示连接数不低于该值的节点，淡化边缘噪音；类型显隐见右上图例",
   "graph.truncated": "仅显示前 {n} 个节点",
   "graph.community.n": "社区 {n}",
   "graph.community.unclustered": "未聚类",
@@ -665,6 +670,7 @@ export const zh = {
   /* ── P5 图谱重设计追加区（并发合并：新键只加在本块内） ── */
   "graph.legend.title": "图例",
   "graph.legend.size": "节点大小 = 重要度 · 连接数",
+  "graph.legend.click": "点击类型可显隐节点",
   "graph.zoom.in": "放大",
   "graph.zoom.out": "缩小",
   "graph.zoom.fit": "适配视图",
@@ -902,6 +908,9 @@ export const en: Record<MsgKey, string> = {
   "home.tabs.all": "All activity",
   "home.tabs.memories": "Memories & insights",
   "home.tabs.activity": "My activity",
+  "home.act.tools": "incl. tool stream",
+  "home.act.tools.hint":
+    "Shows conversation turns, human edits and impasse signals by default; enable to append raw tool_call/tool_result stream",
   "home.timeline.empty.all":
     "Nothing on the timeline yet. Memories and activity appear here once written.",
   "home.timeline.empty.memories":
@@ -1099,7 +1108,7 @@ export const en: Record<MsgKey, string> = {
   "distill.state.queued": "Queued",
   "distill.state.done": "Done",
   "distill.state.failed": "Failed",
-  "distill.attempts": "{n} attempt(s)",
+  "distill.retries": "{n} retry(ies)",
   "distill.col.candidates": "Candidates",
   "distill.candidates.title": "Triage review",
   "distill.candidates.hint":
@@ -1143,6 +1152,10 @@ export const en: Record<MsgKey, string> = {
   "graph.filter.anchor": "anchor edges",
   "graph.filter.rel": "relation edges",
   "graph.filter.hint": "Toggle visibility of this edge family",
+  "graph.density": "density",
+  "graph.density.all": "all",
+  "graph.density.hint":
+    "Show only nodes with at least this many connections to cut edge noise; click legend types to show/hide",
   "graph.truncated": "Showing the first {n} nodes only",
   "graph.community.n": "Community {n}",
   "graph.community.unclustered": "Unclustered",
@@ -1506,6 +1519,7 @@ export const en: Record<MsgKey, string> = {
   /* ── P5 graph redesign append block (concurrent-merge safe) ── */
   "graph.legend.title": "Legend",
   "graph.legend.size": "Node size = importance · connections",
+  "graph.legend.click": "Click a type to show/hide its nodes",
   "graph.zoom.in": "Zoom in",
   "graph.zoom.out": "Zoom out",
   "graph.zoom.fit": "Fit view",

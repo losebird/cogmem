@@ -21,7 +21,11 @@ TIMEOUT = 3
 
 def main() -> int:
     try:
-        payload = json.load(sys.stdin)
+        # hook JSON 由宿主以 UTF-8 经 stdin 传入；Windows 上 sys.stdin 默认
+        # 按 locale 编码（cp936/GBK）解码，中文 prompt 会整串乱码（生产
+        # trace 实证）。读原始字节流并显式 UTF-8 解码——与 print/open 默认
+        # 编码同族的坑，stdin 方向。
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     except Exception:
         return 0
     event = payload.get("hook_event_name", "")

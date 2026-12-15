@@ -2252,15 +2252,18 @@ G4/G5/G6 已收口仍列作历史条目）。本节为唯一权威
 - 触发后动作：按 SPEC §3.2.1 接 rig-core 草稿生成；确定性启发式保留为
   fallback/fail-soft 口径。
 
-**T4. daemon 换装带 origin_uri 透传（2026-12-15 用户拍板 defer）**
-- 现状：生产 daemon（51988）是 `origin_uri` 扩展之前的构建。`cogmem-cli search/propose`
-  对其功能正常（`/v1/search` 与 `/v1/memories/propose` 路由都在），但 CLI propose 会被
-  归因缺省 `note://desktop` 而非 `cli://agent`（生产 daemon 无 origin_uri 透传）。
+**T4. daemon 换装带 origin_uri 透传 + 召回 instrumentation（2026-12-15 用户拍板 defer）**
+- 现状：生产 daemon（51988）是两件事之前的构建：① `origin_uri` 透传——CLI propose 会被归因
+  缺省 `note://desktop` 而非 `cli://agent`（`/v1/search` 与 `/v1/memories/propose` 路由都在、
+  功能正常）；② 召回 instrumentation（`last_accessed_at` 随检索 bump，commit `94c1ee7`——
+  此前该列仅 INSERT 赋值、检索不更新，「真被召回」不可测）。**两件事都待换装才生效**。
 - 触发条件：下次 daemon/MCP 自然重启（用户拍板 piggyback，不单折腾换装）。
-- 触发后动作：release 重建 cogmem.exe（带 origin_uri 扩展；mv-aside 绕会话 MCP 的 exe 锁，
-  见记忆 `cogmem-llm-embeddings-topology`）→ 换装 → CLI propose 归因变回 `cli://agent`。
-- 关联：CLI+skill Tier 1 已上线（commit `ba80f14`；cogmem-cli 部署
-  `E:\Program Files\CogMem\bin\` + 用户 PATH）；记忆 `cogmem-cli-deployment`。
+- 触发后动作：release 重建 cogmem.exe（带 ①origin_uri + ②召回 instrumentation；mv-aside 绕
+  会话 MCP 的 exe 锁，见记忆 `cogmem-llm-embeddings-topology`）→ 换装 → CLI propose 归因变回
+  `cli://agent` + `last_accessed_at` 开始随检索更新（消费效用可测）。
+- 关联：CLI+skill Tier 1（commit `ba80f14`；cogmem-cli 部署 `E:\Program Files\CogMem\bin\` +
+  用户 PATH）；召回 instrumentation commit `94c1ee7`；记忆 `cogmem-cli-deployment`；
+  效用验证波记档（本报告末尾）。
 
 **T5. exact-gist 残余排序 nuance（trace 挤占 top10 假设）**（2026-12-15 效用波立账）
 - 现状：exact-gist 查询仍有 ~20%（非 muted 口径）目标不进 top10。建议3 诊断已证伪前缀碰撞/

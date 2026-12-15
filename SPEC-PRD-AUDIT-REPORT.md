@@ -2251,6 +2251,16 @@ otlp）0 警告。
 - 触发后动作：按 SPEC §3.2.1 接 rig-core 草稿生成；确定性启发式保留为
   fallback/fail-soft 口径。
 
+**T4. daemon 换装带 origin_uri 透传（2026-12-15 用户拍板 defer）**
+- 现状：生产 daemon（51988）是 `origin_uri` 扩展之前的构建。`cogmem-cli search/propose`
+  对其功能正常（`/v1/search` 与 `/v1/memories/propose` 路由都在），但 CLI propose 会被
+  归因缺省 `note://desktop` 而非 `cli://agent`（生产 daemon 无 origin_uri 透传）。
+- 触发条件：下次 daemon/MCP 自然重启（用户拍板 piggyback，不单折腾换装）。
+- 触发后动作：release 重建 cogmem.exe（带 origin_uri 扩展；mv-aside 绕会话 MCP 的 exe 锁，
+  见记忆 `cogmem-llm-embeddings-topology`）→ 换装 → CLI propose 归因变回 `cli://agent`。
+- 关联：CLI+skill Tier 1 已上线（commit `ba80f14`；cogmem-cli 部署
+  `E:\Program Files\CogMem\bin\` + 用户 PATH）；记忆 `cogmem-cli-deployment`。
+
 ### 三、既有接受项（已记档的取舍/不可逆边界/有意不实现/瞬态状态，无待办动作）
 
 **A1. family-B 乱码残存（76 trace 格 + 3 语义记忆）**
@@ -2372,6 +2382,18 @@ otlp）0 警告。
   WAL 崩溃安全（下次 open 自动恢复），硬 kill 只跳过 checkpoint 优化、不丢数据。
 
 ---
+
+**G7. 控制台动作流验证边界（2026-12-15 审计）**
+- 已证：视图级 17/17 渲染+加载（零 JS 异常/零失败 API，生产只读 CDP）；动作级核心写路径
+  11 条工作（入档/忘记/提问/静音/语言/面板/图谱 tab/扫描导入/蒸馏处理/工作区保存/试跑触发），
+  效果经 REST/DOM 验证（隔离实例）。结论控制台健康。
+- 残留边界（控件在位、触发受隔离条件限制，**非产品缺陷**）：中断裁决（precheck 不产生
+  pending，需 cognition breakdown 播种，未做成）；技能重建索引的确切页签位置；会话入队蒸馏
+  按钮精确匹配（队列+process 路径已由 G4/动作审计② 证明）；wiki 刷新主题/技能重建在隔离
+  稀疏数据下的生成确证。
+- 处置：如实记档，留待生产规模或富种子确证；方法+踩坑+脚本已沉淀
+  `.claude/skills/verify-cogmem/`（`features/console-audit.md` + `scripts/audit-console-*.mjs`，
+  commit `b354371`）。
 
 ## G6①③④ 收口（2026-12-15，用户拍板「1、3、4 都收掉」）
 
@@ -2500,3 +2522,28 @@ desktop request）；workspace check（default + otlp）**0 警告**；desktop b
 
 **验证**：全量套件 **454/0**（37 二进制，+1）；workspace check（default）**0 警告**。
 证据 `.verify-evidence/2026-12-14-boundary-fixes/g4_distill_perf.txt`。
+---
+
+## CLI+skill Tier 1 + 控制台全量审计（2026-12-15）
+
+两件新工作收口记档（已完成项 + 其衍生的新挂账/边界；挂账已入台账 **T4**/**G7**）。
+
+**CLI+skill Tier 1**（commit `ba80f14`，已推 origin/main）：`cogmem-cli search/propose`
+（经 daemon REST `/v1/search`、`/v1/memories/propose`）+ 中文 `--query-file`/`--gist-file`/
+`--*-stdin` UTF-8 输入绕开 Windows argv GBK 坑；复用既有 `propose_note` 路由、只加可选
+`origin_uri`（桌面缺省 `note://desktop` 后向兼容，routes.rs 零净改动）。技能
+`.claude/skills/cogmem-cli/`（MCP 主、CLI 备）。全量 **459/0**、0 警告；隔离活体英/中文
+round-trip + RYOW + 负向探针 PASS。部署：`cogmem-cli.exe` → `E:\Program Files\CogMem\bin\`
++ 追加用户 PATH（REG_EXPAND_SZ 保形 + WM_SETTINGCHANGE 广播）；对生产只读验证
+（status 连 51988 + 无意义查询 0-hit search）。衍生挂账 → 台账 **T4**（daemon origin_uri
+换装，defer 下次重启）。
+
+**控制台全量审计**（方法沉淀 commit `b354371`）：视图级 **17/17**（生产只读 CDP：逐视图
+渲染+加载，零 JS 异常/零失败 API）+ 动作级 **11 条**写/交互流（隔离实例：入档/忘记/提问/
+静音/语言/面板/图谱 tab/扫描导入/蒸馏处理/工作区保存/试跑触发，效果经 REST/DOM 验证）。
+结论**控制台健康**。方法+踩坑+脚本沉淀 `.claude/skills/verify-cogmem/`
+（`features/console-audit.md` + `scripts/audit-console-*.mjs`）。衍生验证边界 → 台账 **G7**。
+
+**验证与清理**：全量套件 459/0（37 二进制）；workspace check 0 警告。生产 daemon 51988
+全程未波及；隔离实例与含 token 的临时 Chrome profile 全清；证据
+`.verify-evidence/2026-12-15-console-audit/` + `-action-audit/`（gitignored）。

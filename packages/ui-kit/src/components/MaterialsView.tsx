@@ -66,6 +66,9 @@ export default function MaterialsView(): ReactElement {
   const [units, setUnits] = useState<UnitRow[] | null>(null);
   const [confirmForget, setConfirmForget] = useState<string | null>(null);
   const [forgetBusy, setForgetBusy] = useState(false);
+  // 查看原文（2026-12-15 功能补全）：由记忆块还原（/v1/ingest/documents/raw）
+  const [viewOrig, setViewOrig] = useState<string | null>(null);
+  const [original, setOriginal] = useState<string | null>(null);
 
   const toggleDrill = (filename: string) => {
     if (expanded === filename) {
@@ -81,6 +84,22 @@ export default function MaterialsView(): ReactElement {
       )
       .then((v: { units?: UnitRow[] }) => setUnits(v.units ?? []))
       .catch(() => setUnits([]));
+  };
+
+  const toggleOrig = (filename: string) => {
+    if (viewOrig === filename) {
+      setViewOrig(null);
+      setOriginal(null);
+      return;
+    }
+    setViewOrig(filename);
+    setOriginal(null);
+    api
+      .get(
+        `/v1/ingest/documents/raw?workspace_id=${encodeURIComponent(getWs())}&filename=${encodeURIComponent(filename)}`,
+      )
+      .then((v: { content?: string }) => setOriginal(v.content ?? ""))
+      .catch(() => setOriginal(""));
   };
 
   const doForget = (filename: string) => {
@@ -302,6 +321,15 @@ export default function MaterialsView(): ReactElement {
                         ? t("materials.drill.close")
                         : t("materials.drill")}
                     </button>
+                    <button
+                      className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                      title={t("materials.orig.note")}
+                      onClick={() => toggleOrig(d.filename)}
+                    >
+                      {viewOrig === d.filename
+                        ? t("materials.orig.close")
+                        : t("materials.orig")}
+                    </button>
                     {confirmForget === d.filename ? (
                       <>
                         <button
@@ -366,6 +394,26 @@ export default function MaterialsView(): ReactElement {
                           </li>
                         ))}
                       </ul>
+                    )}
+                  </td>
+                </tr>
+              )}
+              {viewOrig === d.filename && (
+                <tr>
+                  <td colSpan={5} className="bg-[var(--hover)] px-3 py-2">
+                    <div className="mb-1 text-[10px] text-[var(--muted)]">
+                      {t("materials.orig.note")}
+                    </div>
+                    {original === null ? (
+                      <Spinner />
+                    ) : original === "" ? (
+                      <span className="text-xs text-[var(--muted)]">
+                        {t("materials.orig.empty")}
+                      </span>
+                    ) : (
+                      <pre className="max-h-72 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-xs text-[var(--fg)]/90">
+                        {original}
+                      </pre>
                     )}
                   </td>
                 </tr>

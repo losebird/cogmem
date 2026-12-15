@@ -167,6 +167,7 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
         ("POST", "/v1/ingest/document") => Some(Scope::Admin),
         ("GET", "/v1/ingest/documents") => Some(Scope::ReadOnly),
         ("GET", "/v1/ingest/documents/units") => Some(Scope::ReadOnly),
+        ("GET", "/v1/ingest/documents/raw") => Some(Scope::ReadOnly),
         // 文档忘记 = 软删除治理动作（units→removed），仅 admin
         ("POST", "/v1/ingest/documents/forget") => Some(Scope::Admin),
         ("POST", "/v1/memories/propose") => Some(Scope::Admin),

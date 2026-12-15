@@ -1699,6 +1699,46 @@ async fn search_bumps_last_accessed_for_consumption_metric() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// 查看原文：/v1/ingest/documents/raw 由记忆块还原（delta + chunk_title 按
+/// chunk_index 序拼接）；read_only 档可读（GET raw = ReadOnly）。
+#[tokio::test]
+async fn documents_raw_reconstructs_from_chunks() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let ro = env.state.tokens.read_only_token().to_string();
+    let md_b64 = "IyBSQVdET0MtVElUTEUKClJBV0RPQy1TRUNUSU9OLU9ORSBib2R5IHRleHQuCgojIyBTdWIKClJBV0RPQy1TRUNUSU9OLVRXTyBib2R5Lgo=";
+    let p = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/document",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-raw", "filename": "rawdoc.md", "content_base64": md_b64})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(p.status(), StatusCode::OK);
+    let r = router(env.state.clone())
+        .oneshot(req(
+            "GET",
+            "/v1/ingest/documents/raw?workspace_id=ws-raw&filename=rawdoc.md",
+            Some(&ro),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["approximate"], json!(true), "{v}");
+    let content = v["content"].as_str().unwrap().to_string();
+    let i1 = content.find("RAWDOC-SECTION-ONE").expect("one in content");
+    let i2 = content.find("RAWDOC-SECTION-TWO").expect("two in content");
+    assert!(i1 < i2, "chunk order preserved: {content}");
+    assert!(content.contains("RAWDOC-TITLE"), "{content}");
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 // ── P2 记忆视图（列表 / 批量 preview+commit / 409 / 幂等 / 10k p95） ────
 
 /// 直插语义单元（测试种子；列齐 NOT NULL 无默认者）。

@@ -92,6 +92,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/ingest/document", post(ingest_document))
         .route("/v1/ingest/documents", get(list_documents))
         .route("/v1/ingest/documents/units", get(document_units))
+        .route("/v1/ingest/documents/raw", get(document_raw))
         .route("/v1/ingest/documents/forget", post(forget_document))
         .route("/v1/ingest/tasks/{id}", get(ingest_task_status))
         // SSE 事件流（issue #2）：实时流 + 游标轮询
@@ -1577,6 +1578,65 @@ async fn document_units(
             .filter_map(|r| r.ok())
             .collect::<Vec<_>>();
         Ok(json!({ "units": units }))
+    });
+    match fut.await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => err(e),
+        Err(join) => err(CogMemError::Invalid(format!("task join failed: {join}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct RawQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    filename: String,
+}
+
+/// `GET /v1/ingest/documents/raw` — 查看导入文档原文（read_only）。
+/// 原文不另存列/工件：由记忆块还原——`semantic_units.delta` 承载块全文、
+/// `metadata_json` 带 `chunk_title`/`chunk_index`，按 chunk_index 序拼接还原
+/// （脱敏口径，`approximate:true`）。对原文存储功能之前已摄取的文档同样可用
+/// （块即原文载体），无需回填。
+async fn document_raw(
+    State(state): State<AppState>,
+    Query(q): Query<RawQuery>,
+) -> Response {
+    let ws = q.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let filename = q.filename.trim().to_string();
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        let conn = engine.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(json_extract(metadata_json, '$.chunk_title'), ''),
+                    COALESCE(delta, '')
+               FROM semantic_units
+              WHERE workspace_id = ?1 AND unit_type = 'context'
+                AND json_extract(metadata_json, '$.filename') = ?2
+              ORDER BY CAST(json_extract(metadata_json, '$.chunk_index') AS INTEGER)",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![ws, filename], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut parts: Vec<String> = Vec::new();
+        for row in rows {
+            let (title, delta) = row?;
+            if title.trim().is_empty() {
+                parts.push(delta);
+            } else {
+                parts.push(format!("# {}\n\n{}", title, delta));
+            }
+        }
+        if parts.is_empty() {
+            return Err(CogMemError::Invalid(format!(
+                "no reconstructable original for {filename}"
+            )));
+        }
+        Ok(json!({
+            "filename": filename,
+            "content": parts.join("\n\n"),
+            "approximate": true,
+        }))
     });
     match fut.await {
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),

@@ -2324,11 +2324,35 @@ otlp）0 警告。
 - P5 图谱波（2026-12-08）记档：10k 节点浏览器内渲染与检查器点击未在浏览器
   实证（该波 perf 盒已过，指 P5 侧）。性质：验证缺口，非功能缺失。
 
-**G6. 早期 desktop 波验证缺口（待逐项核实）**
-- 2026-12-08 desktop 波记档、未见后续明确关闭记录：① Drop join 仅代码审查
-  验证、持久库 open+drop 路径无测试；② checkpoint 期间写者阻塞于 mutex；
-  ③ daemon 起不来时无用户态错误对话框（仅 stderr + exit 1）；④ 级联停为硬
-  kill、优雅退出延后。
-- 诚实边界：部分项可能已被 2026-12-14 侧车退场修（`should_retire_sidecar`/
-  `kill_sidecar`）覆盖，需逐项核实后方可断言现状；本条登记为「待核实缺口」
-  而非「确证未修」。
+**G6. 早期 desktop 波验证缺口（2026-12-15 已逐项核实：四项均仍开放）**
+- 核实方法：读实际代码路径（`apps/desktop/src/main.rs` + `cogmem-core` 的
+  `projection.rs`/`actor.rs`/`db.rs`/`graph.rs`），非仅报告转述。
+- 此前「部分可能已被 12-14 侧车退场修覆盖」的猜测**被证伪**：退场修
+  （`should_retire_sidecar`/`kill_sidecar`）解决的是换装窗口野 daemon，与本
+  四项无关。
+- **① Drop join / 持久库 open+drop 测试——仍开放，精确化为「无专项断言」**。
+  Drop 实现存在且审查正确（`projection.rs:475-482` stop 标志 + join；
+  `sleep_in_short_slices` 保证 ≤500ms 退出，437-446）。projection.rs 自身测试
+  全用 `open_in_memory`（stop=None 不起线程）；但 `Engine::open` 恒传
+  `hawdb_dir=Some`（db.rs:120），db 测试 `drop(engine)`（db.rs:233）经 actor
+  退出 → projections drop → Drop+join **隐式执行**（生产 `~/.cogmem/hawdb/
+  cogmem.hawdb` 在位证明该路径可成功打开；套件 449/0 无挂起说明 join 终止）。
+  **缺的是显式断言**：无测试验证 hawdb 非降级 / 线程已 join / 无泄漏。原
+  「无测试」表述过强，应为「无专项断言、仅隐式覆盖」。
+- **② checkpoint 期间写者阻塞 mutex——仍开放（设计属性，未量化）**。
+  `db: Arc<Mutex<hawdb::Database>>`，checkpoint 线程 `lock_db(&db).checkpoint()`
+  持锁整个 checkpoint 期（projection.rs:426），写者同走 `lock_db` → 阻塞；
+  struct 注释明载此让渡设计（261-262，因 `Database::checkpoint` 取 `&mut self`）。
+  tick=60s（`HAWDB_CHECKPOINT_TICK`，253）。**阻塞时长从未测量**，是否影响写
+  延迟无数据。
+- **③ daemon 起不来无用户态错误框——仍开放**。main.rs:46-58 失败路径 =
+  `eprintln!` + `exit(1)`；apps/desktop 无任何 dialog 插件（grep dialog/
+  message_box/tauri_plugin_dialog 零命中）。`show_status_page`（265-270）只
+  覆盖**启动后**断连（webview「断开，自动重连」），不覆盖**启动前**失败（窗口
+  未建即退出）。Windows GUI 启动时 stderr 不可见 → 用户无感。诊断信息本身
+  完备（`discover_or_spawn` 各失败点有 context），只是落不到用户眼前。
+- **④ 级联停硬 kill / 优雅退出延后——仍开放**。`kill_sidecar`（120-128）=
+  `child.kill()` + `wait()`（TerminateProcess）；Exit 事件（113-114）走它。
+  core 侧优雅关闭机制**存在但未被 desktop 调用**：`ActorHandle::shutdown()`
+  （actor.rs:461）发 Shutdown → WAL checkpoint（755）→ 干净退出。严重度低：
+  WAL 崩溃安全（下次 open 自动恢复），硬 kill 只跳过 checkpoint 优化、不丢数据。

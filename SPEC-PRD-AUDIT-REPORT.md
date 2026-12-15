@@ -2190,7 +2190,8 @@ otlp）0 警告。
 
 经 2026-12-15 完整性复审（对照报告 A/C/R 条目表 + PARITY-PLAN 各波遗留 +
 代码标记扫描：`crates/`+`apps/` 内 `todo!`/`unimplemented!`/`FIXME`/
-`// TODO` 零命中）后，在册非待办项收敛为**四类十七件**。本节为唯一权威
+`// TODO` 零命中）后，在册非待办项收敛为**四类二十件**（2026-12-15 效用波 +T4/T5/G7；
+G4/G5/G6 已收口仍列作历史条目）。本节为唯一权威
 清单；四类性质各异——外部阻塞（解除条件不在本仓库）、触发式挂账（有明确
 触发条件或延后阶段）、既有接受项（已记档的取舍/不可逆边界/有意不实现/瞬态
 状态，无待办动作）、验证缺口（如实记录的证据边界，非待办）。
@@ -2260,6 +2261,18 @@ otlp）0 警告。
   见记忆 `cogmem-llm-embeddings-topology`）→ 换装 → CLI propose 归因变回 `cli://agent`。
 - 关联：CLI+skill Tier 1 已上线（commit `ba80f14`；cogmem-cli 部署
   `E:\Program Files\CogMem\bin\` + 用户 PATH）；记忆 `cogmem-cli-deployment`。
+
+**T5. exact-gist 残余排序 nuance（trace 挤占 top10 假设）**（2026-12-15 效用波立账）
+- 现状：exact-gist 查询仍有 ~20%（非 muted 口径）目标不进 top10。建议3 诊断已证伪前缀碰撞/
+  近重复（dup content_sha256=0、eval collision=0），漏召回主因 muted 排除（by design，
+  active&muted=16）+ 残余排序 nuance。假设：traces（4311）相对 units（257）挤占 top10
+  （gist 短语命中多条 trace，BM25 把 semantic 目标挤出）——**未证实**。
+- 触发条件：要追检索相关性残余缺口时（fast 模式 exact-gist/部分短语召回仍不满意）。
+- 触发后动作：先只读验证假设（对漏召回样本看 top10 的 kind 构成 semantic vs trace、semantic
+  目标被挤出的 rank）；trace 挤占成立则评排序修正（semantic/trace 分池或 semantic 加权）送审；
+  不成立另查（BM25 idf/文档长度 artifact）。**deep 模式已把相关性拉到 92-96%**，故本项
+  优先级低、非阻塞。
+- 关联：效用验证波（2026-12-15）；`.verify-evidence/2026-12-15-utility/`（gitignored）。
 
 ### 三、既有接受项（已记档的取舍/不可逆边界/有意不实现/瞬态状态，无待办动作）
 

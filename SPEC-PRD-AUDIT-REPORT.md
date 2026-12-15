@@ -2324,10 +2324,10 @@ otlp）0 警告。
 - P5 图谱波（2026-12-08）记档：10k 节点浏览器内渲染与检查器点击未在浏览器
   实证（该波 perf 盒已过，指 P5 侧）。性质：验证缺口，非功能缺失。
 
-**G6. 早期 desktop 波验证缺口（2026-12-15 核实：②仍开放；①③④已收口）**
-- **收口状态（2026-12-15 晚，用户拍板「1、3、4 都收掉」）**：①③④ 已实施 +
-  验证收口，详见末尾「G6①③④ 收口」波次记档；② 仍开放（设计属性、未量化）。
-  下列 ①③④ 文本为**收口前**的核实记录，保留作历史。
+**G6. 早期 desktop 波验证缺口（2026-12-15 四项全部收口）**
+- **收口状态**：①③④ 已实施 + 验证 + 部署（详见末尾「G6①③④ 收口」波次记档）；
+  ② 已量化为可忽略 + 回归护栏（详见「G6② 量化收口」）。下列 ①③④② 原文为
+  **收口前**的核实记录，保留作历史；各项收口结论以末尾波次记档为准。
 - 核实方法：读实际代码路径（`apps/desktop/src/main.rs` + `cogmem-core` 的
   `projection.rs`/`actor.rs`/`db.rs`/`graph.rs`），非仅报告转述。
 - 此前「部分可能已被 12-14 侧车退场修覆盖」的猜测**被证伪**：退场修
@@ -2342,12 +2342,13 @@ otlp）0 警告。
   cogmem.hawdb` 在位证明该路径可成功打开；套件 449/0 无挂起说明 join 终止）。
   **缺的是显式断言**：无测试验证 hawdb 非降级 / 线程已 join / 无泄漏。原
   「无测试」表述过强，应为「无专项断言、仅隐式覆盖」。
-- **② checkpoint 期间写者阻塞 mutex——仍开放（设计属性，未量化）**。
+- **② checkpoint 期间写者阻塞 mutex——已收口（2026-12-15 量化为可忽略）**。
   `db: Arc<Mutex<hawdb::Database>>`，checkpoint 线程 `lock_db(&db).checkpoint()`
   持锁整个 checkpoint 期（projection.rs:426），写者同走 `lock_db` → 阻塞；
   struct 注释明载此让渡设计（261-262，因 `Database::checkpoint` 取 `&mut self`）。
-  tick=60s（`HAWDB_CHECKPOINT_TICK`，253）。**阻塞时长从未测量**，是否影响写
-  延迟无数据。
+  tick=60s（`HAWDB_CHECKPOINT_TICK`，253）。**阻塞时长已测量**（≥生产量级图）：
+  warm 稳态 ~140-175ms、cold 首扫 ~400-494ms；占空比 ≤0.8%（生产量级更小故更低）
+  → 设计接受 + 回归护栏。详见末尾「G6② 量化收口」。
 - **③ daemon 起不来无用户态错误框——仍开放**。main.rs:46-58 失败路径 =
   `eprintln!` + `exit(1)`；apps/desktop 无任何 dialog 插件（grep dialog/
   message_box/tauri_plugin_dialog 零命中）。`show_status_page`（265-270）只
@@ -2444,3 +2445,29 @@ desktop request）；workspace check（default + otlp）**0 警告**；desktop b
   spawn 的侧车）未对生产活体触发（当前 attach 模式，触发需 disrupt daemon）；③ 模态框
   阻塞，未活体触发（编译+链接为证）。
 - MCP 43592 仍旧镜像（至宿主重启）；`.pre-g6` 旧 exe 备份待 MCP 退出后可删（delete-pending）。
+
+### G6② 量化收口（2026-12-15，用户拍板「②也收掉吧」）
+
+② 是「checkpoint 持锁阻塞写者、时长从未测量」的**验证缺口**（mutex 让渡设计本身
+早已接受）。收口 = 量化 + 据数据处置。
+
+- **测量法**：`projection.rs` 新增 `#[cfg(test)] pub fn checkpoint_elapsed()`（测一次
+  checkpoint 的持锁时长 = 写者单次最大阻塞上界）+ 测试
+  `hawdb_checkpoint_duration_quantified`：建 **2500 单元 + 1500 边**持久图
+  （**≥ 生产量级**——生产 ~305 semantic_units、cognitive_edges 数百；hawdb checkpoint
+  时长随图规模增长，故对生产保守），取 5 次样本。`#[cfg(test)]` 门控 → 不进生产
+  二进制、**无需换装部署**。
+- **实测（三次运行，规律稳定）**：cold 首扫（重建后第一次）~400-494ms；warm 稳态
+  ~137-175ms；每 60s（`HAWDB_CHECKPOINT_TICK`）一次。占空比（max/60s）：
+  0.82% / 0.76% / 0.67%（cold 最坏）；warm 稳态占空比 ~0.25%。
+- **处置（据数据）**：写者最大阻塞 = 单次 checkpoint 持锁时长，每 60s 至多一次 →
+  占空比 ≤0.8%（cold 最坏）；生产图比测试小 ~8×，checkpoint 时长按比例更小 → 生产
+  占空比 <0.3%。且阻塞仅落在 hawdb **best-effort 派生投影**的写路径（真相源 SQLite
+  与检索面 FTS/SQLite 不受该锁影响）→ 用户可见延迟无实质影响。**结论：设计属性，
+  量化为可忽略，接受**。未做并发模型改造——对 ≤0.8% 占空比、派生投影动 mutex 让渡
+  模型属推测性复杂度（违「最小代码」）。
+- **回归护栏**：测试断言 `max < 2000ms`——图规模或 checkpoint 成本病态增长（写者阻塞
+  上界逼近秒级）即红，届时再评缓解（降频 / 分片 checkpoint / 快照）。
+- **验证**：全量套件 **453/0**（37 二进制，+1）；workspace check（default + otlp）
+  **0 警告**。证据 `.verify-evidence/2026-12-14-boundary-fixes/`：`g6_2_measure.txt` /
+  `g6_2_suite.txt`。

@@ -391,6 +391,19 @@ pub mod hawdb {
             }
         }
 
+        /// G6② 量化用：执行一次 checkpoint 并返回持锁时长（测试专用）。
+        /// checkpoint 线程持 `db` 锁整个 checkpoint 期，写者同走 `lock_db` 即被
+        /// 阻塞——故此时长 = 单次 checkpoint 对写者的最大阻塞上界。
+        #[cfg(test)]
+        pub fn checkpoint_elapsed(&mut self) -> std::time::Duration {
+            let t = std::time::Instant::now();
+            {
+                let mut guard = lock_db(&self.db);
+                let _ = guard.checkpoint();
+            }
+            t.elapsed()
+        }
+
         /// 验证用：图内 SemanticUnit 节点计数。
         pub fn semantic_count(&mut self) -> Result<i64> {
             let rows = lock_db(&self.db)
@@ -821,6 +834,60 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .expect("Drop+join 应在 5s 内完成（checkpoint 线程已退出，无挂起）");
         h.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// G6② 收口：量化 checkpoint 持锁时长（= 写者单次最大阻塞上界）——此前从未
+    /// 测量。图规模 2500 单元 + 1500 边，**≥ 生产量级**（生产 ~305 semantic_units、
+    /// cognitive_edges 数百），故测得上界对生产保守。取 5 次样本均值/最大并印出真实
+    /// 数值供记档，另设宽松回归护栏（防 checkpoint 时长病态增长）。
+    #[test]
+    fn hawdb_checkpoint_duration_quantified() {
+        let conn = mem_conn_with_schema();
+        for i in 0..2500 {
+            conn.execute(
+                "INSERT INTO semantic_units
+                 (id, workspace_id, unit_type, gist, content_sha256, origin_uri, created_at, updated_at, last_accessed_at)
+                 VALUES (?1, 'ws', 'fact', '量化 节点', 'x', 't', 't', 't', 't')",
+                params![format!("su_q{i}")],
+            )
+            .unwrap();
+        }
+        for i in 0..1500 {
+            let family = if i % 3 == 0 { "evolves" } else { "lineage" };
+            conn.execute(
+                "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, created_at)
+                 VALUES (?1, 'ws', ?2, ?3, ?4, 'confirms', 't')",
+                params![
+                    format!("ce_q{i}"),
+                    format!("su_q{i}"),
+                    format!("su_q{}", (i + 1200) % 2500),
+                    family,
+                ],
+            )
+            .unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("cogmem-hawdb-ckpt-{}", ulid::Ulid::new()));
+        let path = dir.join("cogmem.hawdb");
+        let mut p = hawdb::HawdbProjection::open(&path, &conn).expect("持久 hawdb 打开");
+        assert_eq!(p.semantic_count().unwrap(), 2500);
+        assert_eq!(p.rel_count().unwrap(), 1500);
+
+        let mut ms: Vec<f64> = Vec::new();
+        for _ in 0..5 {
+            ms.push(p.checkpoint_elapsed().as_secs_f64() * 1000.0);
+        }
+        let max = ms.iter().cloned().fold(0f64, f64::max);
+        let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+        println!("CHECKPOINT_HOLD_MS mean={mean:.2} max={max:.2} samples={ms:?}");
+        // 占空比：每 60s（HAWDB_CHECKPOINT_TICK）持锁 max ms → 写者阻塞占空比
+        println!("DUTY_CYCLE_MAX_HOLD_OVER_60S = {:.4}%", max / 600.0);
+        // 宽松回归护栏：生产量级图下 checkpoint 持锁不应病态增长（2s 上界极宽）
+        assert!(
+            max < 2000.0,
+            "checkpoint 持锁 {max:.1}ms 病态（写者每 60s 阻塞此时长）"
+        );
+        drop(p);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

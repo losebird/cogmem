@@ -2620,3 +2620,12 @@ artifacts 只服务 trace 卸载、二进制文档解析出的本就非原文）
   approximate）与「打开原文」（真原文、系统应用）并存，语义各自如实标注。
 - **备份残注**：换装窗口 `target/release/cogmem.exe.pre-sp`（旧 daemon 44812 与 MCP 25540
   曾从该路径运行）——MCP 句柄未释放前 delete-pending，下次会话重启回收（同 `.pre-t4` 形态）。
+
+**存量补录（2026-12-16，用户拍板「补录存量文档的源路径」）**：磁盘找回（搜索
+Downloads/Documents/Desktop/orca/Temp/E:\）后 set-path 登记 2/3——① Claude 指南：
+`E:\AI知识\Claude-Code-Complete-Guide-zh-v260411.pdf`（词干精确一致 + 还原内容核验：
+「2026 年 4 月·第 2 版」开头吻合）；② 卷屋科技 vision 文档：
+`E:\AI知识\AI Agent 软件生产与组织重构_卷屋科技_0531.pdf`（**母 PDF**——当时上传的原图
+已不在磁盘；标题血缘核验：还原开头「AI Agent 时代，软件生产与创业组织的重构…卷屋科技
+联合创始人、CTO」与文件名同源）。③ `fulltest.md`（12-09 测试文档）全盘无匹配，保持
+未登记。列表端点核验两条 source_path 落库。

@@ -56,9 +56,16 @@ const REVERSE_RELATION_WORDS: &[(&str, &str)] = &[
     ("组成", "结合"),
 ];
 
-/// 同义关系词组（组头为规范形）：同向同组异词 = 同义重复边，治理只留一条。
-/// curated 小表（按实观测扩展；如 所属/属于 并存观测）。
-const SYNONYM_RELATION_GROUPS: &[&[&str]] = &[&["所属", "属于"]];
+/// 同义关系组（curated，组头词 = 规范形；2026-12-15 v2 关系归并收口扩表）：
+/// 只收高置信同义簇，按实观测扩展；语义可分的近义（发布/推出）不归并。
+/// 归并面仅同向同义对与反义表（[`REVERSE_RELATION_WORDS`]）；同名双向边
+/// 永不归并（可能是真对称，归并即误删）。
+const SYNONYM_RELATION_GROUPS: &[&[&str]] = &[
+    &["所属", "属于", "隶属", "归属"],
+    &["包含", "包括"],
+    &["等同", "相当于", "等同于"],
+    &["演进为", "发展为", "演化为"],
+];
 
 /// 关系词规范形（同义组头词；不在组内 = 词自身）。反义比对与同向归并
 /// 都先规范化——同义组让反义表/归并覆盖组内全部成员（属于≡所属）。
@@ -402,7 +409,8 @@ pub fn anchor_document_entities(
 /// 1. 双向反义边——A—r1→B 与 B—r2→A 且 [`is_reverse`]（经 [`rel_class`]
 ///    规范化后查 [`REVERSE_RELATION_WORDS`]），同对实体只留一条；
 /// 2. 同向同义边——同 (from,to) 不同关系词但 [`rel_class`] 相同
-///    （如 属于/所属 并存），只留一条。
+///    （如 属于/所属 并存），只留一条；幸存边改写为同义组头词
+///    （标签与插入序解耦，幂等）。
 /// 非反义双向边与单向边不动。返回归并条数。锚定 pass 末尾与回填端点调用
 /// （治理存量重复）。
 pub fn normalize_relations(conn: &Connection, workspace_id: &str) -> Result<usize> {
@@ -445,6 +453,23 @@ pub fn normalize_relations(conn: &Connection, workspace_id: &str) -> Result<usiz
             if same_dir_synonym || cross_dir_reverse {
                 doomed.insert(j);
             }
+        }
+    }
+    // 规范头词：幸存边 edge_kind 改写为同义组头词——标签与插入序解耦
+    // （否则同对边先插谁谁留名，图谱标签不稳定）；幂等（头词自身不重写）。
+    for (i, (id, _, _, k)) in edges.iter().enumerate() {
+        if doomed.contains(&i) {
+            continue;
+        }
+        let head = SYNONYM_RELATION_GROUPS
+            .iter()
+            .find(|g| g.iter().any(|w| *w == k.as_str()))
+            .map(|g| g[0]);
+        if let Some(head) = head.filter(|h| *h != k.as_str()) {
+            conn.execute(
+                "UPDATE cognitive_edges SET edge_kind = ?1 WHERE id = ?2",
+                params![head, id],
+            )?;
         }
     }
     for idx in doomed.iter() {
@@ -500,21 +525,42 @@ pub struct EntityMatch {
 /// 查询→实体匹配（确定性、零 LLM，实体辅助检索用）：归一化查询与
 /// canonical_name/aliases 双向包含——精确 > 查询提及实体名 > 实体名含查询
 /// （前缀输入）。归一化名 < [`MIN_ANCHOR_NAME_CHARS`] 跳过；至多 3 条。
-pub fn match_entities(
-    conn: &Connection,
-    workspace_id: &str,
-    query: &str,
-) -> Result<Vec<EntityMatch>> {
-    let qn = normalize_name(query);
-    if qn.chars().count() < MIN_ANCHOR_NAME_CHARS {
-        return Ok(Vec::new());
-    }
+// ── match_entities 工作区别匹配缓存（v2 千级索引化收口，2026-12-14） ────────
+// 原先每次调用全表取行 + 逐行 aliases JSON 解析 + 逐形 normalize_name，千级
+// 规模是检索热路径成本。缓存 = 签名探针 + 预归一化形态表：签名 =
+// (COUNT(*), MAX(updated_at), MIN(id), MAX(id))（走 014 迁移的
+// (workspace_id, updated_at) 索引与主键索引），不符即重建——六个写站点无需
+// 挂失效钩子。匹配逻辑与旧路径逐字同（精确/包含三档 + 排序封顶），语义不变。
+// 单库进程（daemon / MCP 各一库）无跨库污染面；多库同进程（测试）靠四分量
+// 签名区分，碰撞概率可忽略。
+
+struct CachedEntity {
+    id: String,
+    object_type: String,
+    name: String,
+    /// 归一化名形态（canonical_name + aliases 预 normalize）。
+    forms: Vec<String>,
+}
+
+struct EntityCache {
+    sig: (i64, String, String, String),
+    entries: Vec<CachedEntity>,
+}
+
+static ENTITY_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, EntityCache>>> =
+    std::sync::OnceLock::new();
+
+fn entity_cache() -> &'static std::sync::Mutex<HashMap<String, EntityCache>> {
+    ENTITY_CACHE.get_or_init(Default::default)
+}
+
+fn load_cached_entries(conn: &Connection, ws: &str) -> Result<Vec<CachedEntity>> {
     let mut stmt = conn.prepare(
         "SELECT id, object_type, canonical_name, aliases_json
          FROM canonical_entities WHERE workspace_id = ?1",
     )?;
-    let mut out: Vec<(u8, EntityMatch)> = Vec::new();
-    for row in stmt.query_map(params![workspace_id], |r| {
+    let mut entries = Vec::new();
+    for row in stmt.query_map(params![ws], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -524,14 +570,59 @@ pub fn match_entities(
     })? {
         let (id, object_type, name, aliases_json) = row?;
         let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
-        let best = std::iter::once(name.as_str())
-            .chain(aliases.iter().map(|s| s.as_str()))
-            .filter_map(|form| {
-                let en = normalize_name(form);
+        let mut forms = Vec::with_capacity(1 + aliases.len());
+        forms.push(normalize_name(&name));
+        for a in &aliases {
+            forms.push(normalize_name(a));
+        }
+        entries.push(CachedEntity {
+            id,
+            object_type,
+            name,
+            forms,
+        });
+    }
+    Ok(entries)
+}
+
+pub fn match_entities(
+    conn: &Connection,
+    workspace_id: &str,
+    query: &str,
+) -> Result<Vec<EntityMatch>> {
+    let qn = normalize_name(query);
+    if qn.chars().count() < MIN_ANCHOR_NAME_CHARS {
+        return Ok(Vec::new());
+    }
+    let sig: (i64, String, String, String) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MIN(id), ''), COALESCE(MAX(id), '')
+         FROM canonical_entities WHERE workspace_id = ?1",
+        params![workspace_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let mut guard = entity_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .get(workspace_id)
+        .map(|c| c.sig != sig)
+        .unwrap_or(true)
+    {
+        let entries = load_cached_entries(conn, workspace_id)?;
+        guard.insert(
+            workspace_id.to_string(),
+            EntityCache { sig, entries },
+        );
+    }
+    let entries = &guard[workspace_id].entries;
+    let mut out: Vec<(u8, EntityMatch)> = Vec::new();
+    for e in entries {
+        let best = e
+            .forms
+            .iter()
+            .filter_map(|en| {
                 if en.chars().count() < MIN_ANCHOR_NAME_CHARS {
                     return None;
                 }
-                if en == qn {
+                if en == &qn {
                     Some(0u8)
                 } else if qn.contains(en.as_str()) {
                     Some(1)
@@ -547,9 +638,9 @@ pub fn match_entities(
             out.push((
                 best,
                 EntityMatch {
-                    id,
-                    name,
-                    object_type,
+                    id: e.id.clone(),
+                    name: e.name.clone(),
+                    object_type: e.object_type.clone(),
                 },
             ));
         }
@@ -727,6 +818,8 @@ mod tests {
         c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
         // anchored_units 的文档屏蔽口径引用 ingested_documents（009 迁移）
         c.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        // 实体匹配索引（014 迁移）：match_entities 缓存测试断言索引在位
+        c.execute_batch(crate::store::db::MIGRATIONS_ENTITY_MATCH_INDEX).unwrap();
         c
     }
 
@@ -922,6 +1015,83 @@ mod tests {
     }
 
     #[test]
+    fn match_cache_rebuilds_on_write_and_index_present() {
+        let c = conn();
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('e1', 'ws', '人', '伍培境', '[]', '{}', 't')",
+            [],
+        )
+        .unwrap();
+        let m = match_entities(&c, "ws", "伍培境").unwrap();
+        assert_eq!(m[0].id, "e1", "基线精确匹配");
+        // 写入后签名变化 → 缓存重建，新实体即刻可匹配（RYOW）
+        c.execute(
+            "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+             VALUES ('e6', 'ws', '组织', '新卷屋', '[]', '{}', 't2')",
+            [],
+        )
+        .unwrap();
+        let m = match_entities(&c, "ws", "新卷屋").unwrap();
+        assert_eq!(m[0].id, "e6", "缓存必须在写入后重建");
+        // 014 迁移索引在位（取行与签名探针共用）
+        let n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='index' AND name='idx_canonical_entities_ws_updated'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "014 索引必须在位");
+    }
+
+    #[test]
+    fn normalize_relations_synonym_groups_merge_same_pair_only() {
+        let c = conn();
+        for (id, name) in [("ea", "伍培境"), ("eb", "卷屋科技"), ("ec", "澜芯X1")] {
+            c.execute(
+                "INSERT INTO canonical_entities (id, workspace_id, object_type, canonical_name, aliases_json, match_keys_json, updated_at)
+                 VALUES (?1, 'ws', '人', ?2, '[]', '{}', 't')",
+                params![id, name],
+            )
+            .unwrap();
+        }
+        let seed = |from: &str, to: &str, kind: &str, seq: i64| {
+            c.execute(
+                "INSERT INTO cognitive_edges (id, workspace_id, from_id, to_id, edge_family, edge_kind, confidence, reason, created_at)
+                 VALUES (?1, 'ws', ?2, ?3, 'ontology_anchor', ?4, 0.8, 't', 't')",
+                params![format!("eg{seq}"), from, to, kind],
+            )
+            .unwrap();
+        };
+        seed("ea", "eb", "隶属", 1); // 同向同义对 → 归并留组头
+        seed("ea", "eb", "所属", 2);
+        seed("ea", "ec", "包括", 3);
+        seed("ea", "ec", "包含", 4);
+        seed("eb", "ea", "协作", 5); // 同名双向 → 永不归并
+        seed("ea", "eb", "协作", 6);
+        seed("ea", "eb", "创立", 7); // 非同义同向 → 保留
+        seed("ea", "eb", "投资", 8);
+        let merged = normalize_relations(&c, "ws").unwrap();
+        assert_eq!(merged, 2, "两对同向同义各归并一条");
+        let kinds: Vec<String> = c
+            .prepare("SELECT edge_kind FROM cognitive_edges WHERE workspace_id='ws' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["所属", "包含", "协作", "协作", "创立", "投资"],
+            "余边 = 规范头词 + 同名双向 + 非同义"
+        );
+        // 幂等：重跑零归并
+        assert_eq!(normalize_relations(&c, "ws").unwrap(), 0);
+    }
+
+    #[test]
     fn match_entities_ranks_and_caps() {
         let c = conn();
         for (id, name, ty) in [
@@ -1055,11 +1225,11 @@ mod tests {
             .collect::<std::result::Result<_, _>>()
             .unwrap();
         left.sort();
-        // 码点序：属(U+5C5E) < 投(U+6295) < 雇(U+96C7)
+        // 码点序：所(U+6240) < 投(U+6295) < 雇(U+96C7)
         assert_eq!(
             left,
-            vec!["属于".to_string(), "属于".to_string(), "投资".to_string(), "雇佣".to_string()],
-            "同向同义保留 id 较小者（属于），非反义双向不动"
+            vec!["所属".to_string(), "所属".to_string(), "投资".to_string(), "雇佣".to_string()],
+            "同向同义幸存边改写为组头词（所属），非反义双向不动"
         );
         assert_eq!(normalize_relations(&c, "ws").unwrap(), 0, "幂等");
     }

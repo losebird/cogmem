@@ -800,4 +800,27 @@ mod tests {
         assert_eq!(p.semantic_count().unwrap(), 2500);
         assert_eq!(p.rel_count().unwrap(), 1500);
     }
+
+    /// G6① 收口：持久库 open+drop 路径的专项断言（此前仅代码审查 + Engine::open
+    /// 隐式触及，无显式验证）。`HawdbProjection::open` 成功即证明持久 hawdb 可用
+    /// （非降级——打开失败会返回 Err，actor 层才 best-effort 降级）；Drop 内
+    /// `handle.join()` 阻塞至 checkpoint 线程结束，故 drop 限时返回即证明 join
+    /// 完成、无线程挂起/泄漏。通道 + recv_timeout 兜底防测试挂死。
+    #[test]
+    fn hawdb_persistent_open_and_drop_joins_checkpoint_thread() {
+        let conn = mem_conn_with_schema();
+        let dir = std::env::temp_dir().join(format!("cogmem-hawdb-drop-{}", ulid::Ulid::new()));
+        let path = dir.join("cogmem.hawdb");
+        let p = hawdb::HawdbProjection::open(&path, &conn)
+            .expect("持久 hawdb 打开必须成功（非降级）");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            drop(p);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Drop+join 应在 5s 内完成（checkpoint 线程已退出，无挂起）");
+        h.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

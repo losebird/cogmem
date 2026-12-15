@@ -34,6 +34,10 @@ pub fn min_scope_for(method: &axum::http::Method, path: &str) -> Option<Scope> {
     if path.starts_with("/v1/redact/") || path == "/v1/rebuild" || path == "/v1/embed/rebuild" {
         return Some(Scope::Admin);
     }
+    // 优雅停机（G6④）仅 admin：desktop 侧车退出用，外部 Agent 无权关停守护进程
+    if path == "/v1/admin/shutdown" {
+        return Some(Scope::Admin);
+    }
     // 澄清卡裁决仅 admin（路径含动态 id）
     if path.starts_with("/v1/cognition/interventions/") && path.ends_with("/resolve") {
         return Some(Scope::Admin);

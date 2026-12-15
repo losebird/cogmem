@@ -2324,7 +2324,10 @@ otlp）0 警告。
 - P5 图谱波（2026-12-08）记档：10k 节点浏览器内渲染与检查器点击未在浏览器
   实证（该波 perf 盒已过，指 P5 侧）。性质：验证缺口，非功能缺失。
 
-**G6. 早期 desktop 波验证缺口（2026-12-15 已逐项核实：四项均仍开放）**
+**G6. 早期 desktop 波验证缺口（2026-12-15 核实：②仍开放；①③④已收口）**
+- **收口状态（2026-12-15 晚，用户拍板「1、3、4 都收掉」）**：①③④ 已实施 +
+  验证收口，详见末尾「G6①③④ 收口」波次记档；② 仍开放（设计属性、未量化）。
+  下列 ①③④ 文本为**收口前**的核实记录，保留作历史。
 - 核实方法：读实际代码路径（`apps/desktop/src/main.rs` + `cogmem-core` 的
   `projection.rs`/`actor.rs`/`db.rs`/`graph.rs`），非仅报告转述。
 - 此前「部分可能已被 12-14 侧车退场修覆盖」的猜测**被证伪**：退场修
@@ -2356,3 +2359,61 @@ otlp）0 警告。
   core 侧优雅关闭机制**存在但未被 desktop 调用**：`ActorHandle::shutdown()`
   （actor.rs:461）发 Shutdown → WAL checkpoint（755）→ 干净退出。严重度低：
   WAL 崩溃安全（下次 open 自动恢复），硬 kill 只跳过 checkpoint 优化、不丢数据。
+
+---
+
+## G6①③④ 收口（2026-12-15，用户拍板「1、3、4 都收掉」）
+
+G6 四项验证缺口：②（checkpoint 持锁阻塞写者）属设计属性、未量化，本波未动；
+①③④ 收口如下。
+
+**① 持久库 open+drop 专项测试**（`projection.rs`
+`hawdb_persistent_open_and_drop_joins_checkpoint_thread`）
+- 断言 `HawdbProjection::open(文件路径)` 成功（= 持久 hawdb 非降级——打开失败会
+  返回 Err，actor 层才 best-effort 降级）+ drop 限时 5s 内返回（Drop 内
+  `handle.join()` 阻塞至 checkpoint 线程结束，返回即证明 join 完成、无挂起/泄漏；
+  通道 + `recv_timeout` 兜底防测试挂死）。
+- 活体：测试通过（1.08s）——同时**证明 hawdb 在测试环境能成功打开**（此前不确定；
+  原「无测试」判断源于 projection.rs 测试全用 `open_in_memory`、不起 checkpoint
+  线程，而 Engine::open 隐式路径无显式断言）。
+
+**③ 启动失败用户态错误框**（`apps/desktop/src/main.rs` `show_startup_error`）
+- main() 两条失败路径（`cogmem_home` / `discover_or_spawn`）在 `exit(1)` 前弹原生
+  模态框。根因：Windows GUI 子系统（`windows_subsystem="windows"`）启动时 stderr
+  不可见，仅 eprintln 用户无感（窗口未建即退出）。
+- 实现：裸 FFI 链 user32 `MessageBoxW`（`unsafe extern "system"`——edition 2024
+  要求），**零新依赖**（同本壳 health_ok/pid_alive 哲学）；非 Windows 落回 eprintln。
+  诊断文本复用 `discover_or_spawn` 既有 context。
+- 验证边界：模态框阻塞，未在自动化会话内活体触发（会挂起）；以**编译+链接通过**
+  （user32 符号解析，desktop bin 构建 rc=0）+ 代码路径核对为证。
+
+**④ 侧车优雅停机**（daemon `POST /v1/admin/shutdown` + desktop `graceful_stop_sidecar`）
+- daemon 侧：`routes.rs` 全局 `SHUTDOWN_NOTIFY`（`LazyLock<Notify>`）+ `admin_shutdown`
+  handler（notify_one → 202 `{"shutting_down":true}`）+ 路由；`auth.rs` min_scope_for
+  钉 **admin** 档；`main.rs` `with_graceful_shutdown` 改 `select!`——ctrl_c **或** admin
+  端点二者任一触发**同一条**优雅退出路径（停 worker → `writer.shutdown` checkpoint WAL
+  → 删 pid → telemetry flush）。
+- desktop 侧：`request_daemon_shutdown`（零依赖裸 TCP POST，同 health_ok 形态；令牌走
+  Authorization 头、**绝不写日志**）+ `graceful_stop_sidecar`（仅 spawn 模式：请求优雅停
+  → 等至多 3s 进程自退 → 硬 kill 兜底；attach 模式槽 None **绝不触碰**既有 daemon）。
+  Exit 事件由 `kill_sidecar` 改走 `graceful_stop_sidecar`。
+- **安全权衡（如实记档）**：新增 admin 档停机端点 = 新攻击面，但 admin 令牌本已握全权
+  （读/写/删一切），停机是其中破坏最小的一项；仅回环可达；daemon 由 desktop/标志文件
+  自动重起。硬 kill 兜底保留 → 端点失效也不泄漏进程。
+- **验证三证**：
+  - 单测 `admin_shutdown_endpoint_scope_gating`（admin 202 / read_only 403 / 无令牌 401）；
+  - 单测 `request_daemon_shutdown_sends_admin_post`（desktop 裸 POST 报文形态：请求行 +
+    Authorization + `Content-Length: 0`）；
+  - **活体**（隔离 home debug daemon，`g6_shutdown_live.py`）：read_only→403、无令牌→401、
+    admin→202，进程**自行退出 rc=0（~0.2s，未经 kill）**，日志「admin shutdown requested」
+    →「cogmem stopped」双命中。**VERDICT PASS**。
+
+**部署边界**：①随代码合并即生效（测试）；③④需 **daemon 换装 + desktop 安装包重打**
+方在已装应用生效——本波**未部署**，待用户拍板（沿「安装包重打一个让修复生效」先例）。
+兼容性：新 desktop + 旧 daemon 降级为「等 3s + 硬 kill」（best-effort 忽略 404），不报错；
+旧 desktop + 新 daemon = 现状（硬 kill），端点闲置无害。
+
+**验证**：全量套件 **452/0**（37 二进制，+3：projection drop / shutdown gating /
+desktop request）；workspace check（default + otlp）**0 警告**；desktop bin 链接通过
+（仅余既有 rsrc 注记）。证据 `.verify-evidence/2026-12-14-boundary-fixes/`：
+`g6_shutdown_live.txt` / `g6close_suite.txt`。

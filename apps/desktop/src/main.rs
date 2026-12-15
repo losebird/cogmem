@@ -33,6 +33,42 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// `daemon.log` 体积上限：超过即截断重写（append-rotate 的最小形态）。
 const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
+// G6③ 启动失败的用户态错误框：daemon 起不来时 main 在 exit(1) 前弹原生模态框。
+// Windows GUI 子系统（windows_subsystem="windows"）启动时 stderr 不可见，仅
+// eprintln 用户无感（窗口未建即退出）。裸 FFI 链 user32，零新依赖（同本壳
+// health_ok/pid_alive 的零依赖哲学）。
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBoxW(
+        hWnd: *mut std::ffi::c_void,
+        lpText: *const u16,
+        lpCaption: *const u16,
+        uType: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn show_startup_error(detail: &str) {
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    let caption: Vec<u16> = "CogMem".encode_utf16().chain(std::iter::once(0)).collect();
+    let body = format!("守护进程启动失败，CogMem 无法运行。\n\n{detail}");
+    let text: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// 非 Windows 无原生模态框基础设施，落回调用处 eprintln（行为同前）。
+#[cfg(not(windows))]
+fn show_startup_error(_detail: &str) {}
+
 /// SPEC §1.3.2 runtime.json 的本壳关心字段子集（多余字段忽略）。
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct RuntimeInfo {
@@ -47,6 +83,7 @@ fn main() {
         Ok(h) => h,
         Err(e) => {
             eprintln!("[cogmem-desktop] 解析数据目录失败: {e}");
+            show_startup_error(&format!("{e:#}"));
             std::process::exit(1);
         }
     };
@@ -54,6 +91,7 @@ fn main() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[cogmem-desktop] 守护进程不可用: {e:#}");
+            show_startup_error(&format!("{e:#}"));
             std::process::exit(1);
         }
     };
@@ -71,6 +109,8 @@ fn main() {
 
     let port = daemon.port;
     let token = daemon.auth_token;
+    // 优雅停机请求需独立一份令牌给 run 闭包（setup 的 move 闭包已拿走 token）
+    let shutdown_token = token.clone();
 
     // 侧车句柄共享槽：watcher 线程（退场判定）与退出级联共用一个所有权点；
     // setup/run 两个 move 闭包各持一份克隆
@@ -109,9 +149,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("tauri build 失败")
         .run(move |_app, event| {
-            // 级联停止：只杀本壳 spawn 的侧车（槽为 None 即 attach 模式或已退场，不动）
+            // 级联停止：只处理本壳 spawn 的侧车（槽为 None 即 attach 模式或已退场，
+            // 绝不动既有守护进程）。优雅停优先（G6④），硬 kill 兜底。
             if let tauri::RunEvent::Exit = event {
-                kill_sidecar(&exit_slot, "已停止");
+                graceful_stop_sidecar(&exit_slot, port, &shutdown_token);
             }
         });
 }
@@ -125,6 +166,41 @@ fn kill_sidecar(slot: &Mutex<Option<Child>>, reason: &str) {
             eprintln!("[cogmem-desktop] 侧车{reason}");
         }
     }
+}
+
+/// 优雅停侧车（G6④）：仅 spawn 模式（槽内有子进程）先请求 daemon 走优雅关机
+/// （`POST /v1/admin/shutdown`，与 ctrl_c 同一路径：停 worker → checkpoint WAL →
+/// 删 pid），等待至多 3s 进程退出；超时或 attach 模式（槽 None）落回硬 kill。
+/// 硬 kill 兜底保证「退不干净也不泄漏进程」；对已优雅退出的子进程 kill+wait 为
+/// 幂等 reap，无害。attach 模式绝不触碰既有守护进程。
+fn graceful_stop_sidecar(slot: &Mutex<Option<Child>>, port: u16, token: &str) {
+    let child_pid = slot.lock().ok().and_then(|g| g.as_ref().map(|c| c.id()));
+    if let Some(pid) = child_pid {
+        request_daemon_shutdown(port, token);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && pid_alive(pid) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    kill_sidecar(slot, "已停止");
+}
+
+/// 零依赖最小 HTTP POST（同 `health_ok` 形态）：请求 daemon 优雅停机。best-effort
+/// ——连接/写失败即放弃，由调用方硬 kill 兜底。令牌走 Authorization 头（回环明文，
+/// 同 webview 取数路径）；绝不写日志。
+fn request_daemon_shutdown(port: u16, token: &str) {
+    let Ok(addr) = format!("127.0.0.1:{port}").parse::<SocketAddr>() else {
+        return;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let req = format!(
+        "POST /v1/admin/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let _ = stream.flush();
 }
 
 /// 侧车退场判定（纯函数，单测覆盖）：spawn 模式下本轮 runtime.json 的
@@ -480,6 +556,25 @@ mod tests {
                 auth_token: "cgm_abc123".into()
             }
         );
+    }
+
+    /// G6④ desktop 侧：优雅停机请求的报文形态（零依赖裸 TCP POST，同 health_ok）。
+    #[test]
+    fn request_daemon_shutdown_sends_admin_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut stream = listener.incoming().next().unwrap().unwrap();
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        request_daemon_shutdown(port, "TESTTOKEN");
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /v1/admin/shutdown HTTP/1.1"), "{req}");
+        assert!(req.contains("Authorization: Bearer TESTTOKEN"), "{req}");
+        assert!(req.contains("Content-Length: 0"), "{req}");
+        assert!(req.contains("\r\n\r\n"), "{req}");
     }
 
     #[cfg(windows)]

@@ -26,6 +26,21 @@ use crate::events::CogEvent;
 use crate::ingest_tasks::{DbTask, TaskStatus};
 use crate::state::AppState;
 
+/// 优雅停机触发器（G6④）：`POST /v1/admin/shutdown` notify_one，main.rs 的
+/// `with_graceful_shutdown` select! 等同一信号 → 走与 ctrl_c 完全相同的优雅退出
+/// 路径（停 worker → writer.shutdown checkpoint WAL → 删 pid）。进程级单触发器，
+/// 全局静态最简（不必穿 AppState/路由 State）。
+pub static SHUTDOWN_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// `POST /v1/admin/shutdown`（admin，min_scope_for 钉死）：请求守护进程优雅停机。
+/// 回 202 后 main 的 graceful_shutdown future 完成 → 干净退出。调用方（desktop
+/// 侧车退出）仍应等待 + 硬 kill 兜底，故此处不等退出、只触发。
+async fn admin_shutdown() -> Response {
+    SHUTDOWN_NOTIFY.notify_one();
+    (StatusCode::ACCEPTED, Json(json!({ "shutting_down": true }))).into_response()
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
@@ -122,6 +137,10 @@ pub fn router(state: AppState) -> Router {
         // Streamable HTTP MCP（issue #8）：任意 MCP 宿主免子进程直挂；
         // 同一 rmcp 服务与工具面，POST/GET(SSE)/DELETE 由服务内部分派
         .route_service("/mcp", crate::mcp::CogmemMcp::http_service(state.clone()))
+        // 优雅停机关闭（G6④）：desktop 侧车退出请求 daemon 走 ctrl_c 同一条优雅
+        // 路径，替代硬 kill。admin 档；仅回环可达，admin 令牌本已握全权，停机是
+        // 其中破坏最小的一项（daemon 由 desktop/标志文件自动重起）。
+        .route("/v1/admin/shutdown", post(admin_shutdown))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,

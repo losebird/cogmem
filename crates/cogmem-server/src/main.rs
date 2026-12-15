@@ -105,8 +105,12 @@ async fn main() -> AnResult<()> {
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutdown signal received");
+            // ctrl_c（手动/终端）或 admin 优雅停机端点（desktop 侧车退出，G6④）
+            // 二者任一触发同一优雅退出路径。
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => tracing::info!("shutdown signal received"),
+                _ = routes::SHUTDOWN_NOTIFY.notified() => tracing::info!("admin shutdown requested"),
+            }
         })
         .await
         .context("server error")?;

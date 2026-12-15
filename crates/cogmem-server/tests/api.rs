@@ -108,6 +108,35 @@ async fn missing_token_is_401() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// G6④ 优雅停机端点鉴权门禁：admin 202 / read_only 403 / 无令牌 401。
+/// handler 只 notify 全局触发器（oneshot 测试无 graceful_shutdown future 在等，
+/// permit 无人消费、无害），不断言进程真退出——退出行为由活体核对。
+#[tokio::test]
+async fn admin_shutdown_endpoint_scope_gating() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let ro = env.state.tokens.read_only_token().to_string();
+
+    let resp = router(env.state.clone())
+        .oneshot(req("POST", "/v1/admin/shutdown", Some(&admin), None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let resp = router(env.state.clone())
+        .oneshot(req("POST", "/v1/admin/shutdown", Some(&ro), None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = router(env.state.clone())
+        .oneshot(req("POST", "/v1/admin/shutdown", None, None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 #[tokio::test]
 async fn read_only_token_cannot_observe() {
     let env = test_env();

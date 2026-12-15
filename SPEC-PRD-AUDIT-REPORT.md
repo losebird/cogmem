@@ -2146,3 +2146,40 @@ token 重种只覆盖 desktop 壳（浏览器标签为手动边界）；match �
 变化（连接器引入业务实体形态）时再评；(b) 重定义语义不采。本波不写代码。
 
 **验证**：全量套件 **448/0**；core entity_extract 19/0（+1 新测试）。
+
+---
+
+## 产品十问后续 · 生产 watcher 启动 + last_scan 可观测性根因修（2026-12-15，「把生产 watcher 启动了吧」）
+
+**现场**：`POST /v1/threads/watcher/start` 返回 running=true、标志文件
+`watcher.running` 落盘（重启自动恢复契约成立），但 `status.last_scan` 持续
+为 null——watcher 在扫，状态面看不见。
+
+**根因**：`WatcherCtl::start()` 周期循环调 `periodic_scan(&engine)`（裸
+`scan_once`，报告即弃），只有 `run_scan()` 把报告写入 `ctl.last`；「手动触发
+与周期循环共用」的注释名不副实——周期结果永不落 status。属可观测性陷阱：
+扫描真的在跑，运维面无法确认。
+
+**修复（surgical）**：`ctl` 字段改 `Arc<Mutex<CtlState>>`；扫描逻辑提取为
+`run_scan_with(ctl, engine)`（busy 互斥 + 报告落位不变），`run_scan` 与周期
+循环共用同一实现；裸 `periodic_scan` 删除（本次改动产生的孤儿）。
+
+**回归测试** `watcher_start_records_last_scan`：REST start → 轮询 status →
+断言 last_scan 为扫描报告（scanned/imported ≥ 1、errors 空、at 时间戳）+
+标志文件 start 写/stop 删。扫描根经 watcher.rs 文档明示的 env 覆盖缝钉到
+临时目录——否则注册表默认扫真实用户 profile（首版测试因此 10s 超时且非
+闭包，已改闭包）。edition 2024 下 `set_var` 为 unsafe fn；本二进制内无
+其他测试读该两变量、唯一读者是本测试启动的 watcher 线程，竞态面封闭。
+
+**活体（生产换装）**：mv-aside 绕 MCP 进程锁重建 release（新鲜度核对：
+新 exe 13:18 > 旧 00:23）；进程表核对后杀旧 daemon 49220、起新 43992/
+端口 64632。**标志文件自动恢复生效**——未手动 start，watcher 自行
+running=true；首扫落位 `last_scan={scanned:89, imported:0, updated:1,
+unchanged:88, errors:[], at:05:19:13Z}`（89 = 56 claude + 33 codex 与
+profile 会话文件数吻合；updated=1 为窗口内仍在写入的会话）。换装后进程表
+复核：仅新 daemon + 会话 MCP（43592 --mcp 旧镜像至宿主重启，既有接受项），
+无野侧车；desktop 45996 经 WebView2（49160）已自动重连 64632（6 条
+ESTABLISHED 实证），无需重开。
+
+**验证**：全量套件 **449/0**（37 二进制，+1）；workspace check（default +
+otlp）0 警告。

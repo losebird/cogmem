@@ -4,7 +4,7 @@
 //! Actor 闭包（单写者铁律）。能力分级见 `auth::min_scope_for`：GET 只读档，
 //! 其余（导入/导出/删除/批量/watcher 控制）admin 档。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -424,47 +424,31 @@ struct CtlState {
 /// watcher 控制器：挂在 AppState 上，REST 启停/扫描/状态。
 pub struct WatcherCtl {
     engine: Engine,
-    ctl: Mutex<CtlState>,
+    ctl: Arc<Mutex<CtlState>>,
 }
 
 impl WatcherCtl {
     pub fn new(engine: Engine) -> Self {
         Self {
             engine,
-            ctl: Mutex::new(CtlState {
+            ctl: Arc::new(Mutex::new(CtlState {
                 running: false,
                 busy: false,
                 stop: None,
                 handle: None,
                 last: None,
-            }),
+            })),
         }
     }
 
     /// 同步执行一次增量扫描（手动触发与周期循环共用）。
     pub fn run_scan(&self) -> CoreResult<ScanReport> {
-        {
-            let mut c = self.lock();
-            if c.busy {
-                return Err(CogMemError::Conflict("scan already in progress".into()));
-            }
-            c.busy = true;
-        }
-        let registry = watcher::default_registry();
-        let res = watcher::scan_once(&self.engine, &registry);
-        {
-            let mut c = self.lock();
-            c.busy = false;
-            if let Ok(rep) = &res {
-                c.last = Some(rep.clone());
-            }
-        }
-        res
+        run_scan_with(&self.ctl, &self.engine)
     }
 
     /// 启动周期 watcher（幂等：已运行直接返回）。立即先扫一次。
     pub fn start(&self) -> CoreResult<()> {
-        let (engine, rx) = {
+        let (engine, rx, ctl) = {
             let mut c = self.lock();
             if c.running {
                 return Ok(());
@@ -472,13 +456,15 @@ impl WatcherCtl {
             let (tx, rx): (Sender<()>, Receiver<()>) = mpsc::channel();
             c.stop = Some(tx);
             c.running = true;
-            (self.engine.clone(), rx)
+            (self.engine.clone(), rx, self.ctl.clone())
         };
         let handle = std::thread::Builder::new()
             .name("cogmem-watcher".into())
             .spawn(move || loop {
-                // 启动即扫一次，随后按周期扫描；stop 通道断开/收到即退出
-                let _ = periodic_scan(&engine);
+                // 启动即扫一次，随后按周期扫描；stop 通道断开/收到即退出。
+                // 走 run_scan_with 而非裸扫描：周期结果必须落 ctl.last，
+                // 否则 status 的 last_scan 永远为空（可观测性陷阱）。
+                let _ = run_scan_with(&ctl, &engine);
                 match rx.recv_timeout(Duration::from_secs(WATCHER_INTERVAL_SECS)) {
                     Ok(()) => break,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -530,10 +516,25 @@ impl WatcherCtl {
     }
 }
 
-fn periodic_scan(engine: &Engine) -> CoreResult<()> {
+/// 扫描一次并把结果记入共享状态（手动触发与周期循环共用同一实现）。
+fn run_scan_with(ctl: &Mutex<CtlState>, engine: &Engine) -> CoreResult<ScanReport> {
+    {
+        let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+        if c.busy {
+            return Err(CogMemError::Conflict("scan already in progress".into()));
+        }
+        c.busy = true;
+    }
     let registry = watcher::default_registry();
-    watcher::scan_once(engine, &registry)?;
-    Ok(())
+    let res = watcher::scan_once(engine, &registry);
+    {
+        let mut c = ctl.lock().unwrap_or_else(|e| e.into_inner());
+        c.busy = false;
+        if let Ok(rep) = &res {
+            c.last = Some(rep.clone());
+        }
+    }
+    res
 }
 
 /// `GET /v1/threads/watcher/status`

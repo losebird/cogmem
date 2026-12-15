@@ -151,6 +151,15 @@ rm -rf "$VHOME"
 清理删除实例与 scratch 状态，**不删证据**。`.verify-evidence/` 下的文件必须存活。
 清理后 `ls .verify-evidence/` 确认一下。
 
+## 控制台全量审计（回归入口）
+
+改动 `packages/ui-kit`（前端）或怀疑 `/ui` 控制台回归时，跑全量审计：视图级 17 视图逐个
+渲染/加载/报错采集 + 动作级写/交互流触发并验证效果。方法与踩坑（首启向导竞态、按钮标签、
+受控输入、隔离稀疏≠损坏）见 [`features/console-audit.md`](features/console-audit.md)；
+可复跑 CDP 脚本在 [`scripts/`](scripts/)。**视图级可跑生产（只读导航），动作级只跑隔离
+实例**（会变更数据）。
+
 ## Helpers
 
-无附带脚本——上面的 `sed` 取值与 `curl` 配方就是全部所需，已内联在本文件里可直接复制。
+ad-hoc 验证无需脚本——上面的 `sed` 取值与 `curl` 配方已内联可直接复制。控制台全量审计的
+CDP 回归脚本在 [`scripts/`](scripts/)（入口见上节与 [`features/console-audit.md`](features/console-audit.md)）。

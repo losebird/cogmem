@@ -2252,18 +2252,19 @@ G4/G5/G6 已收口仍列作历史条目）。本节为唯一权威
 - 触发后动作：按 SPEC §3.2.1 接 rig-core 草稿生成；确定性启发式保留为
   fallback/fail-soft 口径。
 
-**T4. daemon 换装带 origin_uri 透传 + 召回 instrumentation（2026-12-15 用户拍板 defer）**
-- 现状：生产 daemon（51988）是两件事之前的构建：① `origin_uri` 透传——CLI propose 会被归因
-  缺省 `note://desktop` 而非 `cli://agent`（`/v1/search` 与 `/v1/memories/propose` 路由都在、
-  功能正常）；② 召回 instrumentation（`last_accessed_at` 随检索 bump，commit `94c1ee7`——
-  此前该列仅 INSERT 赋值、检索不更新，「真被召回」不可测）。**两件事都待换装才生效**。
-- 触发条件：下次 daemon/MCP 自然重启（用户拍板 piggyback，不单折腾换装）。
-- 触发后动作：release 重建 cogmem.exe（带 ①origin_uri + ②召回 instrumentation；mv-aside 绕
-  会话 MCP 的 exe 锁，见记忆 `cogmem-llm-embeddings-topology`）→ 换装 → CLI propose 归因变回
-  `cli://agent` + `last_accessed_at` 开始随检索更新（消费效用可测）。
-- 关联：CLI+skill Tier 1（commit `ba80f14`；cogmem-cli 部署 `E:\Program Files\CogMem\bin\` +
-  用户 PATH）；召回 instrumentation commit `94c1ee7`；记忆 `cogmem-cli-deployment`；
-  效用验证波记档（本报告末尾）。
+**T4. daemon 换装带 origin_uri 透传 + 召回 instrumentation（2026-12-15 已收口）**
+- **收口（2026-12-15 会话重启后执行）**：MCP 换新进程（50872）即触发条件，随即换装——
+  mv-aside 绕锁（`cogmem.exe.pre-t4`）→ release 重建 cogmem.exe（35,660,288 B @20:19，
+  新鲜度核对晚于 .pre-t4）→ 停旧 daemon 51988 → 起新 daemon **40356/63955**（health OK，
+  embedding+llm configured）。活体验证（隔离新二进制实例，不污染生产）：origin_uri
+  round-trip **True**（`cli://t4verify` 持久化）+ 召回 bump **True**（search 后
+  last_accessed 12:20:13.417→.452，after>created）。生产 40356 跑新二进制 → 两件事生效：
+  CLI propose 归因 `cli://agent`、`last_accessed_at` 随检索更新（消费效用可测）。
+- 残留（瞬态）：`.pre-t4` 备份被在跑 MCP 50872 持句柄（delete-pending），下次会话重启回收；
+  `.pre-g6` 已回收（旧 MCP 43592 退出）。desktop 未运行，用户重开即 attach 40356。
+- 历史（原 defer 依据）：用户拍板 piggyback 下次 daemon/MCP 重启；会话重启（MCP 新进程）
+  即触发，故本波执行。关联：CLI+skill `ba80f14`、召回 instrumentation `94c1ee7`、
+  记忆 `cogmem-cli-deployment`、效用验证波记档（本报告末尾）。
 
 **T5. exact-gist 残余排序 nuance（trace 挤占 top10 假设）**（2026-12-15 效用波立账）
 - 现状：exact-gist 查询仍有 ~20%（非 muted 口径）目标不进 top10。建议3 诊断已证伪前缀碰撞/

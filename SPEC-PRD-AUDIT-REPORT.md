@@ -2417,3 +2417,30 @@ G6 四项验证缺口：②（checkpoint 持锁阻塞写者）属设计属性、
 desktop request）；workspace check（default + otlp）**0 警告**；desktop bin 链接通过
 （仅余既有 rsrc 注记）。证据 `.verify-evidence/2026-12-14-boundary-fixes/`：
 `g6_shutdown_live.txt` / `g6close_suite.txt`。
+
+### 部署（2026-12-15 续，用户拍板「部署吧，让③④生效」）
+
+- **构建**：mv-aside 旧 cogmem.exe（`.pre-g6`）→ `cargo build --release -p cogmem-server
+  -p cogmem-desktop`（rc=0，5m56s；仅余既有 rsrc 注记）。新 cogmem.exe 35,628,032 B /
+  cogmem-desktop.exe 4,339,200 B。
+- **daemon 换装**：进程表核对 43992 CommandLine（target/release/cogmem.exe，非 --mcp）后杀
+  → 起新 daemon **51988/61150**。活体核对：`/v1/health` 200；**④ 端点在位**——无令牌
+  `POST /v1/admin/shutdown` → **401**（路由注册且需鉴权，非 404；**全程未用 admin 令牌**，
+  绝不触发真停生产）；watcher 标志文件自动恢复 running=true、last_scan
+  {scanned:89,updated:1,errors:[]}。换装后进程表复核：仅新 daemon + MCP 43592（--mcp
+  旧镜像，未动），无野侧车。
+- **desktop 更新（E:-only，二进制级）**：核对 45996 CommandLine（E:\Program Files\CogMem\
+  cogmem-desktop.exe）后杀 → 拷新 cogmem-desktop.exe + cogmem.exe（侧车）入
+  `E:\Program Files\CogMem\`（4,339,200 / 35,628,032 B，均 14:36）→ 重启 desktop **49964**，
+  attach 新 daemon（无 spawn 侧车 = attach 模式确认）。**未走安装包重装**——规避
+  currentUser 默认落 `C:\AppData\Local` 的风险、严守用户「只装 E 盘」令；二进制级替换对
+  「只改 Rust 壳、无 UI 资产变更」的桌面壳功能等价（WebView2Loader/uninstall/注册表不动）。
+- **安装包工件重打**：更新 externalBin 侧车（`binaries/cogmem-x86_64-pc-windows-gnu.exe`
+  ← 新 cogmem.exe）→ `tauri build --bundles nsis`（rc=0，1m18s）→
+  `target/release/bundle/nsis/CogMem_0.1.0_x64-setup.exe`（11.90 MiB，含 ③④）。工件与
+  运行实例一致；**未运行安装包**（运行实例已由二进制更新，避免重装 dir 风险）。
+- **验证边界（如实）**：④ 端点活体已证（隔离 daemon 202+优雅自退 rc=0；生产 401 门禁）；
+  ④ desktop→端点集成的报文形态有单测，但 **spawn 模式端到端**（desktop 退出优雅停其
+  spawn 的侧车）未对生产活体触发（当前 attach 模式，触发需 disrupt daemon）；③ 模态框
+  阻塞，未活体触发（编译+链接为证）。
+- MCP 43592 仍旧镜像（至宿主重启）；`.pre-g6` 旧 exe 备份待 MCP 退出后可删（delete-pending）。

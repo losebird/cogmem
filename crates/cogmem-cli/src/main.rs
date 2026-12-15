@@ -50,6 +50,54 @@ enum Cmd {
         #[arg(long, default_value = "default")]
         workspace: String,
     },
+    /// 记忆检索（MCP `memory_search` 的 CLI fallback，经 daemon REST /v1/search）。
+    /// 中文查询走 `--query-file`/`--query-stdin` 绕开 Windows argv 的 GBK 转码坑；
+    /// 位置参数仅 ASCII 便捷用。MCP 可用时一律优先 MCP（结构化、无编码坑）。
+    Search {
+        /// 查询文本（位置参数，ASCII 便捷）
+        query: Option<String>,
+        /// 从 UTF-8 文件读查询（中文安全：先 Write 工具落文件）
+        #[arg(long)]
+        query_file: Option<PathBuf>,
+        /// 从 stdin 读查询（UTF-8）
+        #[arg(long)]
+        query_stdin: bool,
+        /// 返回条数上限
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// 工作区（默认 default）
+        #[arg(long, default_value = "default")]
+        workspace: String,
+        /// fast（缺省，BM25）| deep（标签/gist 扩展召回 + LLM 重排，缺凭据零 LLM 降级）
+        #[arg(long, default_value = "fast")]
+        mode: String,
+        /// 总时限（毫秒，默认 20000；deep 含 LLM 重排稍慢）
+        #[arg(long, default_value_t = 20000)]
+        timeout_ms: u64,
+    },
+    /// 提案一条记忆（MCP `memory_propose` 的 CLI fallback，经 daemon REST
+    /// /v1/memories/propose）：落 draft 进批审摘要队列，写返回即检索可见、带 draft
+    /// 标记；agent/CLI 无直接生效权（批准在控制台/admin）。中文走 `--gist-file`/
+    /// `--gist-stdin`。
+    Propose {
+        /// 记忆正文（位置参数，ASCII 便捷）
+        gist: Option<String>,
+        /// 从 UTF-8 文件读正文（中文安全）
+        #[arg(long)]
+        gist_file: Option<PathBuf>,
+        /// 从 stdin 读正文（UTF-8）
+        #[arg(long)]
+        gist_stdin: bool,
+        /// 来源 URI（默认 cli://agent）
+        #[arg(long, default_value = "cli://agent")]
+        origin: String,
+        /// 工作区（默认 default）
+        #[arg(long, default_value = "default")]
+        workspace: String,
+        /// 总时限（毫秒，默认 10000）
+        #[arg(long, default_value_t = 10000)]
+        timeout_ms: u64,
+    },
     /// 写入 LLM 凭据（双路由）：key 从 stdin 读入，绝不回显、绝不入日志
     LlmSetup {
         /// 供应商：deepseek | anthropic
@@ -170,6 +218,149 @@ fn run_recall(home: &std::path::Path, timeout_ms: u64, workspace: &str) -> Resul
     Ok(())
 }
 
+// ── search / propose：MCP 的 CLI fallback（经 daemon REST） ────────────
+//
+// MCP 可用时一律优先 MCP（结构化返回、无 argv 编码坑）；本组子命令是
+// 非 MCP 宿主 / 脚本场景的等价路径。中文输入经 `--*-file`/`--*-stdin`
+// 传入（UTF-8），绕开 Windows 原生命令行对非 ASCII argv 的 GBK 转码。
+
+/// 百分号编码（UTF-8 字节 → `%XX`，保留 RFC 3986 unreserved）：search query
+/// 入 URL 用。daemon 侧 axum Query 解码还原。
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 输入解析优先级：`--*-file`（UTF-8 文件）> `--*-stdin`（stdin）> 位置参数。
+/// 位置参数仅 ASCII 便捷（Windows argv GBK 坑）；中文必须走 file/stdin。
+fn read_input(
+    positional: Option<String>,
+    file: Option<&PathBuf>,
+    from_stdin: bool,
+    label: &str,
+) -> Result<String> {
+    use std::io::Read;
+    if let Some(p) = file {
+        let s = std::fs::read_to_string(p)
+            .with_context(|| format!("read {label} file {}", p.display()))?;
+        return Ok(s.trim().to_string());
+    }
+    if from_stdin {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        return Ok(s.trim().to_string());
+    }
+    match positional {
+        Some(q) if !q.trim().is_empty() => Ok(q.trim().to_string()),
+        _ => anyhow::bail!(
+            "缺 {label} 输入：位置参数（ASCII 便捷）或 --{label}-file / --{label}-stdin（中文安全）"
+        ),
+    }
+}
+
+/// 手写最小 HTTP/1.1 POST（JSON body，仅 127.0.0.1、无 TLS）——同 `http_get`
+/// 形态，复用 parse-chain 的零依赖裸 TcpStream 路径与响应解析。
+fn http_post(port: u16, token: &str, path: &str, body: &str, timeout: Duration) -> Result<String> {
+    use std::io::{Read, Write};
+    let addr = ("127.0.0.1", port).to_socket_addrs()?.next().context("resolve loopback")?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_millis(500)))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {token}\r\naccept: application/json\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.as_bytes().len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.set_read_timeout(Some(timeout))?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    cogmem_parse_chain::parse_http_response(&buf)
+}
+
+/// `search`：GET /v1/search → 打印命中（lifecycle/trust_tier/ref_id/score/snippet）。
+fn run_search(
+    home: &std::path::Path,
+    query: &str,
+    limit: usize,
+    workspace: &str,
+    mode: &str,
+    timeout_ms: u64,
+) -> Result<()> {
+    let (port, token) = read_runtime(home)
+        .context("daemon 未运行（无 runtime.json）；先 `cogmem-cli start`")?;
+    let path = format!(
+        "/v1/search?q={}&limit={}&workspace_id={}&mode={}",
+        percent_encode(query),
+        limit,
+        percent_encode(workspace),
+        percent_encode(mode),
+    );
+    let body = http_get(port, &token, &path, Duration::from_millis(timeout_ms))?;
+    let v: serde_json::Value = serde_json::from_str(&body)?;
+    let hits = v["hits"].as_array().cloned().unwrap_or_default();
+    let mode_s = v["mode"].as_str().unwrap_or(mode);
+    let degraded = v["degraded"].as_bool().unwrap_or(false);
+    println!("search: {} hits（mode={mode_s}{}）", hits.len(), if degraded { ", degraded" } else { "" });
+    for (i, h) in hits.iter().enumerate() {
+        let ref_id = h["ref_id"].as_str().unwrap_or("?");
+        let kind = h["kind"].as_str().unwrap_or("?");
+        let life = h["lifecycle"].as_str().unwrap_or("?");
+        let trust = h["trust_tier"].as_str().unwrap_or("?");
+        let rank = h["rank"].as_f64().unwrap_or(0.0);
+        let snippet = h["snippet"].as_str().unwrap_or("");
+        let snippet1: String = snippet.chars().take(120).collect();
+        println!(
+            "{}. [{life}|{trust}|{kind}] {ref_id}  score={rank:.3}",
+            i + 1
+        );
+        if !snippet1.trim().is_empty() {
+            println!("   {snippet1}");
+        }
+        // 溯源（摄取文件名 / 跨区桥接 / 实体锚定）仅在有值时追加一行
+        let src = h["source"]
+            .as_str()
+            .or_else(|| h["via_bridge"].as_str())
+            .or_else(|| h["via_entity"].as_str());
+        if let Some(s) = src {
+            println!("   via: {s}");
+        }
+    }
+    Ok(())
+}
+
+/// `propose`：POST /v1/memories/propose → 打印 unit_id + draft 状态。
+fn run_propose(
+    home: &std::path::Path,
+    gist: &str,
+    origin: &str,
+    workspace: &str,
+    timeout_ms: u64,
+) -> Result<()> {
+    let (port, token) = read_runtime(home)
+        .context("daemon 未运行（无 runtime.json）；先 `cogmem-cli start`")?;
+    let body = serde_json::json!({
+        "gist": gist,
+        "origin_uri": origin,
+        "workspace_id": workspace,
+    })
+    .to_string();
+    let resp = http_post(port, &token, "/v1/memories/propose", &body, Duration::from_millis(timeout_ms))?;
+    let v: serde_json::Value = serde_json::from_str(&resp)?;
+    println!(
+        "proposed: unit_id={} state={}",
+        v["unit_id"].as_str().unwrap_or("?"),
+        v["state"].as_str().unwrap_or("?")
+    );
+    println!("（draft 进批审队列；写返回即检索可见，agent/CLI 无直接生效权——批准在控制台/admin）");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let home = resolve_home(args.home)?;
@@ -229,6 +420,29 @@ fn main() -> Result<()> {
             timeout_ms,
             workspace,
         } => run_recall(&home, timeout_ms, &workspace),
+        Cmd::Search {
+            query,
+            query_file,
+            query_stdin,
+            limit,
+            workspace,
+            mode,
+            timeout_ms,
+        } => {
+            let q = read_input(query, query_file.as_ref(), query_stdin, "query")?;
+            run_search(&home, &q, limit, &workspace, &mode, timeout_ms)
+        }
+        Cmd::Propose {
+            gist,
+            gist_file,
+            gist_stdin,
+            origin,
+            workspace,
+            timeout_ms,
+        } => {
+            let g = read_input(gist, gist_file.as_ref(), gist_stdin, "gist")?;
+            run_propose(&home, &g, &origin, &workspace, timeout_ms)
+        }
         Cmd::LlmSetup {
             provider,
             reflex_model,
@@ -503,6 +717,99 @@ mod tests {
         handle.join().unwrap();
         let cached = std::fs::read_to_string(dir.join("cache").join("today.md")).unwrap();
         assert_eq!(cached, "live today");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn percent_encode_unreserved_passthrough_and_utf8() {
+        // RFC 3986 unreserved 直通；空格/保留字与 UTF-8 中文逐字节编码
+        assert_eq!(percent_encode("abc-123_._~"), "abc-123_._~");
+        assert_eq!(percent_encode("hello world"), "hello%20world");
+        assert_eq!(percent_encode("a&b=c"), "a%26b%3Dc");
+        assert_eq!(percent_encode("中"), "%E4%B8%AD");
+    }
+
+    #[test]
+    fn read_input_prefers_file_then_positional() {
+        let dir = std::env::temp_dir().join(format!("cogmem-cli-input-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("q.txt");
+        std::fs::write(&f, "  from file  ").unwrap();
+        // file 优先于 positional，且 trim
+        assert_eq!(
+            read_input(Some("pos".into()), Some(&f), false, "query").unwrap(),
+            "from file"
+        );
+        // 无 file/stdin → positional
+        assert_eq!(read_input(Some("pos".into()), None, false, "query").unwrap(), "pos");
+        // 皆空 → 报错（提示用 --query-file/--query-stdin）
+        let e = read_input(None, None, false, "query").unwrap_err();
+        assert!(e.to_string().contains("query-file"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_propose_posts_gist_and_reads_unit_id() {
+        // 本地 TcpListener 扮演 daemon：验证 POST 路径/头/body + unit_id 解析
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("POST /v1/memories/propose HTTP/1.1"), "{req}");
+            assert!(req.contains("content-type: application/json"), "{req}");
+            assert!(req.contains("REST-cli-propose-gist"), "{req}");
+            let body = br#"{"ok":true,"unit_id":"su_x1","state":"draft"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.write_all(body).unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("cogmem-cli-propose-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("runtime.json"),
+            serde_json::json!({"port": port, "auth_token": "t"}).to_string(),
+        )
+        .unwrap();
+        run_propose(&dir, "REST-cli-propose-gist", "cli://test", "default", 2000).unwrap();
+        handle.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_search_encodes_query_and_reads_hits() {
+        // 验证 query 百分号编码入 URL + 命中解析不 panic
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("GET /v1/search?q="), "{req}");
+            assert!(req.contains("q=hello%20world"), "{req}");
+            let body = br#"{"hits":[{"kind":"semantic","ref_id":"su_1","workspace_id":"default","snippet":"snip","rank":1.5,"trust_tier":"verified_memory","lifecycle":"active"}],"mode":"fast","degraded":false}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.write_all(body).unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("cogmem-cli-search-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("runtime.json"),
+            serde_json::json!({"port": port, "auth_token": "t"}).to_string(),
+        )
+        .unwrap();
+        run_search(&dir, "hello world", 10, "default", "fast", 2000).unwrap();
+        handle.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

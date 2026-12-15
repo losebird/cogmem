@@ -523,16 +523,26 @@ struct ProposeBody {
     #[serde(default)]
     workspace_id: Option<String>,
     gist: String,
+    /// 来源 URI（可选）：缺省 `note://desktop`（omni 捕获条「记一笔」）；
+    /// `cogmem-cli propose` 等 fallback 客户端传自己的来源（如 `cli://agent`）
+    /// 以保留正确溯源归因。
+    #[serde(default)]
+    origin_uri: Option<String>,
 }
 
 /// `POST /v1/memories/propose` — 快记捕获（omni 捕获条「记一笔」）：落 draft
 /// 进批审队列（提议语义：写返回即检索可见带 draft 标记，批准经批审；RYOW）。
+/// 同为 MCP `memory_propose` / `cogmem-cli propose` 的 REST parity 入口。
 async fn propose_note(State(state): State<AppState>, Json(body): Json<ProposeBody>) -> Response {
     let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
     let engine = state.engine.clone();
     let gist = body.gist;
+    let origin = body
+        .origin_uri
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "note://desktop".to_string());
     let fut = tokio::task::spawn_blocking(move || {
-        engine.writer().propose_memory(&ws, &gist, "note://desktop")
+        engine.writer().propose_memory(&ws, &gist, &origin)
     });
     match fut.await {
         Ok(Ok(id)) => (StatusCode::OK, Json(json!({ "unit_id": id, "state": "draft" }))).into_response(),

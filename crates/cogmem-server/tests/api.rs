@@ -1553,6 +1553,112 @@ async fn propose_memory_is_searchable_as_draft_ryow() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// `POST /v1/memories/propose`（桌面「记一笔」快记捕获，同为 MCP
+/// `memory_propose` / `cogmem-cli propose` 的 REST parity 入口）：门禁
+/// admin 200 / read_only 403 / 无令牌 401；admin 提案落 draft 且 RYOW 即可检索；
+/// `origin_uri` 透传持久化（CLI 来源 `cli://test`）且桌面缺省仍为 `note://desktop`。
+/// 核心写路径已由 `propose_memory_is_searchable_as_draft_ryow` 证明，此测专抓
+/// **路由接线**：门禁、响应形状、workspace/origin 透传（DB 读回断言）。
+#[tokio::test]
+async fn memories_propose_route_gating_and_ryow() {
+    let env = test_env();
+    let app = router(env.state.clone());
+    let admin = env.state.tokens.admin_token().to_string();
+    let ro = env.state.tokens.read_only_token().to_string();
+
+    // read_only → 403（/v1/memories/* 需 admin）
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/propose",
+            Some(&ro),
+            None,
+            Some(json!({"gist": "x", "workspace_id": "ws-rp"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // 无令牌 → 401
+    let r = app
+        .clone()
+        .oneshot(req("POST", "/v1/memories/propose", None, None, Some(json!({"gist": "x"}))))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // admin + origin_uri → 200 + unit_id/state=draft
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/propose",
+            Some(&admin),
+            None,
+            Some(json!({
+                "gist": "REST propose lands draft for cli fallback",
+                "workspace_id": "ws-rp",
+                "origin_uri": "cli://test"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["state"], json!("draft"), "{v}");
+    let unit_id = v["unit_id"].as_str().expect("unit_id").to_string();
+    assert!(unit_id.starts_with("su_"), "{unit_id}");
+
+    // RYOW：写返回即可检索、带 draft 标记（证明路由把 workspace 透传给了写者）
+    let hits = {
+        let conn = env.state.engine.read_conn().unwrap();
+        cogmem_core::store::backup::search(&conn, "ws-rp", "REST", None).unwrap()
+    };
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].lifecycle, "draft");
+
+    // origin_uri 透传：CLI 来源被持久化（非 note://desktop）
+    let origin_stored: String = {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT origin_uri FROM semantic_units WHERE id = ?1",
+            rusqlite::params![unit_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(origin_stored, "cli://test");
+
+    // 桌面后向兼容：不带 origin_uri → 缺省 note://desktop
+    let r = app
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/v1/memories/propose",
+            Some(&admin),
+            None,
+            Some(json!({"gist": "desktop note default origin", "workspace_id": "ws-rp-def"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v2 = body_json(r).await;
+    let unit_id2 = v2["unit_id"].as_str().expect("unit_id2").to_string();
+    let origin2: String = {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT origin_uri FROM semantic_units WHERE id = ?1",
+            rusqlite::params![unit_id2],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(origin2, "note://desktop");
+
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 // ── P2 记忆视图（列表 / 批量 preview+commit / 409 / 幂等 / 10k p95） ────
 
 /// 直插语义单元（测试种子；列齐 NOT NULL 无默认者）。

@@ -2183,3 +2183,61 @@ ESTABLISHED 实证），无需重开。
 
 **验证**：全量套件 **449/0**（37 二进制，+1）；workspace check（default +
 otlp）0 警告。
+
+---
+
+## 在册挂账与阻塞项台账（2026-12-15 整理，替代分散口头清单）
+
+当日全部可自主项收口后，在册非待办项收敛为两类五件。本节为唯一权威
+清单；性质不同的「既有接受项」（family-B 乱码 76 格、desktop `.rsrc merge
+failure` 注记、skill queue auto-source zeroing、会话 MCP 旧镜像至宿主重启）
+与「验证缺口」（local-embed windows-gnu 不可验、boundary_live.txt 逐字重建、
+生产活动 tab 截图未滚动）散见各波次记档，不在此列。
+
+### 一、外部阻塞（解除条件不在本仓库）
+
+**B1. A6 fde-x-desktop 宿主适配**
+- 现状：`adapters/fde-x-desktop/` 仅 BLUEPRINT.md（37 行）；SPEC §5.2 的
+  删 dsh-semantic-os、挂二进制、状态条监听均未实施。宿主仓库不在本机。
+- 已做的替代验证（2026-12-12 拍板）：Claude Code 全活体（挂载形态/工具面
+  11 项/observe hook E2E/daemon 重启透明）；Antigravity 协议级 + paste-ready
+  工件（`adapters/antigravity/`）；`scripts/host-adapters-e2e.py` 全绿。
+  「多宿主接入」产品主张已有双宿主实证；缺的只是 fde-x-desktop 专项。
+- 连带挂账：**C17** rule_fields diff 门控（`ActionAdvicesBanner.tsx:9-10`）
+  ——diff 数据源在宿主确认抽屉，props 契约未定，现在实现属推测性代码。
+- 解除条件：宿主仓库可达（本机或可克隆）。
+- 解除后动作：按 BLUEPRINT 实施 SPEC §5.2 → C17 diff 门控随宿主抽屉
+  数据源落地 → 补专项活体。
+
+**B2. CI/Release 终审**
+- 现状：`.github/workflows/ci.yml` + `release.yml` 在库；GitHub 账户计费
+  阻断，Actions 不跑。
+- 解除条件：用户处理账户 billing。
+- 解除后动作：触发两 workflow 跑终审；亦是 B3 的前置。
+
+**B3. mac/linux 交叉打包验收**
+- 现状：本机仅 Windows；交叉打包验收依赖外部 CI（被 B2 阻塞）。
+- 解除条件：B2 解除（或另有 mac/linux 机器）。
+- 解除后动作：CI 产物核对 + 平台冒烟。
+
+### 二、触发式挂账（有明确触发条件，触发前无从做起）
+
+**T1. 实体/对象级图谱边**（2026-12-15 按 (a) 关闭）
+- 关闭依据：生产库只读探针证伪前提——`world_objects` 是飞书表 schema
+  （name=表 token）非业务实体实例；实体名与对象 display_name/aliases 重叠
+  **0**（精确与子串口径皆 0）；`object_type` 轴无注册表、自由文本。按原
+  方案实施会产出猜测语义且 0 条边。
+- 触发条件：对象库存变化——连接器引入业务实体形态的对象。
+- 触发后动作：重跑同一只读探针（重叠率口径）；匹配面 >0 则出实施设计
+  （object_type 精确匹配对象名）送审，仍为 0 则维持关闭。备选 (b)（对象
+  =业务实体时的 same_as 边，需连接器对象形态变更）当时不采，触发时一并重评。
+
+**T2. 认识论 L2（附和归因）**（2026-12-12 评估挂账；L1 已实施+存量回填）
+- 挂账依据：全库裸肯定 user 消息 213 条，进 distill_candidates **0** 条
+  ——judge 结构性拒绝裸附和人档，L2 在记忆层无物可检。
+- 触发条件（替代「缓行等证据」）：① judge 开始放行短肯定（裸肯定候选
+  转化率 >0）；或 ② 附和归因需求出现在检索/线程层（ContextPack 区分
+  「用户主张」vs「助手报告」命中来源）。
+- 触发后动作：① 成立按记忆层原方案实施；② 成立 redesign 为检索层标签。
+  证据：`.verify-evidence/2026-12-12-l2-echo-eval.md`（gitignore 内）、
+  `EPISTEMIC-LAYER-PROPOSAL.md` 评估结果节。

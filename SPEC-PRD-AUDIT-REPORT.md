@@ -2547,3 +2547,25 @@ round-trip + RYOW + 负向探针 PASS。部署：`cogmem-cli.exe` → `E:\Progra
 **验证与清理**：全量套件 459/0（37 二进制）；workspace check 0 警告。生产 daemon 51988
 全程未波及；隔离实例与含 token 的临时 Chrome profile 全清；证据
 `.verify-evidence/2026-12-15-console-audit/` + `-action-audit/`（gitignored）。
+
+---
+
+## 效用验证波（2026-12-15，只读）：CogMem「真的有用吗」
+
+功能验证（能不能用）之外的效用验证（有没有用）。方法：生产库只读挖掘（sqlite mode=ro）+
+REST 只读检索 eval；不写、不打印 token/gist。详见 `.verify-evidence/2026-12-15-utility/`。
+
+- **消费信号真实**：批审 approved 4 / rejected 1、distill accepted 56 / rejected 13（~80% 判
+  有用）；semantic_units active 257 / removed 48 / 无 draft 积压；traces:units = 14.1（管道
+  选择性：多数 trace 不成记忆，by design）。
+- **召回消费曾不可测 → 已补 instrumentation**：`last_accessed_at` 仅 INSERT 赋值、检索从不更新
+  （效用报告发现「真被召回」不可测）；补 `/v1/search` 命中 bump（commit `94c1ee7`，测试
+  `search_bumps_last_accessed_for_consumption_metric`）。生效待 daemon 换装（与 T4 同 ride）。
+- **检索相关性**：fast 部分短语 recall@5 ~35-38%；**deep 92-96%（MRR 0.94）**→ deep 是有效
+  检索路径（使用侧建议：agent 默认 deep）。负向精确性 90%（查 A 不污染进 B，不误导）。
+- **建议3（exact-gist 前缀碰撞/近重复→去重）证伪**：dup content_sha256=0、eval collision=0；
+  exact-gist 漏召回主因 muted 排除（by design，active&muted=16）+ 残余排序 nuance（非碰撞）
+  → **不做去重/排序修正代码改动**（无碰撞可去重；dup gist 仅 2 组，手动去重生产属破坏性、
+  收益微小）。残余排序 nuance 若日后追另立命题（先查 trace 挤占 top10）。
+- **边界**：强因果「有用」（记忆→任务结果变好）离线给不了铁证，需 A/B（context-pack 有/无）
+  或纵向 dogfood。

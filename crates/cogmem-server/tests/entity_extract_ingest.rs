@@ -371,3 +371,129 @@ async fn no_llm_ingest_succeeds_without_extraction() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+    /// v2 回填限流收口（2026-12-14）：抽取并发受进程级信号量封顶
+    /// （EXTRACT_MAX_CONCURRENCY=2，backfill 与摄取钩子共用）。mock 网关每次
+    /// complete 持 250ms 并记并发峰值：6 文档 fire-and-forget 并发——无限流
+    /// 峰值会是 6；限流后峰值必须 ≤2，且 6 文档最终全锚定（限流是背压非拒绝）。
+    #[tokio::test]
+    async fn extraction_concurrency_capped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let inflight = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (fi, pk) = (inflight.clone(), peak.clone());
+        // 每连接一线程：串行 accept 会让并发计数失真（客户端并发持连接、
+        // 监听线程却逐个处理 → 峰值恒 1，测不出封顶）
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (fi, pk) = (fi.clone(), pk.clone());
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut stream = stream;
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while stream.read(&mut byte).map(|n| n > 0).unwrap_or(false) {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    let clen: usize = head_str
+                        .lines()
+                        .find(|l| l.starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if clen > 0 {
+                        let mut b = vec![0u8; clen];
+                        let _ = stream.read_exact(&mut b);
+                    }
+                    let n = fi.fetch_add(1, Ordering::SeqCst) + 1;
+                    pk.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    fi.fetch_sub(1, Ordering::SeqCst);
+                    let resp = json!({
+                        "id": "chatcmpl-ext", "object": "chat.completion", "created": 0, "model": "m-ext",
+                        "choices": [{"index": 0, "message": {"role": "assistant",
+                            "content": "[{\"name\":\"伍培境\",\"type\":\"人\"},{\"name\":\"卷屋科技\",\"type\":\"组织\"}]"},
+                            "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    });
+                    let resp_bytes = serde_json::to_vec(&resp).unwrap();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        resp_bytes.len()
+                    );
+                    let _ = stream.write_all(&resp_bytes);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("cogmem-cap-test-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("credentials.json"),
+            json!({
+                "provider": "custom", "api_key": "k-test",
+                "reflex_model": "m-ext", "synthesis_model": "m-ext", "rerank": false,
+                "base_url": format!("http://127.0.0.1:{port}/v1"), "bearer_auth": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let engine = Engine::open(&dir).expect("engine");
+        let tokens = TokenSet::load_or_create(&dir).expect("tokens");
+        let state = AppState::new(engine, tokens);
+        assert!(state.llm.is_some(), "credentials must build router");
+        let app = router(state.clone());
+
+        for i in 0..6 {
+            // 内容互异：摄取层按内容哈希去重幂等，近同文档会合并成 1 单元
+            let md = format!("# 文档{i}\n伍培境在卷屋科技讲了 AI Agent，记录编号 {i}。\n");
+            let resp = app
+                .clone()
+                .oneshot(ingest_req(&state, &format!("doc{i}.md"), &md))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = body_json(resp).await;
+        }
+        // 候全 6 文档锚定（2 实体 × 6 单元 = 12 锚定边；限流下排队不拒绝）
+        let ws = state.default_workspace();
+        let mut edges = 0;
+        for _ in 0..2400 {
+            if let Ok(conn) = state.engine.read_conn() {
+                edges = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM cognitive_edges
+                         WHERE workspace_id=?1 AND edge_family='ontology_anchor'",
+                        rusqlite::params![ws],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if edges == 12 {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (units, ents) = if let Ok(conn) = state.engine.read_conn() {
+            let u: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM semantic_units WHERE workspace_id=?1 AND unit_type='context'",
+                rusqlite::params![ws], |r| r.get(0)).unwrap_or(-1);
+            let e: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM canonical_entities", [], |r| r.get(0)).unwrap_or(-1);
+            (u, e)
+        } else { (-1, -1) };
+        eprintln!("DIAG edges={edges} units={units} entities={ents} peak={}", peak.load(Ordering::SeqCst));
+        assert_eq!(edges, 12, "6 文档必须最终全锚定（限流是背压非拒绝）");
+        let p = peak.load(Ordering::SeqCst);
+        assert!(
+            p >= 1 && p <= 2,
+            "抽取并发峰值必须 ≤2（实际 {p}）；无限流时会是 6"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }

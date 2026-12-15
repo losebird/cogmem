@@ -83,9 +83,7 @@ fn main() {
                 .context("构造控制台 URL")?;
             // token 交接：控制台 api.ts 从 localStorage 读 `cogmem.token`；
             // 初始化脚本先于页面脚本执行，把 runtime.json 的 admin token 种进去。
-            let token_js = serde_json::to_string(&token).expect("token 序列化为 JSON 字符串");
-            let script =
-                format!("try{{localStorage.setItem('cogmem.token',{token_js});}}catch(_){{}}");
+            let script = reseed_script(&token);
             let win = tauri::webview::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -97,8 +95,15 @@ fn main() {
             .build()
             .context("创建主窗口")?;
             // 重启透明：watcher 线程跟随 daemon 重启（端口变化/短暂断连自动重连）；
-            // 兼做侧车退场判定（见 spawn_watcher）
-            spawn_watcher(home.clone(), port, win.clone(), setup_slot, child_pid);
+            // 兼做侧车退场判定与 token 重种（见 spawn_watcher）
+            spawn_watcher(
+                home.clone(),
+                port,
+                win.clone(),
+                setup_slot,
+                child_pid,
+                token.clone(),
+            );
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -170,18 +175,34 @@ pub fn watch_action(
 /// 导航 webview（端口变化跟新端口；down→up 重载；连续断连上状态页）。
 /// token 不重种：初始化脚本随每个新文档重跑（携带启动 token；tokens.json
 /// 跨重启稳定——token 再生不跟随，边界见审计报告）。
+/// token 重种判定（纯函数，单测覆盖）：runtime.json 的 auth_token 与 webview
+/// 已种的不一致 → 重种（tokens.json 丢失再生场景：daemon 重启换 token，
+/// 长驻文档的 localStorage 旧 token 会 401 到死；v2 token 再生跟随收口）。
+pub fn token_reseed_needed(seeded: &str, current: &str) -> bool {
+    seeded != current
+}
+
+/// 重种脚本：token 经 JSON 序列化再入 JS 字符串字面量，防引号/反斜杠/换行
+///  breakout（单测覆盖转义正确性）。初始化脚本与 watcher 重种共用同一函数。
+pub fn reseed_script(token: &str) -> String {
+    let t = serde_json::to_string(token).expect("token 序列化为 JSON 字符串");
+    format!("try{{localStorage.setItem('cogmem.token',{t});}}catch(_){{}}")
+}
+
 fn spawn_watcher(
     home: PathBuf,
     initial_port: u16,
     win: tauri::WebviewWindow,
     sidecar_slot: Arc<Mutex<Option<Child>>>,
     child_pid: Option<u32>,
+    seeded_token: String,
 ) {
     std::thread::spawn(move || {
         let mut current_port = initial_port;
         let mut prev_up = true;
         let mut showing_status = false;
         let mut down_streak = 0u32;
+        let mut seeded_token = seeded_token;
         loop {
             std::thread::sleep(Duration::from_millis(1500));
             let rt = read_runtime(&home);
@@ -189,6 +210,14 @@ fn spawn_watcher(
                 .as_ref()
                 .map(|rt| pid_alive(rt.pid) && health_ok(rt.port))
                 .unwrap_or(false);
+            // token 再生跟随：auth_token 变化即重种 webview localStorage
+            if let Some(rt) = rt.as_ref() {
+                if token_reseed_needed(&seeded_token, &rt.auth_token) {
+                    let _ = win.eval(&reseed_script(&rt.auth_token));
+                    seeded_token = rt.auth_token.clone();
+                    eprintln!("[cogmem-desktop] token 已重种：runtime.json auth_token 变化");
+                }
+            }
             // 侧车退场（野旧 daemon 事故根因）：活体所有者易主后本壳侧车即共库
             // 野进程——退场；webview 由下方 Navigate 逻辑跟新所有者
             if should_retire_sidecar(up, child_pid, rt.as_ref().map(|rt| rt.pid)) {
@@ -535,6 +564,21 @@ mod tests {
         assert!(!should_retire_sidecar(false, Some(48452), Some(49404)));
         // 无 runtime.json 记录：不退场
         assert!(!should_retire_sidecar(true, Some(48452), None));
+    }
+
+    #[test]
+    fn token_reseed_decision_and_script_escaping() {
+        // 判定：不一致重种、一致不动
+        assert!(token_reseed_needed("cgm_old", "cgm_new"));
+        assert!(!token_reseed_needed("cgm_same", "cgm_same"));
+        // 转义：引号/反斜杠/换行不得 breakout JS 字符串字面量
+        let evil = "a\"b\\c\nd";
+        let s = reseed_script(evil);
+        assert!(s.contains(r#"\"b"#), "quote must be escaped: {s}");
+        assert!(s.contains(r"\\c"), "backslash must be escaped: {s}");
+        assert!(!s.contains('\n'), "raw newline must not reach script: {s}");
+        // 脚本形态与初始化脚本契约一致（localStorage 键名）
+        assert!(s.contains("localStorage.setItem('cogmem.token'"));
     }
 
     #[test]

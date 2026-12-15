@@ -54,6 +54,9 @@ pub const MIGRATIONS_INPUT_ARTIFACT: &str =
     include_str!("../../../../migrations/012_input_artifact.sql");
 pub const MIGRATIONS_SKILL_TRIGGER_EMB: &str =
     include_str!("../../../../migrations/013_skill_trigger_embedding.sql");
+/// 实体匹配索引增量迁移：v2 match_entities 索引化收口（幂等 DDL；编号 014）。
+pub const MIGRATIONS_ENTITY_MATCH_INDEX: &str =
+    include_str!("../../../../migrations/014_entity_match_index.sql");
 
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
@@ -108,6 +111,8 @@ impl Engine {
             if has_skill_emb == 0 {
                 conn.execute_batch(MIGRATIONS_SKILL_TRIGGER_EMB)?;
             }
+            // 014 CREATE INDEX IF NOT EXISTS（幂等）：实体匹配索引。
+            conn.execute_batch(MIGRATIONS_ENTITY_MATCH_INDEX)?;
             super::backup::ensure_search_table(&conn)?;
         }
 

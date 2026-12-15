@@ -2232,6 +2232,16 @@ async fn run_markdown_ingest(
 /// 8——抽取是增强、不阻断摄取）；有 LLM → spawn 后台任务从文档单元抽实体并
 /// 锚定（ontology_anchor 边）。失败仅日志、不影响摄取结果（摄取已提交）。
 /// 也被 graph 的实体回填端点复用（`crate::graph::backfill_entities`）。
+/// 抽取 LLM 并发上限（v2 回填限流收口，2026-12-14）：backfill 与摄取钩子
+/// 逐文档 fire-and-forget 一个任务——文档量级化后网关被无界并发打；进程级
+/// 信号量封顶并发 `complete` 调用，超额排队（背压而非拒绝，行为小规模不变）。
+const EXTRACT_MAX_CONCURRENCY: usize = 2;
+
+fn extract_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(EXTRACT_MAX_CONCURRENCY))
+}
+
 pub(crate) fn spawn_entity_extraction(state: &AppState, ws: &str, filename: &str) {
     if state.llm.is_none() {
         return;
@@ -2240,6 +2250,7 @@ pub(crate) fn spawn_entity_extraction(state: &AppState, ws: &str, filename: &str
     let ws = ws.to_string();
     let filename = filename.to_string();
     tokio::spawn(async move {
+        let _permit = extract_semaphore().acquire().await; // 限流：封顶并发抽取
         run_entity_extraction(st, ws, filename).await;
     });
 }

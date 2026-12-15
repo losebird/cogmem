@@ -2586,3 +2586,37 @@ REST 只读检索 eval；不写、不打印 token/gist。详见 `.verify-evidenc
   收益微小）。残余排序 nuance 若日后追另立命题（先查 trace 挤占 top10）。
 - **边界**：强因果「有用」（记忆→任务结果变好）离线给不了铁证，需 A/B（context-pack 有/无）
   或纵向 dogfood。
+
+---
+
+## 文档原文：查看还原 → 源路径链接 + 一键打开（2026-12-15/16，用户拍板 A+B1+C）
+
+「查看原文」（commit `399cd1d`，块还原）引出语义追问：原文不应该是导入之前的文档吗？
+查证事实：摄取管线解析→**写前脱敏（铁律 1）**→分块，**原文从未入库**（注册表无原文列、
+artifacts 只服务 trace 卸载、二进制文档解析出的本就非原文）。用户拍板改**链接而非复制**：
+登记源文件路径 + daemon 侧 ShellExecute 打开（commit `a8ee74d`，已推）。
+
+- **机制选型**：daemon 跑在用户机器上 → 由它打开原文，浏览器控制台与桌面壳（WebView2 远程
+  URL，IPC 安全面大）两面通用、零新依赖（裸 FFI ShellExecuteW，同桌面壳 MessageBoxW 哲学）。
+  否决 Tauri shell 插件路线（新依赖 + 远程 IPC 安全面不成比例）。
+- **A（路径有来源）**：迁移 015 `ingested_documents.source_path`（ALTER 非幂等，pragma 守卫
+  同 012）；`DocMeta.source_path`（serde default，视觉续跑旧快照可还原）；注册表 upsert
+  **COALESCE 保旧路径**（重摄取不带路径不丢登记）。`cogmem-cli ingest <path>`：CLI 是
+  唯一能自动带绝对路径的摄取入口（手写 base64，RFC 4648 向量单测）。
+- **B1（控制台上传补录）**：浏览器文件选择器**拿不到路径**（安全模型只给文件名）→ 资料视图
+  源路径列 + 「补录/改路径」内联输入（set-path 端点，admin）。
+- **C（一键打开）**：`POST /v1/ingest/documents/open`（admin）：读注册表路径 → 校验存在 →
+  ShellExecute。未登记/路径已不存在 → 400 清晰拒绝、**不弹任何东西**（单测覆盖负向）。
+- **验证**：core/api/cli 单测全绿（backup vector_fusion 测试库补 015）；隔离活体全链路 PASS
+  ——open 真打开取证：VS Code 进程 23:20:05 起（恰为探测时刻；本机 .txt 关联 = VSCode.txt，
+  非 notepad）；CLI ingest 注册表落路径核对。生产换装（daemon 4148/58028，detached 重启——
+  首次 run_in_background 起被后台任务时限杀）后复验：新 bundle `index-Bmgirsf0.js`、
+  015 生效（列表带 source_path）、open 门控 400、raw 端点回归 200、进程表无野（MCP 25540
+  未波及）。CLI 部署 `E:\Program Files\CogMem\bin\`，安装目录旧侧车 cogmem.exe 同步换新。
+- **如实边界**：① 存量文档（含 Claude-Code 指南）当时未存路径，**无从回填**——仅手动补录
+  可补，或重导走 CLI；② 打开的是**链接**：文件被移动/删除 → open 清晰 400，不追朔；
+  ③ 信任面：open 为 admin 档，持 admin token 者即可让 daemon 在本机起关联应用——与既有
+  摄取/忘记同信任级，已记档；④ 原文仍不入库（铁律 1 不变），「查看原文」（块还原、脱敏、
+  approximate）与「打开原文」（真原文、系统应用）并存，语义各自如实标注。
+- **备份残注**：换装窗口 `target/release/cogmem.exe.pre-sp`（旧 daemon 44812 与 MCP 25540
+  曾从该路径运行）——MCP 句柄未释放前 delete-pending，下次会话重启回收（同 `.pre-t4` 形态）。

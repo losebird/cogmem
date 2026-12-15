@@ -637,6 +637,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS).unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        conn.execute_batch(crate::store::db::MIGRATIONS_DOC_SOURCE_PATH).unwrap();
         conn.execute_batch(crate::store::db::MIGRATIONS_EMBED).unwrap();
         ensure_search_table(&conn).unwrap();
         use crate::store::projection::ProjectionEngine as _;

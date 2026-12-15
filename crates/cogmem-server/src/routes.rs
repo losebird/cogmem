@@ -93,6 +93,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/ingest/documents", get(list_documents))
         .route("/v1/ingest/documents/units", get(document_units))
         .route("/v1/ingest/documents/raw", get(document_raw))
+        .route("/v1/ingest/documents/set-path", post(set_document_path))
+        .route("/v1/ingest/documents/open", post(open_document))
         .route("/v1/ingest/documents/forget", post(forget_document))
         .route("/v1/ingest/tasks/{id}", get(ingest_task_status))
         // SSE 事件流（issue #2）：实时流 + 游标轮询
@@ -1489,7 +1491,8 @@ async fn list_documents(State(state): State<AppState>, Query(q): Query<Documents
                     MAX(semantic_units.created_at) AS last,
                     MAX(d.status) AS dstatus,
                     MAX(d.effective_from) AS dfrom,
-                    MAX(d.effective_to) AS dto
+                    MAX(d.effective_to) AS dto,
+                    MAX(d.source_path) AS dsrc
                FROM semantic_units
                LEFT JOIN ingested_documents d
                       ON d.workspace_id = semantic_units.workspace_id
@@ -1504,6 +1507,7 @@ async fn list_documents(State(state): State<AppState>, Query(q): Query<Documents
                 let status_raw: Option<String> = r.get(3)?;
                 let from: Option<String> = r.get(4)?;
                 let to: Option<String> = r.get(5)?;
+                let src: Option<String> = r.get(6)?;
                 let status = match status_raw.as_deref() {
                     Some("superseded") => "superseded",
                     Some(_) => {
@@ -1525,6 +1529,7 @@ async fn list_documents(State(state): State<AppState>, Query(q): Query<Documents
                     "status": status,
                     "effective_from": from,
                     "effective_to": to,
+                    "source_path": src.filter(|s| !s.trim().is_empty()),
                 }))
             })?
             .filter_map(|r| r.ok())
@@ -1646,6 +1651,94 @@ async fn document_raw(
 }
 
 #[derive(Deserialize)]
+struct SetPathBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    filename: String,
+    /// 源文件绝对路径（trim 后非空；登记到 ingested_documents.source_path）
+    source_path: String,
+}
+
+/// `POST /v1/ingest/documents/set-path` — 补录/修改源路径（admin，2026-12-15
+/// 原文链接功能 B1）：控制台上传拿不到路径（浏览器安全模型），用户手动粘贴原文
+/// 绝对路径登记，供「打开原文」。注册表行缺失（009 前旧数据）→ 清晰拒绝。
+async fn set_document_path(State(state): State<AppState>, Json(body): Json<SetPathBody>) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let filename = body.filename.trim().to_string();
+    let source_path = body.source_path.trim().to_string();
+    if filename.is_empty() {
+        return err(CogMemError::Invalid("filename is required".into()));
+    }
+    if source_path.is_empty() {
+        return err(CogMemError::Invalid("source_path is required".into()));
+    }
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || {
+        engine.writer().write_json(move |conn| {
+            let now = cogmem_core::store::actor::now_rfc3339();
+            let updated = conn.execute(
+                "UPDATE ingested_documents SET source_path = ?3, updated_at = ?4
+                  WHERE workspace_id = ?1 AND filename = ?2",
+                rusqlite::params![ws, filename, source_path, now],
+            )?;
+            if updated == 0 {
+                return Err(CogMemError::Invalid(format!(
+                    "no registered document for {filename} (nothing to set-path)"
+                )));
+            }
+            Ok(json!({ "filename": filename, "source_path": source_path, "updated": updated }))
+        })
+    });
+    json_task_result(fut).await
+}
+
+#[derive(Deserialize)]
+struct OpenBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    filename: String,
+}
+
+/// `POST /v1/ingest/documents/open` — 打开原文（admin，2026-12-15 原文链接
+/// 功能 C「一键打开」）：取注册表 source_path，校验存在后经 daemon 侧
+/// ShellExecute 用系统默认应用打开。原文不入库（铁律 1 脱敏），只登记路径——
+/// 打开的是用户磁盘上的真原文。未登记路径 / 路径已不存在 → 清晰拒绝（不弹）。
+async fn open_document(State(state): State<AppState>, Json(body): Json<OpenBody>) -> Response {
+    let ws = body.workspace_id.unwrap_or_else(|| state.default_workspace());
+    let filename = body.filename.trim().to_string();
+    if filename.is_empty() {
+        return err(CogMemError::Invalid("filename is required".into()));
+    }
+    let engine = state.engine.clone();
+    let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, CogMemError> {
+        // 读路径（只读连接，不经写者——打开文件不是库写操作）
+        let conn = engine.read_conn()?;
+        let src: Option<String> = conn
+            .query_row(
+                "SELECT source_path FROM ingested_documents
+                  WHERE workspace_id = ?1 AND filename = ?2",
+                rusqlite::params![ws, filename],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let Some(path) = src.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            return Err(CogMemError::Invalid(format!(
+                "no source path registered for {filename} — ingest via CLI or set-path first"
+            )));
+        };
+        if !std::path::Path::new(&path).exists() {
+            return Err(CogMemError::Invalid(format!(
+                "source path no longer exists: {path}"
+            )));
+        }
+        crate::launcher::open_path(&path).map_err(CogMemError::Invalid)?;
+        Ok(json!({ "filename": filename, "opened": path }))
+    });
+    json_task_result(fut).await
+}
+
+#[derive(Deserialize)]
 struct ForgetBody {
     #[serde(default)]
     workspace_id: Option<String>,
@@ -1732,6 +1825,10 @@ struct IngestBody {
     /// 废止替代的旧文档（id 或 filename → 旧文档 superseded）
     #[serde(default)]
     supersedes: Option<String>,
+    /// 源文件路径（2026-12-15 原文链接功能）：CLI ingest 自动携带；控制台上传
+    /// 拿不到路径（浏览器安全模型）→ 资料视图手动补录（set-path 端点）。
+    #[serde(default)]
+    source_path: Option<String>,
 }
 
 /// `POST /v1/ingest/document` — 文档摄取（admin；语料强制 untrusted_corpus）。
@@ -1748,6 +1845,7 @@ async fn ingest_document(
         effective_from,
         effective_to,
         supersedes,
+        source_path,
     } = body;
     // 生效期日期在边界归一（检索屏蔽是字典序比较，混时区偏移会破坏序）
     let effective_from = match normalize_effective_date(effective_from, "effective_from") {
@@ -1758,6 +1856,10 @@ async fn ingest_document(
         Ok(v) => v,
         Err(e) => return err(e),
     };
+    // 源路径边界归一：trim，空 = 未提供（重摄取时 COALESCE 保旧值）
+    let source_path = source_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let ws = workspace_id.unwrap_or_else(|| state.default_workspace());
     let ext = filename
         .rsplit_once('.')
@@ -1775,6 +1877,7 @@ async fn ingest_document(
                 effective_to,
                 supersedes,
                 origin: Some("vlm".into()),
+                source_path: source_path.clone(),
             },
         )
         .await;
@@ -1792,6 +1895,7 @@ async fn ingest_document(
                     effective_to,
                     supersedes,
                     origin: Some("parser-service".into()),
+                    source_path,
                 },
             )
             .await;
@@ -1802,6 +1906,7 @@ async fn ingest_document(
         effective_to,
         supersedes,
         origin: Some("local".into()),
+        source_path,
     };
     let engine = state.engine.clone();
     let extract_ws = ws.clone();

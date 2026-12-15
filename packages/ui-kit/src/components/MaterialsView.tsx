@@ -14,6 +14,9 @@ interface DocRow {
   status?: string;
   effective_from?: string | null;
   effective_to?: string | null;
+  /** 源文件路径（2026-12-15 原文链接功能）：CLI 摄取自动登记 / 手动补录；
+      打开原文据此经 daemon ShellExecute 打开真原文 */
+  source_path?: string | null;
 }
 
 const STATUS_STYLE: Record<string, string> = {
@@ -69,6 +72,12 @@ export default function MaterialsView(): ReactElement {
   // 查看原文（2026-12-15 功能补全）：由记忆块还原（/v1/ingest/documents/raw）
   const [viewOrig, setViewOrig] = useState<string | null>(null);
   const [original, setOriginal] = useState<string | null>(null);
+  // 打开原文（2026-12-15 原文链接功能 C）：daemon 侧 ShellExecute 打开真原文
+  const [openBusy, setOpenBusy] = useState<string | null>(null);
+  // 补录源路径（B1）：控制台上传无路径，手动粘贴登记（set-path 端点）
+  const [setPathFor, setSetPathFor] = useState<string | null>(null);
+  const [setPathVal, setSetPathVal] = useState("");
+  const [setPathBusy, setSetPathBusy] = useState(false);
 
   const toggleDrill = (filename: string) => {
     if (expanded === filename) {
@@ -100,6 +109,56 @@ export default function MaterialsView(): ReactElement {
       )
       .then((v: { content?: string }) => setOriginal(v.content ?? ""))
       .catch(() => setOriginal(""));
+  };
+
+  // 打开原文：经 daemon 用系统默认应用打开登记的源文件（真原文，非还原）
+  const openOriginal = (filename: string) => {
+    setOpenBusy(filename);
+    api
+      .post("/v1/ingest/documents/open", { workspace_id: getWs(), filename })
+      .then(() => setNotice({ tone: "neutral", text: t("materials.open.done") }))
+      .catch((e: Error) =>
+        setNotice({
+          tone: "danger",
+          text: `${t("materials.open.fail")}: ${String(e.message ?? e)}`,
+        }),
+      )
+      .finally(() => setOpenBusy(null));
+  };
+
+  // 补录源路径：粘贴绝对路径登记（B1）。已有路径时同入口改路径。
+  const toggleSetPath = (filename: string, current: string | null | undefined) => {
+    if (setPathFor === filename) {
+      setSetPathFor(null);
+      setSetPathVal("");
+      return;
+    }
+    setSetPathFor(filename);
+    setSetPathVal(current ?? "");
+  };
+  const saveSetPath = (filename: string) => {
+    const p = setPathVal.trim();
+    if (!p) return;
+    setSetPathBusy(true);
+    api
+      .post("/v1/ingest/documents/set-path", {
+        workspace_id: getWs(),
+        filename,
+        source_path: p,
+      })
+      .then(() => {
+        setNotice({ tone: "neutral", text: t("materials.setpath.ok") });
+        setSetPathFor(null);
+        setSetPathVal("");
+        load();
+      })
+      .catch((e: Error) =>
+        setNotice({
+          tone: "danger",
+          text: `${t("materials.setpath.fail")}: ${String(e.message ?? e)}`,
+        }),
+      )
+      .finally(() => setSetPathBusy(false));
   };
 
   const doForget = (filename: string) => {
@@ -283,6 +342,7 @@ export default function MaterialsView(): ReactElement {
               <th className="py-1.5 font-medium">{t("materials.col.status")}</th>
               <th className="py-1.5 font-medium">{t("materials.col.chunks")}</th>
               <th className="py-1.5 font-medium">{t("materials.col.last")}</th>
+              <th className="py-1.5 font-medium">{t("materials.col.source")}</th>
               <th className="py-1.5 font-medium">{t("materials.col.actions")}</th>
             </tr>
           </thead>
@@ -309,6 +369,50 @@ export default function MaterialsView(): ReactElement {
                 <td className="py-2 font-mono">{d.chunks}</td>
                 <td className="py-2 font-mono text-[var(--muted)]">
                   {(d.last_ingested ?? "").slice(0, 19).replace("T", " ")}
+                </td>
+                {/* 源路径（2026-12-15 原文链接功能）：有路径 → 显示 + 打开原文；
+                    无路径（控制台上传拿不到）→ 补录入口（B1 手动登记） */}
+                <td className="py-2">
+                  <div className="flex items-center gap-1.5">
+                    {d.source_path ? (
+                      <>
+                        <span
+                          className="max-w-40 truncate text-[10px] text-[var(--muted)]"
+                          title={d.source_path}
+                        >
+                          {d.source_path}
+                        </span>
+                        <button
+                          className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)] disabled:opacity-50"
+                          title={t("materials.open.hint")}
+                          disabled={openBusy === d.filename}
+                          onClick={() => openOriginal(d.filename)}
+                        >
+                          {t("materials.open")}
+                        </button>
+                        <button
+                          className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                          title={t("materials.setpath.hint")}
+                          onClick={() => toggleSetPath(d.filename, d.source_path)}
+                        >
+                          {t("materials.setpath")}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[10px] text-[var(--muted)]">
+                          {t("materials.source.none")}
+                        </span>
+                        <button
+                          className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                          title={t("materials.setpath.hint")}
+                          onClick={() => toggleSetPath(d.filename, null)}
+                        >
+                          {t("materials.setpath")}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </td>
                 <td className="py-2">
                   <div className="flex items-center gap-1.5">
@@ -359,9 +463,45 @@ export default function MaterialsView(): ReactElement {
                   </div>
                 </td>
               </tr>
+              {setPathFor === d.filename && (
+                <tr>
+                  <td colSpan={6} className="bg-[var(--hover)] px-3 py-2">
+                    <div className="mb-1 text-[10px] text-[var(--muted)]">
+                      {t("materials.setpath.hint")}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        className="min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--fg)]"
+                        value={setPathVal}
+                        placeholder={t("materials.setpath.placeholder")}
+                        onChange={(e) => setSetPathVal(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") saveSetPath(d.filename);
+                        }}
+                      />
+                      <button
+                        className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)] disabled:opacity-50"
+                        disabled={setPathBusy || setPathVal.trim().length === 0}
+                        onClick={() => saveSetPath(d.filename)}
+                      >
+                        {t("materials.setpath.save")}
+                      </button>
+                      <button
+                        className="px-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--fg)]"
+                        onClick={() => {
+                          setSetPathFor(null);
+                          setSetPathVal("");
+                        }}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              )}
               {expanded === d.filename && (
                 <tr>
-                  <td colSpan={5} className="bg-[var(--hover)] px-3 py-2">
+                  <td colSpan={6} className="bg-[var(--hover)] px-3 py-2">
                     {units === null ? (
                       <Spinner />
                     ) : units.length === 0 ? (
@@ -400,7 +540,7 @@ export default function MaterialsView(): ReactElement {
               )}
               {viewOrig === d.filename && (
                 <tr>
-                  <td colSpan={5} className="bg-[var(--hover)] px-3 py-2">
+                  <td colSpan={6} className="bg-[var(--hover)] px-3 py-2">
                     <div className="mb-1 text-[10px] text-[var(--muted)]">
                       {t("materials.orig.note")}
                     </div>

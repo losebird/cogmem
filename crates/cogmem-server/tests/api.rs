@@ -1739,6 +1739,133 @@ async fn documents_raw_reconstructs_from_chunks() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// 源路径功能（2026-12-15 原文链接 A+B1+C）：摄取携带 source_path → 列表
+/// 透出；set-path 补录（read_only 403 门控）；open 只服务已登记且存在的路径
+/// ——不存在路径 400 清晰拒绝、不弹应用（真「打开」的正向在隔离活体实例验证，
+/// 单测不做会弹用户桌面窗口的动作）。
+#[tokio::test]
+async fn documents_source_path_setpath_and_open_gating() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let ro = env.state.tokens.read_only_token().to_string();
+    let md_b64 = "IyBSQVdET0MtVElUTEUKClJBV0RPQy1TRUNUSU9OLU9ORSBib2R5IHRleHQuCgojIyBTdWIKClJBV0RPQy1TRUNUSU9OLVRXTyBib2R5Lgo=";
+    // 摄取携带 source_path（CLI ingest 的形态）
+    let p = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/document",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-sp", "filename": "srcdoc.md", "content_base64": md_b64,
+                        "source_path": "Z:\\nowhere\\srcdoc-original.md"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(p.status(), StatusCode::OK);
+
+    let list_sp = |st: AppState, tok: String| {
+        router(st).oneshot(req(
+            "GET",
+            "/v1/ingest/documents?workspace_id=ws-sp",
+            Some(&tok),
+            None,
+            None,
+        ))
+    };
+    // 列表透出 source_path（read_only 可读）
+    let l = list_sp(env.state.clone(), ro.clone()).await.unwrap();
+    assert_eq!(l.status(), StatusCode::OK);
+    let v = body_json(l).await;
+    let docs = v["documents"].as_array().unwrap().clone();
+    let row = docs.iter().find(|d| d["filename"] == "srcdoc.md").expect("row");
+    assert_eq!(
+        row["source_path"],
+        json!("Z:\\nowhere\\srcdoc-original.md"),
+        "{row}"
+    );
+
+    // set-path：read_only 403 门控；admin 补录成功且列表跟随
+    let g = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/documents/set-path",
+            Some(&ro),
+            None,
+            Some(json!({"workspace_id": "ws-sp", "filename": "srcdoc.md", "source_path": "E:\\x.md"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(g.status(), StatusCode::FORBIDDEN);
+    let s = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/documents/set-path",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-sp", "filename": "srcdoc.md", "source_path": "E:\\y\\srcdoc.md"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(s.status(), StatusCode::OK);
+    let l2 = list_sp(env.state.clone(), ro.clone()).await.unwrap();
+    let v2 = body_json(l2).await;
+    let row2 = v2["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["filename"] == "srcdoc.md")
+        .expect("row");
+    assert_eq!(row2["source_path"], json!("E:\\y\\srcdoc.md"), "{row2}");
+
+    // open：read_only 403 门控
+    let g2 = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/documents/open",
+            Some(&ro),
+            None,
+            Some(json!({"workspace_id": "ws-sp", "filename": "srcdoc.md"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(g2.status(), StatusCode::FORBIDDEN);
+    // open 未登记文档 → 400 清晰错误
+    let o1 = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/documents/open",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-sp", "filename": "nosuch.md"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(o1.status(), StatusCode::BAD_REQUEST);
+    let e1 = body_json(o1).await;
+    assert!(
+        e1["error"].as_str().unwrap().contains("no source path"),
+        "{e1}"
+    );
+    // open 已登记但路径不存在 → 400（不弹应用）
+    let o2 = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/ingest/documents/open",
+            Some(&admin),
+            None,
+            Some(json!({"workspace_id": "ws-sp", "filename": "srcdoc.md"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(o2.status(), StatusCode::BAD_REQUEST);
+    let e2 = body_json(o2).await;
+    assert!(
+        e2["error"].as_str().unwrap().contains("no longer exists"),
+        "{e2}"
+    );
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 // ── P2 记忆视图（列表 / 批量 preview+commit / 409 / 幂等 / 10k p95） ────
 
 /// 直插语义单元（测试种子；列齐 NOT NULL 无默认者）。

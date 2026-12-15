@@ -11,6 +11,7 @@ pub mod embed_api;
 pub mod events;
 pub mod graph;
 pub mod ingest_tasks;
+pub mod launcher;
 pub mod mcp;
 pub mod memories;
 pub mod parse_chain_watch;

@@ -40,6 +40,12 @@ pub struct DocMeta {
     pub supersedes: Option<String>,
     /// 摄取来源：'local' | 'parser-service' | 'vlm'
     pub origin: Option<String>,
+    /// 源文件路径（2026-12-15 原文链接功能）：原文不入库（铁律 1 脱敏），
+    /// 只登记路径，「打开原文」经 daemon ShellExecute 打开。CLI ingest 自动
+    /// 携带绝对路径；控制台上传拿不到路径（浏览器安全模型）→ 手动补录。
+    /// `#[serde(default)]`：视觉任务 meta_json 旧快照（无此字段）可还原。
+    #[serde(default)]
+    pub source_path: Option<String>,
 }
 
 /// 摄取一份文档（无治理元数据）。`bytes` 为原始文件内容。
@@ -190,28 +196,30 @@ fn upsert_document_registry(
         .ok();
     // 同 filename 重摄取复用原 id（chunk 关联不漂移）
     let doc_id = existing.unwrap_or_else(|| format!("doc_{}", ulid::Ulid::new()));
-    let (from, to, sup, origin) = match meta {
+    let (from, to, sup, origin, src) = match meta {
         Some(m) => (
             m.effective_from.clone(),
             m.effective_to.clone(),
             m.supersedes.clone(),
             m.origin.clone().unwrap_or_else(|| "local".into()),
+            m.source_path.clone(),
         ),
-        None => (None, None, None, "local".to_string()),
+        None => (None, None, None, "local".to_string(), None),
     };
     conn.execute(
         "INSERT INTO ingested_documents
            (id, workspace_id, filename, status, effective_from, effective_to,
-            supersedes_id, origin, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?8)
+            supersedes_id, origin, source_path, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, ?9)
          ON CONFLICT(workspace_id, filename) DO UPDATE SET
            status = 'active',
            effective_from = excluded.effective_from,
            effective_to = excluded.effective_to,
            supersedes_id = excluded.supersedes_id,
            origin = excluded.origin,
+           source_path = COALESCE(excluded.source_path, ingested_documents.source_path),
            updated_at = excluded.updated_at",
-        params![doc_id, workspace_id, filename, from, to, sup, origin, now],
+        params![doc_id, workspace_id, filename, from, to, sup, origin, src, now],
     )?;
     Ok(doc_id)
 }
@@ -291,6 +299,7 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::store::db::MIGRATIONS).unwrap();
         c.execute_batch(crate::store::db::MIGRATIONS_DOCS).unwrap();
+        c.execute_batch(crate::store::db::MIGRATIONS_DOC_SOURCE_PATH).unwrap();
         c
     }
 
@@ -549,6 +558,57 @@ mod tests {
         let md = "## 卷屋科技 五十倍说明\n\n第一段内容卷屋科技 五十倍卷屋科技 五十倍。\n\n## 卷屋科技 五十倍说明\n\n第二段内容卷屋科技 五十倍卷屋科技 五十倍。\n";
         let rep = ingest_document(&mut c, "ws", "s.md", md.as_bytes(), "t", &mut outbox).unwrap();
         assert_eq!(rep.inserted, 2, "{:?}", rep);
+    }
+
+    /// 源路径登记（2026-12-15 原文链接功能）：摄取携带 source_path → 注册表
+    /// 落列；重摄取不带路径 → COALESCE 保旧值（已登记路径不因重导丢失）；
+    /// 带新路径 → 更新。
+    #[test]
+    fn source_path_is_registered_and_preserved_on_reingest() {
+        let mut c = conn();
+        let md = "# 源路径\n\n源路径关键词 srctp 正文。\n";
+        let mut outbox = Vec::new();
+        let meta = DocMeta {
+            source_path: Some("D:\\docs\\srctp.md".into()),
+            ..Default::default()
+        };
+        ingest_document_with_meta(&mut c, "ws", "srctp.md", md.as_bytes(), "t", &mut outbox, Some(&meta))
+            .unwrap();
+        let sp: Option<String> = c
+            .query_row(
+                "SELECT source_path FROM ingested_documents WHERE filename = 'srctp.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sp.as_deref(), Some("D:\\docs\\srctp.md"), "{sp:?}");
+
+        // 重摄取不带路径（如控制台重导）：旧路径保留
+        ingest_document(&mut c, "ws", "srctp.md", md.as_bytes(), "t", &mut outbox).unwrap();
+        let sp2: Option<String> = c
+            .query_row(
+                "SELECT source_path FROM ingested_documents WHERE filename = 'srctp.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sp2.as_deref(), Some("D:\\docs\\srctp.md"), "path must survive re-ingest: {sp2:?}");
+
+        // 带新路径重摄取：更新
+        let meta2 = DocMeta {
+            source_path: Some("E:\\moved\\srctp.md".into()),
+            ..Default::default()
+        };
+        ingest_document_with_meta(&mut c, "ws", "srctp.md", md.as_bytes(), "t", &mut outbox, Some(&meta2))
+            .unwrap();
+        let sp3: Option<String> = c
+            .query_row(
+                "SELECT source_path FROM ingested_documents WHERE filename = 'srctp.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sp3.as_deref(), Some("E:\\moved\\srctp.md"), "{sp3:?}");
     }
 
     #[test]

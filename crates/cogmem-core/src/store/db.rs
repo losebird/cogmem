@@ -57,6 +57,10 @@ pub const MIGRATIONS_SKILL_TRIGGER_EMB: &str =
 /// 实体匹配索引增量迁移：v2 match_entities 索引化收口（幂等 DDL；编号 014）。
 pub const MIGRATIONS_ENTITY_MATCH_INDEX: &str =
     include_str!("../../../../migrations/014_entity_match_index.sql");
+/// 文档源路径增量迁移（2026-12-15 原文链接功能；编号 015）：ALTER ADD COLUMN
+/// 非幂等——open() 以 pragma_table_info 守卫（同 012 口径）。
+pub const MIGRATIONS_DOC_SOURCE_PATH: &str =
+    include_str!("../../../../migrations/015_document_source_path.sql");
 
 /// 引擎句柄：持有 home 目录、DB 路径、artifacts 目录与单写者 Actor。
 #[derive(Clone)]
@@ -113,6 +117,17 @@ impl Engine {
             }
             // 014 CREATE INDEX IF NOT EXISTS（幂等）：实体匹配索引。
             conn.execute_batch(MIGRATIONS_ENTITY_MATCH_INDEX)?;
+            // 015 为 ALTER ADD COLUMN（SQLite 无 IF NOT EXISTS，非幂等）：
+            // 列在位则跳过，保证二次打开幂等（同 012 口径）。
+            let has_doc_src: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('ingested_documents')
+                 WHERE name = 'source_path'",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_doc_src == 0 {
+                conn.execute_batch(MIGRATIONS_DOC_SOURCE_PATH)?;
+            }
             super::backup::ensure_search_table(&conn)?;
         }
 

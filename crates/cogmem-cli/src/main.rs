@@ -98,6 +98,30 @@ enum Cmd {
         #[arg(long, default_value_t = 10000)]
         timeout_ms: u64,
     },
+    /// 文档摄取（2026-12-15 原文链接功能）：自动登记源文件绝对路径
+    /// （source_path），资料视图「打开原文」据此经 daemon 打开真原文——CLI 是
+    /// 唯一能自动带路径的摄取入口（控制台上传拿不到路径，浏览器安全模型）。
+    /// 非 ASCII 路径走 `--path-file`/`--path-stdin` 绕开 Windows argv 的 GBK
+    /// 转码坑；图片扩展名走视觉 OCR 异步任务（回执为任务句柄）。
+    Ingest {
+        /// 文档路径（位置参数，ASCII 便捷）
+        path: Option<String>,
+        /// 从 UTF-8 文件读文档路径（中文路径安全：先 Write 工具落文件）
+        #[arg(long)]
+        path_file: Option<PathBuf>,
+        /// 从 stdin 读文档路径（UTF-8）
+        #[arg(long)]
+        path_stdin: bool,
+        /// 文档文件名（缺省 = 路径的 file_name）
+        #[arg(long)]
+        filename: Option<String>,
+        /// 工作区（默认 default）
+        #[arg(long, default_value = "default")]
+        workspace: String,
+        /// 总时限（毫秒，默认 120000；PDF 解析链可能分钟级）
+        #[arg(long, default_value_t = 120000)]
+        timeout_ms: u64,
+    },
     /// 写入 LLM 凭据（双路由）：key 从 stdin 读入，绝不回显、绝不入日志
     LlmSetup {
         /// 供应商：deepseek | anthropic
@@ -334,6 +358,86 @@ fn run_search(
     Ok(())
 }
 
+/// 标准 Base64 编码（RFC 4648，带 `=` 填充）：文档字节 → `content_base64`
+/// 请求体用。CLI 保持零依赖（同手写 HTTP 哲学），不引 base64 crate；与
+/// daemon 侧 `okf::base64_decode` 对偶（标准字母表 + 填充，可逆）。
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// `ingest`：读文档字节 → base64 → POST /v1/ingest/document（带 source_path
+/// 绝对路径登记）。filename 缺省取路径 file_name。打印 inserted/skipped。
+fn run_ingest(
+    home: &std::path::Path,
+    path: &std::path::Path,
+    filename_override: Option<&str>,
+    workspace: &str,
+    timeout_ms: u64,
+) -> Result<()> {
+    let (port, token) = read_runtime(home)
+        .context("daemon 未运行（无 runtime.json）；先 `cogmem-cli start`")?;
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read document {}", path.display()))?;
+    // source_path = 绝对路径（原文不入库，只登记路径供「打开原文」）。
+    // 相对路径 join cwd 即可；不用 canonicalize——Windows 下会加 `\\?\` 前缀
+    // （UI 显示丑且无必要，文件刚读取成功、存在性已证）。
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().context("resolve cwd")?.join(path)
+    };
+    let filename = match filename_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => f.to_string(),
+        None => abs
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .context("cannot derive filename from path")?,
+    };
+    let body = serde_json::json!({
+        "workspace_id": workspace,
+        "filename": filename,
+        "content_base64": base64_encode(&bytes),
+        "source_path": abs.to_string_lossy(),
+    })
+    .to_string();
+    let resp = http_post(
+        port,
+        &token,
+        "/v1/ingest/document",
+        &body,
+        Duration::from_millis(timeout_ms),
+    )?;
+    let v: serde_json::Value = serde_json::from_str(&resp)?;
+    // 视觉 OCR 走异步任务（回执为任务句柄，无 inserted 字段）：原样透出
+    if let Some(task_id) = v["task_id"].as_str() {
+        println!("ingest accepted (async vision task): task_id={task_id}");
+        println!("（视觉 OCR 逐页转录中；进度经控制台资料视图或 /v1/ingest/tasks/{task_id}）");
+        return Ok(());
+    }
+    println!(
+        "ingested: {}（chunks={} inserted={} skipped_duplicate={}）",
+        filename,
+        v["chunks"].as_i64().unwrap_or(0),
+        v["inserted"].as_i64().unwrap_or(0),
+        v["skipped_duplicate"].as_i64().unwrap_or(0),
+    );
+    println!("source_path 已登记：{}", abs.to_string_lossy());
+    Ok(())
+}
+
 /// `propose`：POST /v1/memories/propose → 打印 unit_id + draft 状态。
 fn run_propose(
     home: &std::path::Path,
@@ -442,6 +546,17 @@ fn main() -> Result<()> {
         } => {
             let g = read_input(gist, gist_file.as_ref(), gist_stdin, "gist")?;
             run_propose(&home, &g, &origin, &workspace, timeout_ms)
+        }
+        Cmd::Ingest {
+            path,
+            path_file,
+            path_stdin,
+            filename,
+            workspace,
+            timeout_ms,
+        } => {
+            let p = read_input(path, path_file.as_ref(), path_stdin, "path")?;
+            run_ingest(&home, std::path::Path::new(&p), filename.as_deref(), &workspace, timeout_ms)
         }
         Cmd::LlmSetup {
             provider,
@@ -810,6 +925,80 @@ mod tests {
         .unwrap();
         run_search(&dir, "hello world", 10, "default", "fast", 2000).unwrap();
         handle.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        // RFC 4648 标准向量 + 二进制字节（与 daemon 侧 okf::base64_decode 对偶可逆）
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        // 00 FF 7F → 000000 001111 111101 111111 → A P 9 /
+        assert_eq!(base64_encode(&[0x00, 0xff, 0x7f]), "AP9/");
+    }
+
+    #[test]
+    fn run_ingest_posts_b64_and_absolute_source_path() {
+        // 本地 TcpListener 扮演 daemon：验证 POST 路径 + body 契约
+        // （content_base64 = 文件字节的标准 base64；source_path = 绝对路径）
+        let dir = std::env::temp_dir().join(format!("cogmem-cli-ingest-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.md");
+        let content = b"# CLI INGEST\n\nbody text.\n";
+        std::fs::write(&doc, content).unwrap();
+        let expect_b64 = base64_encode(content);
+        // run_ingest 对绝对路径直接 to_path_buf（不 canonicalize，避免 `\\?\` 前缀）
+        let expect_abs = if doc.is_absolute() { doc.clone() } else { std::env::current_dir().unwrap().join(&doc) };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("POST /v1/ingest/document HTTP/1.1"), "{req}");
+            // body 为纯 JSON：切出 body 段校验字段
+            let body_raw = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            let v: serde_json::Value = serde_json::from_str(body_raw).expect("json body");
+            assert_eq!(v["filename"], "doc.md");
+            assert_eq!(v["content_base64"], expect_b64);
+            assert_eq!(v["source_path"], expect_abs.to_string_lossy().as_ref());
+            let resp_body = br#"{"filename":"doc.md","chunks":1,"inserted":1,"skipped_duplicate":0,"unit_ids":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.write_all(resp_body).unwrap();
+        });
+        std::fs::write(
+            dir.join("runtime.json"),
+            serde_json::json!({"port": port, "auth_token": "t"}).to_string(),
+        )
+        .unwrap();
+        run_ingest(&dir, &doc, None, "default", 5000).unwrap();
+        handle.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_ingest_missing_file_fails_clearly() {
+        let dir = std::env::temp_dir().join(format!("cogmem-cli-ingest-miss-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("runtime.json"),
+            serde_json::json!({"port": 1, "auth_token": "t"}).to_string(),
+        )
+        .unwrap();
+        let missing = dir.join("nope.md");
+        let e = run_ingest(&dir, &missing, None, "default", 2000).unwrap_err();
+        assert!(e.to_string().contains("read document"), "{e:#}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

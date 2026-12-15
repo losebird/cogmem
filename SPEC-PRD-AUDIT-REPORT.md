@@ -2188,11 +2188,10 @@ otlp）0 警告。
 
 ## 在册挂账与阻塞项台账（2026-12-15 整理，替代分散口头清单）
 
-当日全部可自主项收口后，在册非待办项收敛为两类五件。本节为唯一权威
-清单；性质不同的「既有接受项」（family-B 乱码 76 格、desktop `.rsrc merge
-failure` 注记、skill queue auto-source zeroing、会话 MCP 旧镜像至宿主重启）
-与「验证缺口」（local-embed windows-gnu 不可验、boundary_live.txt 逐字重建、
-生产活动 tab 截图未滚动）散见各波次记档，不在此列。
+当日全部可自主项收口后，在册非待办项收敛为**四类十二件**。本节为唯一权威
+清单；四类性质各异——外部阻塞（解除条件不在本仓库）、触发式挂账（有明确
+触发条件）、既有接受项（已记档的取舍/不可逆边界/瞬态状态，无待办动作）、
+验证缺口（如实记录的证据边界，非待办）。
 
 ### 一、外部阻塞（解除条件不在本仓库）
 
@@ -2241,3 +2240,59 @@ failure` 注记、skill queue auto-source zeroing、会话 MCP 旧镜像至宿�
 - 触发后动作：① 成立按记忆层原方案实施；② 成立 redesign 为检索层标签。
   证据：`.verify-evidence/2026-12-12-l2-echo-eval.md`（gitignore 内）、
   `EPISTEMIC-LAYER-PROPOSAL.md` 评估结果节。
+
+### 三、既有接受项（已记档的取舍/不可逆边界/瞬态状态，无待办动作）
+
+**A1. family-B 乱码残存（76 trace 格 + 3 语义记忆）**
+- 定档：family A（hook GBK stdin 根因）已 B 批修复、无新增；family B 发生
+  在 cogmem 写入**之前**（宿主采集边界：控制台 GBK stdout 被按 UTF-8-replace
+  解码），U+FFFD 字节丢失不可逆。
+- 3 条语义记忆 `lifecycle_state` 已 **removed**——检索/列表/聚合全口径排除，
+  退出召回面（2026-12-14 #4 复核更正，非「原样保留」）。
+- 76 trace 格为原始活动流水、无 mute 机制、明细面原样呈现——维持不可逆
+  边界；v2 迭代剥离脚本**未写**（只读复核证伪前提：可剥 ≥2 次 = 0，写出
+  来即破坏性）。
+- 回滚口径：`trace_mojibake_backup`（family A 修复前备份，245/250 稳定）。
+- 证据：报告 12-14 边界收口两节；`.verify-evidence/2026-12-14-boundary-fixes/`
+  的 `repair_v2_assess.txt` / `repair_v2_inspect.txt`。
+
+**A2. desktop `.rsrc merge failure` linker 注记**
+- 既有（警告清理前日志已在），仅链接期出现于 cogmem-desktop 测试二进制的
+  资源清单合并；非代码警告，不在警告清零清单范围——只记不修。
+- 证据：报告 #5 编译警告清零节（2026-12-14）。
+
+**A3. 技能队列自动来源归零（auto-source zeroing）**
+- E 批收紧后 hook 流水无绑定 → 自动来源基本归零；技能将主要来自本体绑定流、
+  手动创建与 curator 提案。
+- **用户拍板的取舍**（噪音不进队列优先于队列丰富度），非缺陷。
+- 证据：报告 2026-12-14 E 批节；`.verify-evidence/2026-12-14-batch-e/`。
+
+**A4. 会话 MCP 进程旧镜像（瞬态状态）**
+- MCP 43592（2026-12-15 11:54 启动）跑旧镜像代码；至宿主重启自动消除，
+  无需动作。
+- 随附纪律：换装按进程表 CommandLine 判别，勿按名 taskkill（会误杀会话
+  MCP）。旧 exe 备份 5 个已于 2026-12-15 清理（`.pre-watcher-fix` 为
+  delete-pending，~35MB 待 MCP 退出后回收）。
+
+### 四、验证缺口（如实记录的证据边界，非待办）
+
+**G1. fastembed 本地档不可验（平台限制）**
+- windows-gnu 无 ONNX 预编译产物 → 本地 embed 档无法在本机 check/活体，
+  报告登记为平台阻塞维持。
+- 缓解：API 档已实现并活体（配 embedding_model 后检索 = BM25 ∪ 向量 RRF；
+  本机经 Ollama embeddinggemma-2:740m + `embedding_base_url`）；未配置恒纯
+  BM25（fail-soft 铁律）。
+- 连带已核：警告清零波中 local-embed feature 本机无法 check，但 core src 无
+  `cfg(feature = "local-embed")` 代码点，与 cargo fix 改名 victims 无交集。
+- 证据：报告 A2 处置记录（2026-12-10）+ #5 验证节。
+
+**G2. `boundary_live.txt` 为逐字重建**
+- scratch 原件被 `--teardown` 覆写；归档 txt 为会话输出逐字重建，断言与
+  同轮 CDP 产物互证（API 5/5 + CDP 8/8 PASS）。
+- 证据：`.verify-evidence/2026-12-14-boundary-fixes/MANIFEST.md`「已知证据
+  缺口」节。
+
+**G3. 生产活动 tab 截图未滚动**
+- `production_smoke/prod-activity.png` 截图未滚到 tab 区；断言以正文文本
+  为准（换装后生产冒烟 3/3 PASS 不受影响）。
+- 证据：同 G2（MANIFEST「已知证据缺口」节）。

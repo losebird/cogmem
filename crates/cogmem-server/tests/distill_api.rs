@@ -11,6 +11,7 @@ use cogmem_server::routes::router;
 use cogmem_server::state::{AppState, TokenSet};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 struct TestEnv {
@@ -69,6 +70,38 @@ fn write_fixture(dir: &std::path::Path, tag: &str) -> std::path::PathBuf {
             &serde_json::json!({
                 "type": role,
                 "timestamp": format!("2026-12-01T10:{:02}:00.000Z", i),
+                "sessionId": format!("sess-{tag}"),
+                "message": { "role": role, "content": text }
+            })
+            .to_string(),
+        );
+        content.push('\n');
+    }
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+/// n 消息 fixture（G4 perf 盒）：user/assistant 交替 + user 侧含蒸馏标记词
+/// （偏好/需要调整），使确定性抽取有真实工作量（非全空转）。时间戳按 i 单调
+/// 展开（8 时 + i/60 分 + i%60 秒），支持 n > 60。
+fn write_fixture_n(dir: &std::path::Path, tag: &str, n: usize) -> std::path::PathBuf {
+    let proj = dir.join(".claude").join("projects").join("demo-proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let path = proj.join(format!("sess-{tag}.jsonl"));
+    let mut content = String::new();
+    for i in 0..n {
+        let (role, text) = if i % 2 == 0 {
+            (
+                "user",
+                format!("记录 {i}：我偏好使用方案 {i}，但偶尔需要调整"),
+            )
+        } else {
+            ("assistant", format!("好的，已按方案 {i} 处理"))
+        };
+        content.push_str(
+            &serde_json::json!({
+                "type": role,
+                "timestamp": format!("2026-12-01T{:02}:{:02}:{:02}.000Z", 8 + i / 3600, (i / 60) % 60, i % 60),
                 "sessionId": format!("sess-{tag}"),
                 "message": { "role": role, "content": text }
             })
@@ -412,5 +445,76 @@ async fn per_message_distill_and_unknown_thread() {
     assert_eq!(cands["items"][0]["msg_seq"], json!(2));
     assert_eq!(cands["items"][0]["role"], json!("assistant"));
 
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
+/// G4 收口：161 消息蒸馏 perf 盒（PARITY-PLAN P4 验收「161 消息 < 2min」）。
+/// 零 LLM 确定性抽取路径（enqueue → process），计 process 墙钟。测试环境无凭据
+/// → Zero-LLM 降级态（同 e2e_zero_llm），测的是确定性抽取吞吐、无模型延迟。
+/// 印出真实耗时供记档；< 2min 为验收门槛（debug 构建保守，release 更快）。
+#[tokio::test]
+async fn distill_161_messages_under_2min() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let path = write_fixture_n(&env.dir, "perf161", 161);
+
+    // 导入 161 消息线程
+    let resp = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/threads/import",
+            Some(&admin),
+            Some(json!({ "paths": [path.to_str().unwrap()] })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["results"][0]["ok"], json!(true), "导入失败: {v}");
+    let tid = v["results"][0]["report"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let imported = v["results"][0]["report"]["message_count"]
+        .as_u64()
+        .unwrap_or(0);
+
+    // 入队（整段）
+    let resp = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/distill/enqueue",
+            Some(&admin),
+            Some(json!({ "thread_id": tid })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 计时消费（零 LLM 确定性抽取）
+    let t = Instant::now();
+    let resp = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/distill/process",
+            Some(&admin),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    let elapsed = t.elapsed();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sum = body_json(resp).await;
+    println!(
+        "DISTILL_PERF_161: messages={imported} process_elapsed={:?} processed={} created={}",
+        elapsed,
+        sum["processed"],
+        sum["reports"][0]["created"].as_u64().unwrap_or(0)
+    );
+    assert!(
+        elapsed < Duration::from_secs(120),
+        "161 消息蒸馏 process {:?} 超 2min 门槛",
+        elapsed
+    );
     std::fs::remove_dir_all(&env.dir).ok();
 }

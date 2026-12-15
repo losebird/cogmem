@@ -2314,11 +2314,11 @@ otlp）0 警告。
   为准（换装后生产冒烟 3/3 PASS 不受影响）。
 - 证据：同 G2（MANIFEST「已知证据缺口」节）。
 
-**G4. P4 perf 盒未跑**
-- 「161 消息蒸馏 < 2min」性能盒未执行。附判断（PARITY-PLAN 波九）：零 LLM
-  路径为单事务确定性抽取、无模型延迟，活体 6 消息亚秒——风险低，但盒未跑
-  属实。
-- 补跑触发：需要性能证据时，或蒸馏消息量级上升后。
+**G4. P4 perf 盒未跑——已收口（2026-12-15 实测）**
+- 「161 消息蒸馏 < 2min」perf 盒已跑：新增 `distill_161_messages_under_2min`
+  测试（零 LLM 确定性抽取路径 enqueue→process），实测 **process 6.8-8.2ms**
+  （161 消息 → 81 候选），门槛 2min 由 ~14000× 余量满足。断言 `elapsed < 120s`
+  作回归护栏 + 印出真实耗时。详见末尾「G4 收口」。
 
 **G5. 浏览器内 10k 渲染 + 检查器点击未证**
 - P5 图谱波（2026-12-08）记档：10k 节点浏览器内渲染与检查器点击未在浏览器
@@ -2471,3 +2471,22 @@ desktop request）；workspace check（default + otlp）**0 警告**；desktop b
 - **验证**：全量套件 **453/0**（37 二进制，+1）；workspace check（default + otlp）
   **0 警告**。证据 `.verify-evidence/2026-12-14-boundary-fixes/`：`g6_2_measure.txt` /
   `g6_2_suite.txt`。
+
+---
+
+## G4 收口（2026-12-15，用户拍板「G4、G5 也收掉吧」之 G4）
+
+「161 消息蒸馏 < 2min」perf 盒（PARITY-PLAN P4 未证明事项）补跑收口。
+
+- **测试** `distill_161_messages_under_2min`（`distill_api.rs`）：`write_fixture_n`
+  造 161 消息会话（user/assistant 交替、user 侧含蒸馏标记词）→ threads/import →
+  distill/enqueue → **计时 distill/process**（零 LLM 确定性抽取路径；测试环境无凭据，
+  同 `enqueue_process_decide_e2e_zero_llm`）。断言 `elapsed < 120s`（验收门槛）+
+  印出真实耗时 + 候选数。
+- **实测**：process_elapsed **6.8-8.2ms**（两次运行），161 消息 → 81 候选。门槛 2min
+  由 ~14000× 余量满足——印证波九判断「零 LLM 路径单事务确定性抽取、无模型延迟」。
+  debug 构建测量，release 同口径或更快。
+- **性质**：perf 盒转为常驻回归护栏（病态变慢即红）；G4「盒未跑」缺口闭合。
+
+**验证**：全量套件 **454/0**（37 二进制，+1）；workspace check（default）**0 警告**。
+证据 `.verify-evidence/2026-12-14-boundary-fixes/g4_distill_perf.txt`。

@@ -942,6 +942,28 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
                 .collect();
             hits.extend(extra);
         }
+        // 消费召回 instrumentation（效用可测）：命中 semantic 单元即 bump
+        // last_accessed_at。此前该列仅 INSERT 时赋值、检索从不更新，效用报告因此
+        // 测不到「真被召回」。best-effort：失败不影响检索返回；走单写者 Actor 保证
+        // 不变量。同步置于检索的 spawn_blocking 内 → 响应返回时已生效（可测）。
+        let touch: Vec<String> = hits
+            .iter()
+            .filter(|h| h.kind == "semantic")
+            .map(|h| h.ref_id.clone())
+            .collect();
+        if !touch.is_empty() {
+            let now = cogmem_core::store::actor::now_rfc3339();
+            let ws_t = ws.clone();
+            let _ = engine.writer().write_json(move |conn| {
+                for id in &touch {
+                    conn.execute(
+                        "UPDATE semantic_units SET last_accessed_at=?1 WHERE id=?2 AND workspace_id=?3",
+                        rusqlite::params![now.as_str(), id.as_str(), ws_t.as_str()],
+                    )?;
+                }
+                Ok(json!(true))
+            });
+        }
         Ok::<_, CogMemError>(hits)
     });
     match fut.await {

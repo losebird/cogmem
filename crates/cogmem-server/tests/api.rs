@@ -1659,6 +1659,46 @@ async fn memories_propose_route_gating_and_ryow() {
     std::fs::remove_dir_all(&env.dir).ok();
 }
 
+/// 消费召回 instrumentation：检索命中 semantic 单元即 bump last_accessed_at
+/// （效用报告「真被召回」可测；此前该列仅 INSERT 赋值）。同步 bump → 响应返回时已生效。
+#[tokio::test]
+async fn search_bumps_last_accessed_for_consumption_metric() {
+    let env = test_env();
+    let admin = env.state.tokens.admin_token().to_string();
+    let p = router(env.state.clone())
+        .oneshot(req(
+            "POST",
+            "/v1/memories/propose",
+            Some(&admin),
+            None,
+            Some(json!({"gist": "ACCESS-BUMP probe", "workspace_id": "ws-ab", "origin_uri": "test://ab"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(p.status(), StatusCode::OK);
+    let id = body_json(p).await["unit_id"].as_str().unwrap().to_string();
+    let la = |env: &TestEnv| -> (String, String) {
+        let conn = env.state.engine.read_conn().unwrap();
+        conn.query_row(
+            "SELECT created_at, last_accessed_at FROM semantic_units WHERE id=?1",
+            rusqlite::params![id],
+            |r| -> rusqlite::Result<(String, String)> { Ok((r.get(0)?, r.get(1)?)) },
+        )
+        .unwrap()
+    };
+    let (c0, la0) = la(&env);
+    let s = router(env.state.clone())
+        .oneshot(req("GET", "/v1/search?q=ACCESS-BUMP&workspace_id=ws-ab", Some(&admin), None, None))
+        .await
+        .unwrap();
+    assert_eq!(s.status(), StatusCode::OK);
+    let (c1, la1) = la(&env);
+    assert_eq!(c0, c1, "created_at 不应被 bump 改动");
+    assert_ne!(la0, la1, "last_accessed_at 应被检索 bump");
+    assert!(la1 > la0 && la1 > c1, "bump 后 last_accessed 晚于 created: {} vs {}", la1, c1);
+    std::fs::remove_dir_all(&env.dir).ok();
+}
+
 // ── P2 记忆视图（列表 / 批量 preview+commit / 409 / 幂等 / 10k p95） ────
 
 /// 直插语义单元（测试种子；列齐 NOT NULL 无默认者）。

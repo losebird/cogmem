@@ -8,7 +8,7 @@
 - **Acceptance:** root has no report files; README test count matches `cargo test`; links resolve.
 - **Tests:** none (docs link check arrives in M1-08).
 - **Contract version:** —
-- **Status:** todo
+- **Status:** done (reports moved to `docs/reports/`; README test counts updated; `EPISTEMIC-LAYER-PROPOSAL.md` stays at root until M1-12)
 - 中文：合入文档包，报告移入 `docs/reports/`，修 README 过期数字。
 
 ## M0-02 Redact in `propose` and test every write entry / 修复 propose 脱敏并为全部写入口加架构测试

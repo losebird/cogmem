@@ -2,9 +2,9 @@
 
 > Dated baselines, **not specifications** (ADR-0006). Do not edit after publication, except to add a pointer to a superseding report. / 带日期的基线，**不是规格**；发布后不再修改，仅可补充指向后续报告的链接。
 
-## Files to move here / 待迁入文件
+## Files in this folder / 本目录文件（已迁入，`EPISTEMIC-LAYER-PROPOSAL.md` 除外，仍在根目录待 M1-12 处理）
 
-| File (currently at repo root) | What it is / 内容 |
+| File | What it is / 内容 |
 |---|---|
 | `SPEC-PRD-AUDIT-REPORT.md` | Self-audit log, 2,631 lines; source of deviations C1–C23, R1–R12 and many owner decisions / 自审流水，2631 行；偏差登记与大量拍板决策来源 |
 | `VERIFICATION-REPORT.md` | Verification run / 验证报告 |
